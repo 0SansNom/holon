@@ -17,6 +17,7 @@ from .shared_property_detach import (  # noqa: F401
     _property_types_reference_spt,
 )
 from .type_classes import normalize_type_classes
+from .governance import governed
 
 
 _ALLOWED_VISIBILITY = frozenset({"prominent", "normal", "hidden"})
@@ -90,6 +91,7 @@ def _normalize_aliases(aliases: Optional[list[str]]) -> list[str]:
         cleaned.append(term)
     return cleaned
 
+@governed
 async def create_shared_property_type(
     pool: asyncpg.Pool,
     *,
@@ -183,6 +185,7 @@ async def create_shared_property_type(
         )
     return await get_shared_property_type(pool, tenant_id, api_name)
 
+@governed
 async def update_shared_property_type(
     pool: asyncpg.Pool,
     *,
@@ -288,6 +291,7 @@ async def list_shared_property_type_usage(pool: asyncpg.Pool, tenant_id: str, ap
             usage.append({"object_type": row["name"]})
     return usage
 
+@governed
 async def delete_shared_property_type(
     pool: asyncpg.Pool, *, tenant_id: str, api_name: str
 ) -> dict:

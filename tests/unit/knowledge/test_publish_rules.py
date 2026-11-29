@@ -43,6 +43,8 @@ def test_urn_builders():
     assert urns.object_type_urn("acme", "main", "Customer") == "hl:acme:main:object-type:Customer"
     assert urns.relation_type_urn("acme", "main", "placed") == "hl:acme:main:relation-type:placed"
     assert urns.workspace_urn("acme", "main") == "hl:acme:global:workspace:main"
+    ot = urns.object_type_urn("acme", "sales", "Customer")
+    assert (urns.tenant_of(ot), urns.workspace_of(ot), urns.local_name(ot)) == ("acme", "sales", "Customer")
 
 
 # --- type classes ---
@@ -120,18 +122,13 @@ def test_render_hints_validation_and_facets():
 def test_lifecycle_status_and_deprecation():
     assert lifecycle.normalize_lifecycle_status("active") == "active"
     _raises(lambda: lifecycle.normalize_lifecycle_status("nope"), "invalid lifecycle_status")
-    _raises(lambda: lifecycle.assert_lifecycle_for_target("promoted", target="property"), "only valid on ObjectType")
-    _raises(lambda: lifecycle.assert_lifecycle_for_target("promoted", target="registry"), "only valid on ObjectType")
-    assert lifecycle.assert_lifecycle_for_target("promoted", target="object_type") == "promoted"
+    for retired in ("promoted", "example"):
+        _raises(lambda r=retired: lifecycle.assert_lifecycle_for_target(r, target="object_type"), "invalid lifecycle_status")
     assert lifecycle.assert_lifecycle_for_target("active", target="property") == "active"
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(lifecycle, "PROPERTY_LIFECYCLE_STATUSES", frozenset({"active"}))
-    monkeypatch.setattr(lifecycle, "REGISTRY_LIFECYCLE_STATUSES", frozenset({"active"}))
-    try:
-        _raises(lambda: lifecycle.assert_lifecycle_for_target("experimental", target="property"), "property lifecycle")
-        _raises(lambda: lifecycle.assert_lifecycle_for_target("experimental", target="registry"), "lifecycle_status must be")
-    finally:
-        monkeypatch.undo()
+    assert lifecycle.effective_lifecycle("active", "active") == "active"
+    assert lifecycle.effective_lifecycle("active", "experimental") == "experimental"
+    assert lifecycle.effective_lifecycle("active", "deprecated") == "deprecated"
+    assert lifecycle.effective_lifecycle("experimental", "active") == "experimental"
 
     cleared = lifecycle.normalize_deprecation_metadata("active", deprecation_reason="stale", target="property")
     assert cleared["deprecation_reason"] is None
@@ -260,6 +257,11 @@ def test_relation_storage_and_side_metadata():
     assert relations._parse_jsonb('["a"]', default=[]) == ["a"]
     row = relations._row_to_dict({"type_classes": '["priority"]', "name": "placed"})
     assert row["type_classes"] == ["priority"]
+    capped = relations._row_to_dict({
+        "lifecycle_status": "active", "mid_object_type_urn": None,
+        "_source_status": "active", "_target_status": "experimental", "_mid_status": "deprecated",
+    })
+    assert capped["effective_lifecycle_status"] == "experimental"
     assert relations._local_accessor("Order.customer") == "customer"
     assert relations._local_accessor("customer") == "customer"
     assert relations._normalize_side_metadata(
@@ -285,6 +287,11 @@ def test_relation_storage_and_side_metadata():
         join_dataset_urn=None, join_source_column=None, join_target_column=None,
         mid_object_type_urn=None, mid_source_property=None, mid_target_property=None,
     )
+    _raises(lambda: relations._validate_storage(
+        storage_kind="foreign_key", cardinality="one_to_many", source_property="customer_id",
+        join_dataset_urn=None, join_source_column=None, join_target_column=None,
+        mid_object_type_urn=None, mid_source_property=None, mid_target_property=None,
+    ), "foreign_key storage")
     relations._validate_storage(
         storage_kind="join_dataset", cardinality="many_to_many", source_property="",
         join_dataset_urn="hl:acme:main:dataset:bridge", join_source_column="a", join_target_column="b",

@@ -121,9 +121,8 @@ async def _object_type_urn_for(object_type: str, tenant_id: str = TENANT_ID, wor
     """Resolve ObjectType URN for this tenant/workspace, raising `KeyError`
     if no such ObjectType is catalogued.
     """
-    urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    row = await ontology.get_object_type(pool, urn)
-    if row is None:
+    urn = await ontology.resolve_object_type_urn(pool, tenant_id, object_type)
+    if urn is None:
         raise KeyError(object_type)
     return urn
 

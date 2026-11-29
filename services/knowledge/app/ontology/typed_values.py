@@ -43,6 +43,22 @@ async def _cached_get_value_type(
     return cache[key]
 
 
+async def _resolve_value_type(
+    pool: asyncpg.Pool, tenant_id: str, name: Optional[str], version: Optional[int], cache: Optional[TypeCache]
+) -> Optional[dict]:
+    """The revision a published ObjectType pinned, else the live Value Type."""
+    if isinstance(version, int):
+        key = ("value_type_revision", f"{name}@{version}")
+        if cache is not None and key in cache:
+            return cache[key]
+        revision = await value_types_module.get_value_type_revision(pool, tenant_id, name, version)
+        if cache is not None:
+            cache[key] = revision
+        if revision is not None:
+            return revision
+    return await _cached_get_value_type(pool, tenant_id, name, cache)
+
+
 async def _cached_get_shared_property_type(
     pool: asyncpg.Pool, tenant_id: str, name: Optional[str], cache: Optional[TypeCache]
 ) -> Optional[dict]:
@@ -64,7 +80,9 @@ async def _validate_leaf(
 ) -> Optional[str]:
     kind = rule.get("kind")
     if kind == "value_type":
-        value_type = await _cached_get_value_type(pool, tenant_id, rule.get("value_type"), cache)
+        value_type = await _resolve_value_type(
+            pool, tenant_id, rule.get("value_type"), rule.get("value_type_version"), cache
+        )
         if value_type is None:
             return f"{property_name!r} references unknown value_type {rule.get('value_type')!r}"
         return value_types_module.validate_value(value, value_type)
@@ -82,7 +100,9 @@ async def _validate_leaf(
                 property_name=property_name,
                 cache=cache,
             )
-        value_type = await _cached_get_value_type(pool, tenant_id, spt["value_type"], cache)
+        value_type = await _resolve_value_type(
+            pool, tenant_id, spt["value_type"], rule.get("value_type_version"), cache
+        )
         if value_type is None:
             return f"{property_name!r}: shared property {spt['api_name']!r} wraps unknown value_type"
         return value_types_module.validate_value(value, value_type)

@@ -119,7 +119,6 @@ export function ActionTypeFormFields({
           <option value="experimental">experimental</option>
           <option value="active">active</option>
           <option value="deprecated">deprecated</option>
-          <option value="example">example</option>
         </HTMLSelect>
       </FormGroup>
       {value.lifecycleStatus === "deprecated" && (

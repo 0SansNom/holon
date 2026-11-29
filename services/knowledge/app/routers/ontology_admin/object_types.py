@@ -361,6 +361,64 @@ async def update_branch_draft(
         raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
 
 
+@router.post("/ontology/{name}/versions/{version}/rebase")
+async def rebase_object_type_version(
+    name: str, version: int, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
+) -> dict:
+    """Re-applies a stale draft's own changes onto the current live version
+    as a new draft (publishing a stale draft is refused)."""
+    await _authorize_ontology_write(principal, workspace_id)
+    try:
+        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
+    except KeyError as exc:
+        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    try:
+        return await ontology.rebase_object_type_version(core.pool, object_type_urn=object_type_urn, version=version)
+    except ValueError as exc:
+        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+
+
+class RenamePropertyRequest(BaseModel):
+    new_name: str
+
+
+@router.post("/ontology/{name}/properties/{property_name}/rename")
+async def rename_property(
+    name: str,
+    property_name: str,
+    request: RenamePropertyRequest,
+    principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace),
+) -> dict:
+    """Proposes a draft renaming the property in every per-property map."""
+    await _authorize_ontology_write(principal, workspace_id)
+    try:
+        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
+    except KeyError as exc:
+        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    try:
+        return await ontology.propose_property_rename(
+            core.pool, object_type_urn=object_type_urn, old=property_name, new=request.new_name
+        )
+    except ValueError as exc:
+        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+
+
+@router.post("/ontology/{name}/branches/{branch_name}/rebase")
+async def rebase_branch(
+    name: str, branch_name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
+) -> dict:
+    await _authorize_ontology_write(principal, workspace_id)
+    try:
+        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
+    except KeyError as exc:
+        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    try:
+        return await ontology.rebase_branch(core.pool, object_type_urn=object_type_urn, branch_name=branch_name)
+    except ValueError as exc:
+        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+
+
 @router.post("/ontology/{name}/branches/{branch_name}/review")
 async def review_branch(
     name: str, branch_name: str, request: ReviewBranchRequest, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)

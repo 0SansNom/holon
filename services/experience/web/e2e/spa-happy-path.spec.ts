@@ -45,4 +45,12 @@ test.describe("SPA happy path", () => {
       await expect(customer).toBeVisible();
     }
   });
+
+  test("Ontology history lists whole-ontology versions", async ({ page }) => {
+    await signIn(page);
+    await page.getByRole("link", { name: "Ontology" }).click();
+    await page.getByRole("tab", { name: "History" }).click();
+    await expect(page.getByRole("tab", { name: "History" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("span", { hasText: /^v\d+$/ }).first()).toBeVisible();
+  });
 });

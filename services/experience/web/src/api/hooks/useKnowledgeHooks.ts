@@ -382,6 +382,27 @@ export function usePublishObjectTypeVersion(name: string) {
   });
 }
 
+export function useRebaseObjectTypeVersion(name: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (version: number) => knowledgeApi.rebaseObjectTypeVersion(name, version),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.objectTypeVersions(name) });
+    },
+  });
+}
+
+export function useRenameObjectTypeProperty(name: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ property, newName }: { property: string; newName: string }) =>
+      knowledgeApi.renameObjectTypeProperty(name, property, newName),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.objectTypeVersions(name) });
+    },
+  });
+}
+
 export function useReindexObjectTypeSearch(name: string) {
   return useMutation({
     mutationFn: () => knowledgeApi.reindexObjectTypeSearch(name),
@@ -535,6 +556,18 @@ export function useOntologyHealthCheck(triggered: boolean) {
     queryKey: queryKeys.ontologyHealthCheck(),
     queryFn: knowledgeApi.getOntologyHealthCheck,
     enabled: triggered,
+  });
+}
+
+export function useOntologyVersions() {
+  return useSuspenseQuery({ queryKey: queryKeys.ontologyVersions(), queryFn: knowledgeApi.listOntologyVersions });
+}
+
+export function useOntologyVersionDiff(from: number | undefined, to: number | undefined) {
+  return useQuery({
+    queryKey: queryKeys.ontologyVersionDiff(from ?? 0, to ?? 0),
+    queryFn: () => knowledgeApi.diffOntologyVersions(from as number, to as number),
+    enabled: from !== undefined && to !== undefined && from !== to,
   });
 }
 

@@ -53,8 +53,7 @@ async def validate_generic_action(
     if action_type is None:
         raise LookupError(f"unknown Action Type: {action_name}")
 
-    object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    definition = await ontology.get_object_type(pool, object_type_urn)
+    definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
 
     param_results: dict[str, dict] = {}
     messages: list[str] = []

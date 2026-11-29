@@ -9,6 +9,7 @@ import asyncpg
 from holon_common import build_urn
 
 from .lifecycle import normalize_deprecation_metadata
+from .governance import governed
 from .value_type_validate import (  # noqa: F401
     BASE_TYPES,
     FORMAT_REGEX_MATCH_MODES,
@@ -70,6 +71,7 @@ async def _fetch_value_type(conn: asyncpg.Connection, tenant_id: str, name: str)
     row = await conn.fetchrow("SELECT * FROM value_type WHERE tenant_id = $1 AND name = $2", tenant_id, name)
     return _parse_row(row) if row else None
 
+@governed
 async def create_value_type(
     pool: asyncpg.Pool,
     *,
@@ -143,6 +145,7 @@ async def create_value_type(
             await _insert_revision(conn, created)
     return created
 
+@governed
 async def update_value_type(
     pool: asyncpg.Pool,
     *,
@@ -347,8 +350,94 @@ async def deprecate_value_type(
         replacement_urn=replacement_urn,
     )
 
+async def get_value_type_revision(
+    pool: asyncpg.Pool, tenant_id: str, name: str, version: int
+) -> Optional[dict]:
+    row = await pool.fetchrow(
+        "SELECT * FROM value_type_revision WHERE tenant_id = $1 AND name = $2 AND version = $3",
+        tenant_id, name, version,
+    )
+    return _parse_row(row) if row else None
+
+
+def _iter_leaves(rule):
+    """Yield every value_type / shared_property_type leaf of a property rule."""
+    if not isinstance(rule, dict):
+        return
+    kind = rule.get("kind")
+    if kind in ("value_type", "shared_property_type"):
+        yield rule
+    elif kind == "struct":
+        for nested in (rule.get("properties") or {}).values():
+            yield from _iter_leaves(nested)
+    elif kind == "array":
+        yield from _iter_leaves(rule.get("element"))
+
+
+async def pin_value_type_versions(conn, tenant_id: str, property_types: dict) -> dict:
+    """Copy of `property_types` with every leaf pinned (`value_type_version`)
+    to the current revision of the Value Type it resolves to."""
+    pinned = json.loads(json.dumps(property_types or {}, default=str))
+    versions: dict[str, Optional[int]] = {}
+
+    async def _version_of(value_type_name: Optional[str]) -> Optional[int]:
+        if not value_type_name:
+            return None
+        if value_type_name not in versions:
+            versions[value_type_name] = await conn.fetchval(
+                "SELECT version FROM value_type WHERE tenant_id = $1 AND name = $2", tenant_id, value_type_name
+            )
+        return versions[value_type_name]
+
+    for rule in pinned.values():
+        for leaf in _iter_leaves(rule):
+            if leaf["kind"] == "value_type":
+                value_type_name = leaf.get("value_type")
+            else:
+                value_type_name = await conn.fetchval(
+                    "SELECT value_type FROM shared_property_type WHERE tenant_id = $1 AND api_name = $2",
+                    tenant_id, leaf.get("shared_property_type"),
+                )
+            version = await _version_of(value_type_name)
+            if version is None:
+                leaf.pop("value_type_version", None)
+            else:
+                leaf["value_type_version"] = version
+    return pinned
+
+
+async def value_type_usage(pool: asyncpg.Pool, tenant_id: str, name: str) -> list[str]:
+    usage: list[str] = []
+    for row in await pool.fetch("SELECT name, property_types FROM object_type WHERE tenant_id = $1", tenant_id):
+        types = row["property_types"]
+        types = json.loads(types) if isinstance(types, str) else (types or {})
+        for rule in types.values():
+            if any(leaf.get("value_type") == name for leaf in _iter_leaves(rule)):
+                usage.append(f"ObjectType {row['name']}")
+                break
+    for row in await pool.fetch(
+        "SELECT api_name FROM shared_property_type WHERE tenant_id = $1 AND value_type = $2", tenant_id, name
+    ):
+        usage.append(f"SharedPropertyType {row['api_name']}")
+    for row in await pool.fetch("SELECT name, property_types FROM interface_type WHERE tenant_id = $1", tenant_id):
+        types = row["property_types"]
+        types = json.loads(types) if isinstance(types, str) else (types or {})
+        if any(isinstance(r, dict) and r.get("value_type") == name for r in types.values()):
+            usage.append(f"Interface {row['name']}")
+    for row in await pool.fetch("SELECT name, parameters FROM action_type WHERE tenant_id = $1", tenant_id):
+        params = row["parameters"]
+        params = json.loads(params) if isinstance(params, str) else (params or [])
+        if any(isinstance(p, dict) and p.get("value_type") == name for p in params):
+            usage.append(f"ActionType {row['name']}")
+    return usage
+
+
+@governed
 async def delete_value_type(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> bool:
     """Hard delete — used for SpiceDB seed compensation; prefer deprecate otherwise."""
+    usage = await value_type_usage(pool, tenant_id, name)
+    if usage:
+        raise ValueError(f"cannot delete value type {name!r}: still used by {', '.join(usage)}")
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(

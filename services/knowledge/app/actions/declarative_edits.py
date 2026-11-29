@@ -346,8 +346,7 @@ async def _get_unmasked_instance(
         return None
 
     if row is None:
-        object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-        definition = await ontology.get_object_type(pool, object_type_urn)
+        definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
         if definition is None:
             return None
         dataset_name = definition["source_dataset_urn"].rsplit(":", 1)[-1]

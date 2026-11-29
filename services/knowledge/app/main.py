@@ -135,12 +135,14 @@ async def lifespan(app: FastAPI):
 
     expiry_task = asyncio.create_task(actions.sweep_expired_approvals_forever(app.state.pool, WORKSPACE_ID))
     backfill_task = asyncio.create_task(catalog.backfill_join_links(app.state.pool, ICEBERG_CONFIG))
+    baseline_task = asyncio.create_task(ontology.record_baselines(app.state.pool))
 
     yield
 
     await stop_principal_status(status_handle)
     reindex_task.cancel()
     backfill_task.cancel()
+    baseline_task.cancel()
     expiry_task.cancel()
     ingest_task.cancel()
     await consumer.stop()

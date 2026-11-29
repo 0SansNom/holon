@@ -13,10 +13,11 @@ import json
 
 import asyncpg
 
-from .object_types import get_object_type
-from .urns import object_type_urn
+from .object_types import resolve_object_type_urn
+from .governance import governed
 
 
+@governed
 async def create_object_type_group(
     pool: asyncpg.Pool,
     *,
@@ -26,9 +27,25 @@ async def create_object_type_group(
     description: str,
     object_types: list[str],
 ) -> dict:
+    if await get_object_type_group(pool, tenant_id, name) is not None:
+        raise ValueError(f"an ObjectType group named {name!r} already exists")
+    return await _write_object_type_group(
+        pool, tenant_id=tenant_id, workspace_id=workspace_id, name=name,
+        description=description, object_types=object_types,
+    )
+
+
+async def _write_object_type_group(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    workspace_id: str,
+    name: str,
+    description: str,
+    object_types: list[str],
+) -> dict:
     for ot_name in object_types:
-        urn = object_type_urn(tenant_id, workspace_id, ot_name)
-        if await get_object_type(pool, urn) is None:
+        if await resolve_object_type_urn(pool, tenant_id, ot_name) is None:
             raise ValueError(f"unknown ObjectType: {ot_name}")
 
     await pool.execute(
@@ -61,6 +78,7 @@ async def list_object_type_groups(pool: asyncpg.Pool, tenant_id: str) -> list[di
     return [_parse_row(row) for row in rows]
 
 
+@governed
 async def update_object_type_group(
     pool: asyncpg.Pool,
     *,
@@ -73,7 +91,7 @@ async def update_object_type_group(
     existing = await get_object_type_group(pool, tenant_id, name)
     if existing is None:
         raise ValueError(f"unknown ObjectType group: {name}")
-    return await create_object_type_group(
+    return await _write_object_type_group(
         pool,
         tenant_id=tenant_id,
         workspace_id=workspace_id,
@@ -83,6 +101,7 @@ async def update_object_type_group(
     )
 
 
+@governed
 async def delete_object_type_group(pool: asyncpg.Pool, tenant_id: str, name: str) -> None:
     result = await pool.execute(
         "DELETE FROM object_type_group WHERE tenant_id = $1 AND name = $2",

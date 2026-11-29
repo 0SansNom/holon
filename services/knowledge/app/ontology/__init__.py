@@ -30,6 +30,8 @@ from .object_types import (
     create_object_type,
     delete_object_type,
     get_object_type,
+    get_object_type_by_name,
+    resolve_object_type_urn,
     get_object_type_by_dataset,
     get_object_type_version,
     get_property_classifications,
@@ -39,7 +41,7 @@ from .object_types import (
     upsert_property_classification,
     validate_ot_metadata,
 )
-from .lifecycle import VALID_LIFECYCLE_STATUSES
+from .lifecycle import VALID_LIFECYCLE_STATUSES, effective_lifecycle
 from .interfaces import (
     create_interface_type,
     delete_interface_type,
@@ -69,10 +71,12 @@ from .value_types import (
     deprecate_value_type,
     get_value_type,
     list_value_type_revisions,
+    get_value_type_revision,
     list_value_types,
     update_value_type,
     validate_value,
     value_type_urn,
+    value_type_usage,
 )
 from .shared_property_types import (
     create_shared_property_type,
@@ -98,14 +102,35 @@ from .typed_values import (
     validate_value_type_casts,
 )
 from .action_types import create_action_type, get_action_type, list_action_types
-from .publishing import propose_object_type_version, publish_object_type_version
-from .branching import create_branch, get_branch, list_branch_reviews, list_branches, review_branch, update_branch_draft
+from .versions import (
+    diff_ontology_versions,
+    get_ontology_version,
+    list_ontology_versions,
+    record_baselines,
+)
+from .publishing import (
+    propose_object_type_version,
+    propose_property_rename,
+    publish_object_type_version,
+    rebase_object_type_version,
+)
+from .branching import (
+    create_branch,
+    get_branch,
+    list_branch_reviews,
+    list_branches,
+    rebase_branch,
+    review_branch,
+    update_branch_draft,
+)
 from .relation_types import (
     VALID_CARDINALITIES,
     VALID_STORAGE_KINDS,
     create_relation_type,
     delete_relation_type,
     get_relation_type,
+    get_relation_type_by_name,
+    resolve_relation_type_urn,
     list_join_dataset_relation_types,
     list_relation_types,
     list_relation_types_for_join_dataset,
@@ -152,6 +177,8 @@ __all__ = [
     "delete_object_type",
     "get_object_type_by_dataset",
     "get_object_type",
+    "get_object_type_by_name",
+    "resolve_object_type_urn",
     "list_object_type_versions",
     "get_object_type_version",
     "create_interface_type",
@@ -204,6 +231,16 @@ __all__ = [
     "list_action_types",
     "propose_object_type_version",
     "publish_object_type_version",
+    "rebase_object_type_version",
+    "propose_property_rename",
+    "diff_ontology_versions",
+    "get_ontology_version",
+    "list_ontology_versions",
+    "record_baselines",
+    "rebase_branch",
+    "effective_lifecycle",
+    "get_value_type_revision",
+    "value_type_usage",
     "get_branch",
     "list_branches",
     "create_branch",
@@ -213,6 +250,8 @@ __all__ = [
     "upsert_property_classification",
     "get_property_classifications",
     "get_relation_type",
+    "get_relation_type_by_name",
+    "resolve_relation_type_urn",
     "list_object_types",
     "list_relation_types",
     "list_join_dataset_relation_types",

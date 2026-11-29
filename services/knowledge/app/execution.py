@@ -219,8 +219,8 @@ async def get_or_execute(
             )
         if "id" not in target_property_mapping:
             raise ValueError(f"{target_object_type_name} has no 'id' property to join against")
-        target_object_type_row = await ontology.get_object_type(
-            pool, ontology.object_type_urn(tenant_id, workspace_id, target_object_type_name)
+        target_object_type_row = await ontology.get_object_type_by_name(
+            pool, tenant_id, target_object_type_name
         )
         if target_object_type_row is None:
             raise ValueError(f"unknown ObjectType: {target_object_type_name}")

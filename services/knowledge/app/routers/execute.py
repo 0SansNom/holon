@@ -115,8 +115,7 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
     if request.operation == "join":
         if not request.relation_name:
             raise HolonError.invalid_argument('InvalidJoin', "join requires relation_name")
-        relation_urn = ontology.relation_type_urn(principal.tenant_id, core.WORKSPACE_ID, request.relation_name)
-        relation_type = await ontology.get_relation_type(core.pool, relation_urn)
+        relation_type = await ontology.get_relation_type_by_name(core.pool, principal.tenant_id, request.relation_name)
         if relation_type is None:
             raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {request.relation_name}")
         if relation_type["source_object_type_urn"] != object_type_urn:

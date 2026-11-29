@@ -241,27 +241,37 @@ async def validate_link_constraints(
         )
     return normalized
 
-def outbound_cardinality_from_relation(relation: dict, implementer_name: str) -> Optional[str]:
-    """Map a concrete RelationType to interface cardinality `one`/`many`
-    looking outbound from the implementing ObjectType.
-    """
-    source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-    target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-    if implementer_name not in (source, target):
-        return None
-    card = relation.get("cardinality") or ""
-    if implementer_name == source:
+def _side_cardinality(card: str, *, from_source: bool) -> str:
+    if from_source:
         return "one" if card in ("one_to_one", "many_to_one") else "many"
     return "one" if card in ("one_to_one", "one_to_many") else "many"
 
-def relation_other_endpoint(relation: dict, implementer_name: str) -> Optional[str]:
-    source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-    target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-    if implementer_name == source:
-        return target
-    if implementer_name == target:
-        return source
-    return None
+
+def relation_traversals(relation: dict, implementer_urn: str) -> list[tuple[str, str]]:
+    """Every `(outbound cardinality, other endpoint URN)` this relation offers
+    the implementer — two entries for a self-relation (both directions)."""
+    source = relation["source_object_type_urn"]
+    target = relation["target_object_type_urn"]
+    card = relation.get("cardinality") or ""
+    traversals: list[tuple[str, str]] = []
+    if implementer_urn == source:
+        traversals.append((_side_cardinality(card, from_source=True), target))
+    if implementer_urn == target:
+        traversals.append((_side_cardinality(card, from_source=False), source))
+    return traversals
+
+
+def outbound_cardinality_from_relation(relation: dict, implementer_urn: str) -> Optional[str]:
+    """Map a concrete RelationType to interface cardinality `one`/`many`
+    looking outbound from the implementing ObjectType (source side first
+    for a self-relation)."""
+    traversals = relation_traversals(relation, implementer_urn)
+    return traversals[0][0] if traversals else None
+
+
+def relation_other_endpoint(relation: dict, implementer_urn: str) -> Optional[str]:
+    traversals = relation_traversals(relation, implementer_urn)
+    return traversals[0][1] if traversals else None
 
 async def validate_parent_interfaces(
     pool: asyncpg.Pool,

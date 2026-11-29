@@ -27,7 +27,7 @@ from . import relation_types as relation_types_module
 from . import shared_property_types as shared_property_types_module
 from . import action_types as action_types_module
 from . import value_types as value_types_module
-from .urns import relation_type_urn
+from .urns import local_name
 
 ALLOWED_RESOURCE_TYPES = {"interface_type", "relation_type", "value_type", "shared_property_type", "action_type"}
 
@@ -38,8 +38,7 @@ async def _get_resource(
     if resource_type == "interface_type":
         return await interfaces_module.get_interface_type(pool, tenant_id, resource_name)
     if resource_type == "relation_type":
-        urn = relation_type_urn(tenant_id, workspace_id, resource_name)
-        return await relation_types_module.get_relation_type(pool, urn)
+        return await relation_types_module.get_relation_type_by_name(pool, tenant_id, resource_name)
     if resource_type == "value_type":
         return await value_types_module.get_value_type(pool, tenant_id, resource_name)
     if resource_type == "shared_property_type":
@@ -71,7 +70,7 @@ async def _create_resource(
     if resource_type == "relation_type":
         mid_ot = definition.get("mid_object_type")
         if mid_ot is None and definition.get("mid_object_type_urn"):
-            mid_ot = str(definition["mid_object_type_urn"]).rsplit(":", 1)[-1]
+            mid_ot = local_name(str(definition["mid_object_type_urn"]))
         source_ot = definition.get("source_object_type")
         if source_ot is None and definition.get("source_object_type_urn"):
             source_ot = str(definition["source_object_type_urn"]).rsplit(":", 1)[-1]
@@ -188,10 +187,8 @@ async def _update_resource(
     if resource_type == "relation_type":
         mid_ot = definition.get("mid_object_type")
         if mid_ot is None and definition.get("mid_object_type_urn"):
-            mid_ot = str(definition["mid_object_type_urn"]).rsplit(":", 1)[-1]
-        previous = await relation_types_module.get_relation_type(
-            pool, relation_type_urn(tenant_id, workspace_id, resource_name)
-        )
+            mid_ot = local_name(str(definition["mid_object_type_urn"]))
+        previous = await relation_types_module.get_relation_type_by_name(pool, tenant_id, resource_name)
         updated = await relation_types_module.update_relation_type(
             pool,
             tenant_id=tenant_id,

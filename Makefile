@@ -55,7 +55,11 @@ test-knowledge-unit:
 	python3 -m pytest -q -m unit \
 		tests/unit/knowledge/test_publish_rules.py \
 		tests/unit/knowledge/test_wire_contracts.py \
+		tests/unit/knowledge/test_ontology_logic.py \
 		--cov=app.ontology.urns \
+		--cov=app.ontology.properties \
+		--cov=app.ontology.versions \
+		--cov=app.ontology.governance \
 		--cov=app.ontology.type_classes \
 		--cov=app.ontology.render_hints \
 		--cov=app.ontology.lifecycle \

@@ -5,12 +5,14 @@ import json
 from typing import Optional
 
 
+from .lifecycle import effective_lifecycle
 from .object_types import VALID_VISIBILITIES
 from .type_classes import normalize_type_classes
 
 
 VALID_CARDINALITIES = {"one_to_one", "one_to_many", "many_to_one", "many_to_many"}
 VALID_STORAGE_KINDS = {"foreign_key", "join_dataset", "object_backed"}
+FOREIGN_KEY_CARDINALITIES = {"many_to_one", "one_to_one"}
 
 
 def _parse_jsonb(value, *, default):
@@ -25,9 +27,17 @@ def _parse_jsonb(value, *, default):
             return default
     return default
 
+_ENDPOINT_STATUS_COLUMNS = ("_source_status", "_target_status", "_mid_status")
+
+
 def _row_to_dict(row) -> dict:
     data = dict(row)
     data["type_classes"] = list(_parse_jsonb(data.get("type_classes"), default=[]))
+    present = {col: data.pop(col) for col in _ENDPOINT_STATUS_COLUMNS if col in data}
+    if data.get("mid_object_type_urn") is None:
+        present.pop("_mid_status", None)
+    endpoint_statuses = [status or "experimental" for status in present.values()]
+    data["effective_lifecycle_status"] = effective_lifecycle(data.get("lifecycle_status"), *endpoint_statuses)
     return data
 
 def _local_accessor(name: str) -> str:
@@ -65,12 +75,21 @@ def _validate_storage(
     mid_object_type_urn: Optional[str],
     mid_source_property: Optional[str],
     mid_target_property: Optional[str],
+    enforce_fk_cardinality: bool = True,
 ) -> None:
     if storage_kind not in VALID_STORAGE_KINDS:
         raise ValueError(f"invalid storage_kind: {storage_kind!r} (must be one of {sorted(VALID_STORAGE_KINDS)})")
     if storage_kind == "foreign_key":
         if not source_property:
             raise ValueError("source_property is required for foreign_key storage")
+        # The key lives on the source row, so each source reaches at most
+        # one target: anything else is not what traversal will do.
+        if enforce_fk_cardinality and cardinality not in FOREIGN_KEY_CARDINALITIES:
+            raise ValueError(
+                f"foreign_key storage (key on the source) supports cardinality "
+                f"{sorted(FOREIGN_KEY_CARDINALITIES)}, not {cardinality!r} — "
+                f"swap source/target, or use join_dataset/object_backed for many_to_many"
+            )
         return
     if storage_kind == "join_dataset":
         if cardinality != "many_to_many":

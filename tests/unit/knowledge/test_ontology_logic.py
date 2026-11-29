@@ -1,0 +1,731 @@
+"""Cross-registry ontology rules: computed lifecycle, draft rebasing,
+relation semantics, interface contracts, Value Type pinning."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+
+import pytest
+
+from app.ontology import (
+    interface_contract,
+    lifecycle,
+    object_types,
+    properties,
+    publishing,
+    publishing_validate_implements as implements,
+    relation_type_validate as relations,
+    typed_values,
+    urns,
+    value_types,
+    versions,
+)
+
+pytestmark = pytest.mark.unit
+
+T = "acme"
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _ot_urn(name: str, workspace: str = "main") -> str:
+    return f"hl:{T}:{workspace}:object-type:{name}"
+
+
+# --- computed lifecycle ---
+
+
+@pytest.mark.parametrize(
+    ("own", "parents", "expected"),
+    [
+        ("active", ("active",), "active"),
+        ("active", ("experimental",), "experimental"),
+        ("active", ("deprecated",), "deprecated"),
+        ("experimental", ("active",), "experimental"),
+        ("deprecated", ("active",), "deprecated"),
+        ("experimental", ("deprecated",), "deprecated"),
+        (None, (), "experimental"),
+    ],
+)
+def test_effective_lifecycle(own, parents, expected):
+    assert lifecycle.effective_lifecycle(own, *parents) == expected
+
+
+def test_property_lifecycle_is_computed_not_overwritten():
+    parsed = object_types._with_effective_lifecycle({
+        "lifecycle_status": "experimental",
+        "property_mapping": {"email": "email", "old": "old", "plain": "plain"},
+        "property_types": {
+            "email": {"kind": "value_type", "value_type": "Email", "lifecycle_status": "active"},
+            "old": {"lifecycle_status": "deprecated"},
+            "plain": {"visibility": "hidden"},
+        },
+    })
+    assert parsed["effective_property_lifecycle"] == {
+        "email": "experimental",
+        "old": "deprecated",
+        "plain": "experimental",
+    }
+    assert parsed["property_types"]["email"]["lifecycle_status"] == "active"
+
+
+def test_relation_effective_lifecycle_uses_joined_endpoints_only():
+    joined = relations._row_to_dict({
+        "lifecycle_status": "active", "mid_object_type_urn": None,
+        "_source_status": "active", "_target_status": "deprecated", "_mid_status": None,
+    })
+    assert joined["effective_lifecycle_status"] == "deprecated"
+    assert "_source_status" not in joined
+
+    unjoined = relations._row_to_dict({"lifecycle_status": "active"})
+    assert unjoined["effective_lifecycle_status"] == "active"
+
+
+# --- drafts: staleness and three-way rebase ---
+
+
+def test_stale_draft_is_refused():
+    publishing._assert_draft_is_current("urn", {"version": 4, "base_version": 3}, 3)
+    publishing._assert_draft_is_current("urn", {"version": 4, "base_version": None}, 3)
+    with pytest.raises(ValueError, match="rebase it first"):
+        publishing._assert_draft_is_current("urn", {"version": 4, "base_version": 2}, 3)
+
+
+def _fields(**overrides):
+    base = {field: None for field in publishing._DRAFT_FIELDS}
+    base.update(description="d", property_mapping={"id": "id"}, primary_key="id")
+    base.update(overrides)
+    return base
+
+
+def test_three_way_merge_keeps_both_sides():
+    base = _fields()
+    ours = _fields(description="draft edit")
+    theirs = _fields(property_mapping={"id": "id", "email": "email"})
+    merged, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == []
+    assert merged["description"] == "draft edit"
+    assert merged["property_mapping"] == {"id": "id", "email": "email"}
+
+
+def test_three_way_merge_keeps_an_explicit_clear():
+    base = _fields(title_key="name", icon="star")
+    ours = _fields(title_key=None, icon="star")
+    theirs = _fields(title_key="name", icon="moon")
+    merged, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == []
+    assert merged["title_key"] is None
+    assert merged["icon"] == "moon"
+
+
+def test_three_way_merge_reports_conflicts():
+    base = _fields(deprecation_deadline=date(2026, 1, 1))
+    ours = _fields(description="mine", deprecation_deadline=date(2026, 1, 1))
+    theirs = _fields(description="theirs", deprecation_deadline=date(2026, 1, 1))
+    _, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == ["description"]
+
+
+# --- relation semantics ---
+
+
+def _storage(**kwargs):
+    args = dict(
+        storage_kind="foreign_key", cardinality="many_to_one", source_property="customer_id",
+        join_dataset_urn=None, join_source_column=None, join_target_column=None,
+        mid_object_type_urn=None, mid_source_property=None, mid_target_property=None,
+    )
+    args.update(kwargs)
+    relations._validate_storage(**args)
+
+
+def test_foreign_key_cardinality_must_match_key_on_source():
+    _storage(cardinality="many_to_one")
+    _storage(cardinality="one_to_one")
+    for bad in ("one_to_many", "many_to_many"):
+        with pytest.raises(ValueError, match="foreign_key storage"):
+            _storage(cardinality=bad)
+    _storage(cardinality="one_to_many", enforce_fk_cardinality=False)
+
+
+def test_self_relation_offers_both_directions():
+    employee = _ot_urn("Employee")
+    manager = {"source_object_type_urn": employee, "target_object_type_urn": employee, "cardinality": "many_to_one"}
+    assert interface_contract.relation_traversals(manager, employee) == [("one", employee), ("many", employee)]
+
+
+def test_relation_endpoints_compare_by_urn_not_name():
+    rel = {
+        "source_object_type_urn": _ot_urn("Order", "sales"),
+        "target_object_type_urn": _ot_urn("Customer", "sales"),
+        "cardinality": "many_to_one",
+    }
+    assert interface_contract.relation_traversals(rel, _ot_urn("Order", "support")) == []
+    assert interface_contract.outbound_cardinality_from_relation(rel, _ot_urn("Order", "sales")) == "one"
+    assert interface_contract.relation_other_endpoint(rel, _ot_urn("Customer", "sales")) == _ot_urn("Order", "sales")
+
+
+# --- interface contracts ---
+
+
+def _patch_registry(monkeypatch, *, object_types_list, relations_list, interface, actions=(), spts=None):
+    from app.ontology import action_types, interfaces, object_types as ot_module, relation_types, shared_property_types
+
+    async def _list_ots(pool, tenant_id):
+        return object_types_list
+
+    async def _list_rels(pool, tenant_id):
+        return relations_list
+
+    async def _contract(pool, tenant_id, name, overrides=None, override=None):
+        return interface
+
+    async def _expand(pool, tenant_id, names):
+        return set(names)
+
+    async def _list_actions(pool, tenant_id):
+        return list(actions)
+
+    async def _get_spt(pool, tenant_id, name):
+        return (spts or {}).get(name)
+
+    monkeypatch.setattr(ot_module, "list_object_types", _list_ots)
+    monkeypatch.setattr(relation_types, "list_relation_types", _list_rels)
+    monkeypatch.setattr(interfaces, "effective_interface_contract", _contract)
+    monkeypatch.setattr(interfaces, "expand_implements", _expand)
+    monkeypatch.setattr(action_types, "list_action_types", _list_actions)
+    monkeypatch.setattr(shared_property_types, "get_shared_property_type", _get_spt)
+
+
+def _contract(**overrides):
+    contract = {"required_properties": [], "required_actions": [], "property_types": {}, "link_constraints": []}
+    contract.update(overrides)
+    return contract
+
+
+def _validate(ot_urn, name="Employee", **kwargs):
+    return _run(implements._validate_implements(
+        None, tenant_id=T, object_type_name=name, object_type_urn=ot_urn,
+        property_mapping=kwargs.pop("property_mapping", {"id": "id"}), implements=["Managed"], **kwargs,
+    ))
+
+
+def test_self_relation_satisfies_a_many_link_through_its_reverse_side(monkeypatch):
+    employee = _ot_urn("Employee")
+    _patch_registry(
+        monkeypatch,
+        object_types_list=[{"urn": employee, "name": "Employee", "implements": ["Managed"]}],
+        relations_list=[{
+            "name": "Employee.manager", "source_object_type_urn": employee,
+            "target_object_type_urn": employee, "cardinality": "many_to_one",
+        }],
+        interface=_contract(link_constraints=[{
+            "api_name": "reports", "target_kind": "object_type", "target": "Employee",
+            "cardinality": "many", "required": True,
+        }]),
+    )
+    _validate(employee, link_constraint_bindings={"Managed": {"reports": "Employee.manager"}})
+
+
+def test_link_target_is_resolved_by_tenant_wide_name(monkeypatch):
+    order = _ot_urn("Order")
+    customer_elsewhere = _ot_urn("Customer", "other")
+    supplier = _ot_urn("Supplier")
+    _patch_registry(
+        monkeypatch,
+        object_types_list=[
+            {"urn": order, "name": "Order"},
+            {"urn": customer_elsewhere, "name": "Customer"},
+            {"urn": supplier, "name": "Supplier"},
+        ],
+        relations_list=[
+            {
+                "name": "Order.customer", "source_object_type_urn": order,
+                "target_object_type_urn": customer_elsewhere, "cardinality": "many_to_one",
+            },
+            {
+                "name": "Order.supplier", "source_object_type_urn": order,
+                "target_object_type_urn": supplier, "cardinality": "many_to_one",
+            },
+        ],
+        interface=_contract(link_constraints=[{
+            "api_name": "buyer", "target_kind": "object_type", "target": "Customer",
+            "cardinality": "one", "required": True,
+        }]),
+    )
+    _validate(order, name="Order", link_constraint_bindings={"Managed": {"buyer": "Order.customer"}})
+    with pytest.raises(ValueError, match="requires target ObjectType"):
+        _validate(order, name="Order", link_constraint_bindings={"Managed": {"buyer": "Order.supplier"}})
+
+
+def test_shared_property_wrapping_the_value_type_satisfies_typed_binding(monkeypatch):
+    employee = _ot_urn("Employee")
+    _patch_registry(
+        monkeypatch,
+        object_types_list=[{"urn": employee, "name": "Employee"}],
+        relations_list=[],
+        interface=_contract(
+            required_properties=["email"],
+            property_types={"email": {"kind": "value_type", "value_type": "Email"}},
+        ),
+        spts={"work_email": {"api_name": "work_email", "value_type": "Email"}},
+    )
+    _validate(
+        employee,
+        property_mapping={"id": "id", "email": "email"},
+        property_types={"email": {"kind": "shared_property_type", "shared_property_type": "work_email"}},
+    )
+    with pytest.raises(ValueError, match="must be typed as value_type"):
+        _validate(
+            employee,
+            property_mapping={"id": "id", "email": "email"},
+            property_types={"email": {"kind": "value_type", "value_type": "Text"}},
+        )
+
+
+def test_action_change_only_blocks_on_newly_broken_implementers(monkeypatch):
+    calls = []
+
+    async def _fake(pool, *, tenant_id, object_types, **overrides):
+        calls.append(overrides)
+        if overrides:
+            return {"urn:a": "A breaks", "urn:legacy": "legacy already broken"}
+        return {"urn:legacy": "legacy already broken"}
+
+    monkeypatch.setattr(implements, "_revalidate_implementers", _fake)
+    broken = _run(implements._newly_broken(
+        None, tenant_id=T, object_types=[{"urn": "urn:a"}, {"urn": "urn:legacy"}], action_types=[],
+    ))
+    assert broken == ["A breaks"]
+
+
+# --- Value Type pinning ---
+
+
+class _FakeConn:
+    def __init__(self, value_types, spts):
+        self.value_types = value_types
+        self.spts = spts
+
+    async def fetchval(self, sql, tenant_id, name):
+        if "FROM value_type " in sql:
+            return self.value_types.get(name)
+        return self.spts.get(name)
+
+
+def test_publish_pins_every_leaf_to_the_current_value_type_revision():
+    conn = _FakeConn({"Email": 3, "Zip": 1}, {"work_email": "Email"})
+    property_types = {
+        "email": {"kind": "value_type", "value_type": "Email", "value_type_version": 1},
+        "alt": {"kind": "shared_property_type", "shared_property_type": "work_email"},
+        "address": {"kind": "struct", "properties": {"zip": {"kind": "value_type", "value_type": "Zip"}}},
+        "tags": {"kind": "array", "element": {"kind": "value_type", "value_type": "Gone", "value_type_version": 2}},
+        "flag": {"visibility": "hidden"},
+    }
+    pinned = _run(value_types.pin_value_type_versions(conn, T, property_types))
+    assert pinned["email"]["value_type_version"] == 3
+    assert pinned["alt"]["value_type_version"] == 3
+    assert pinned["address"]["properties"]["zip"]["value_type_version"] == 1
+    assert "value_type_version" not in pinned["tags"]["element"]
+    assert pinned["flag"] == {"visibility": "hidden"}
+    assert property_types["email"]["value_type_version"] == 1
+
+
+def test_runtime_validation_uses_the_pinned_revision(monkeypatch):
+    live = {"name": "Code", "base_type": "string", "format_regex": "^[A-Z]{3}$", "constraints": [], "format_regex_match": "full"}
+    revision = {**live, "format_regex": "^[A-Z]{2}$"}
+
+    async def _get_live(pool, tenant_id, name):
+        return live
+
+    async def _get_revision(pool, tenant_id, name, version):
+        return revision if version == 1 else None
+
+    monkeypatch.setattr(value_types, "get_value_type", _get_live)
+    monkeypatch.setattr(value_types, "get_value_type_revision", _get_revision)
+
+    pinned_rule = {"kind": "value_type", "value_type": "Code", "value_type_version": 1}
+    assert _run(typed_values.validate_typed_property_value(None, T, pinned_rule, "AB", property_name="code")) is None
+    assert _run(typed_values.validate_typed_property_value(None, T, pinned_rule, "ABC", property_name="code"))
+    unpinned = {"kind": "value_type", "value_type": "Code"}
+    assert _run(typed_values.validate_typed_property_value(None, T, unpinned, "ABC", property_name="code")) is None
+
+
+# --- governance lock ---
+
+
+class _LockPool:
+    """Fake pool: one tenant lock, counts connections in use."""
+
+    def __init__(self, busy_attempts: int):
+        self.busy_attempts = busy_attempts
+        self.in_use = 0
+        self.max_in_use = 0
+        self.unlocked = False
+
+    async def acquire(self):
+        self.in_use += 1
+        self.max_in_use = max(self.max_in_use, self.in_use)
+        return self
+
+    async def release(self, conn):
+        self.in_use -= 1
+
+    async def fetchval(self, sql, key):
+        if self.busy_attempts:
+            self.busy_attempts -= 1
+            return False
+        return True
+
+    async def execute(self, sql, key):
+        self.unlocked = "unlock" in sql
+
+
+def test_lock_waiters_give_their_connection_back(monkeypatch):
+    from app.ontology import governance
+
+    monkeypatch.setattr(governance, "_FIRST_BACKOFF", 0)
+    pool = _LockPool(busy_attempts=3)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            assert pool.in_use == 1
+
+    _run(_use())
+    assert pool.max_in_use == 1
+    assert pool.in_use == 0
+    assert pool.unlocked
+
+
+def test_lock_gives_up_after_the_deadline(monkeypatch):
+    from app.ontology import governance
+
+    monkeypatch.setattr(governance, "_FIRST_BACKOFF", 0)
+    pool = _LockPool(busy_attempts=10**6)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T, wait_seconds=0):
+            pass
+
+    with pytest.raises(governance.OntologyBusyError, match="retry shortly"):
+        _run(_use())
+    assert pool.in_use == 0
+
+
+def test_value_type_repin_alone_is_not_a_conflict():
+    base = _fields(property_types={"email": {"kind": "value_type", "value_type": "Email", "value_type_version": 1}})
+    theirs = _fields(property_types={"email": {"kind": "value_type", "value_type": "Email", "value_type_version": 2}})
+    ours = _fields(property_types={
+        "email": {"kind": "value_type", "value_type": "Email", "value_type_version": 1},
+        "phone": {"kind": "value_type", "value_type": "Phone"},
+    })
+    merged, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == []
+    assert set(merged["property_types"]) == {"email", "phone"}
+
+
+# --- properties as one thing ---
+
+
+def _definition():
+    return {
+        "property_mapping": {"id": "order_id", "total": "amount", "lines": "lines_json"},
+        "derived_properties": {
+            "line_count": {"kind": "struct_reducer", "property": "lines", "reducer": "count"},
+            "customer_total": {"kind": "link_aggregate", "path": ["customer"], "aggregate": "sum", "property": "total"},
+        },
+        "property_types": {"total": {"kind": "value_type", "value_type": "Money", "lifecycle_status": "deprecated"}},
+        "property_formats": {"total": {"kind": "currency", "currency": "EUR"}},
+        "conditional_formats": {"id": [{"condition": {"type": "number-range", "min": 1}, "compareTo": {"kind": "property", "property": "total"}}]},
+        "interface_property_bindings": {"Billable": {"amount": "total", "label": "id"}},
+        "column_classification": {"amount": "confidential"},
+        "primary_key": "id",
+        "title_key": "total",
+        "lifecycle_status": "active",
+    }
+
+
+def test_property_view_joins_every_map():
+    view = {p["name"]: p for p in properties.property_view(_definition())}
+    assert list(view) == ["id", "total", "lines", "line_count", "customer_total"]
+    total = view["total"]
+    assert total["kind"] == "mapped" and total["column"] == "amount"
+    assert total["format"] == {"kind": "currency", "currency": "EUR"}
+    assert total["classification"] == "confidential"
+    assert total["lifecycle_status"] == "deprecated"
+    assert total["effective_lifecycle_status"] == "deprecated"
+    assert total["is_title_key"] and not total["is_primary_key"]
+    assert view["id"]["is_primary_key"] and len(view["id"]["conditional_formats"]) == 1
+    assert view["line_count"]["kind"] == "derived" and view["line_count"]["column"] is None
+    assert view["line_count"]["classification"] is None
+
+
+def test_rename_rekeys_every_map_and_internal_reference():
+    renamed = properties.rename_property_fields(_definition(), "total", "grand_total")
+    assert renamed["property_mapping"] == {"id": "order_id", "grand_total": "amount", "lines": "lines_json"}
+    assert "grand_total" in renamed["property_types"] and "total" not in renamed["property_types"]
+    assert "grand_total" in renamed["property_formats"]
+    assert renamed["conditional_formats"]["id"][0]["compareTo"]["property"] == "grand_total"
+    assert renamed["interface_property_bindings"]["Billable"] == {"amount": "grand_total", "label": "id"}
+    assert renamed["title_key"] == "grand_total"
+    # A link_aggregate's property lives on the related ObjectType.
+    assert renamed["derived_properties"]["customer_total"]["property"] == "total"
+
+
+def test_rename_follows_struct_reducer_and_keys():
+    d = _definition()
+    d["interface_property_bindings"] = {"Billable": {"street": "lines.street"}, "Bad": "nope"}
+    renamed = properties.rename_property_fields(d, "lines", "items")
+    assert renamed["derived_properties"]["line_count"]["property"] == "items"
+    assert renamed["interface_property_bindings"] == {"Billable": {"street": "items.street"}, "Bad": "nope"}
+    assert properties.rename_property_fields(d, "id", "key")["primary_key"] == "key"
+    assert properties.rename_property_fields(d, "line_count", "n")["derived_properties"]["n"]["reducer"] == "count"
+    assert properties.rename_property_fields({"property_mapping": {"a": "a"}, "property_types": None}, "a", "b")["property_types"] is None
+
+
+def test_rename_refuses_unknown_clashing_or_malformed_names():
+    with pytest.raises(ValueError, match="unknown property"):
+        properties.rename_property_fields(_definition(), "nope", "x")
+    with pytest.raises(ValueError, match="already exists"):
+        properties.rename_property_fields(_definition(), "total", "id")
+    with pytest.raises(ValueError, match="invalid property name"):
+        properties.rename_property_fields(_definition(), "total", "a:b")
+
+
+def test_mapped_and_derived_names_must_not_overlap():
+    properties.assert_unique_property_names({"a": "a"}, {"b": "x"})
+    with pytest.raises(ValueError, match="both mapped and derived"):
+        properties.assert_unique_property_names({"a": "a"}, {"a": "x"})
+
+
+@pytest.mark.parametrize("name", ["Customer", "order_line", "v2.Order", "a-b"])
+def test_definition_names_accepted(name):
+    assert urns.validate_definition_name(name, kind="ObjectType") == name
+
+
+@pytest.mark.parametrize("name", ["", "_x", "a:b", "a@1", "a b", "x" * 129, None])
+def test_definition_names_that_would_break_urns_are_refused(name):
+    with pytest.raises(ValueError, match="invalid ObjectType name"):
+        urns.validate_definition_name(name, kind="ObjectType")
+
+
+# --- whole-ontology versions ---
+
+
+class _VersionConn:
+    """Fake connection holding definition rows and recorded versions."""
+
+    def __init__(self, registries):
+        self.registries = registries
+        self.versions: list[dict] = []
+
+    def transaction(self):
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Tx()
+
+    async def fetch(self, sql, *args):
+        if "FROM ontology_version" in sql:
+            return sorted(self.versions, key=lambda v: -v["version"])[: args[1]]
+        table = sql.split(" FROM ")[1].split(" ")[0]
+        rows = self.registries.get(table, {})
+        return [{"_key": k, "body": {f: v for f, v in body.items() if f not in args[1]}} for k, body in sorted(rows.items())]
+
+    async def fetchrow(self, sql, *args):
+        if "LIMIT 1" in sql:
+            return max(self.versions, key=lambda v: v["version"]) if self.versions else None
+        return next((v for v in self.versions if v["version"] == args[1]), None)
+
+    async def execute(self, sql, *args):
+        import json as _json
+
+        tenant_id, version, digest, snapshot, changes = args
+        self.versions.append({
+            "version": version, "content_hash": digest, "snapshot": snapshot,
+            "changes": _json.loads(changes), "created_at": "now",
+        })
+
+
+def test_snapshot_diff_reports_added_removed_and_changed_fields():
+    old = {"object_types": {"Order": {"description": "a", "version": 1}, "Gone": {}}, "interfaces": {}}
+    new = {"object_types": {"Order": {"description": "b", "version": 2}, "Customer": {}}, "interfaces": {}}
+    assert versions.diff_snapshots(old, new) == {
+        "object_types": {"added": ["Customer"], "removed": ["Gone"], "changed": {"Order": ["description", "version"]}},
+    }
+    assert versions.diff_snapshots(None, {"value_types": {"Email": {}}}) == {
+        "value_types": {"added": ["Email"], "removed": [], "changed": {}},
+    }
+    assert versions.diff_snapshots(new, new) == {}
+
+
+def test_content_hash_ignores_key_order():
+    assert versions.content_hash({"a": {"x": 1, "y": 2}}) == versions.content_hash({"a": {"y": 2, "x": 1}})
+    assert versions.content_hash({"a": 1}) != versions.content_hash({"a": 2})
+
+
+def test_recording_skips_unchanged_ontology_and_excludes_volatile_columns():
+    conn = _VersionConn({"object_type": {"Order": {"description": "a", "classification": "internal", "created_at": "t"}}})
+    assert _run(versions.record_ontology_version(conn, T)) == 1
+    assert conn.versions[0]["changes"] == {"object_types": {"added": ["Order"], "removed": [], "changed": {}}}
+    conn.registries["object_type"]["Order"]["classification"] = "restricted"
+    assert _run(versions.record_ontology_version(conn, T)) is None
+    conn.registries["object_type"]["Order"]["description"] = "b"
+    conn.registries["relation_type"] = {"Order.customer": {"cardinality": "many_to_one"}}
+    assert _run(versions.record_ontology_version(conn, T)) == 2
+    assert conn.versions[1]["changes"] == {
+        "object_types": {"added": [], "removed": [], "changed": {"Order": ["description"]}},
+        "relation_types": {"added": ["Order.customer"], "removed": [], "changed": {}},
+    }
+
+
+def test_version_reads_and_diff_between_any_two_versions():
+    conn = _VersionConn({"object_type": {"Order": {"description": "a"}}})
+    _run(versions.record_ontology_version(conn, T))
+    conn.registries["object_type"]["Order"]["description"] = "b"
+    _run(versions.record_ontology_version(conn, T))
+    listed = _run(versions.list_ontology_versions(conn, T))
+    assert [v["version"] for v in listed] == [2, 1] and "snapshot" not in listed[0]
+    assert _run(versions.get_ontology_version(conn, T, 1))["snapshot"]["object_types"]["Order"] == {"description": "a"}
+    assert _run(versions.get_ontology_version(conn, T, 9)) is None
+    diff = _run(versions.diff_ontology_versions(conn, T, 1, 2))
+    assert diff["changes"]["object_types"]["changed"] == {"Order": ["description"]}
+    with pytest.raises(LookupError, match=r"\[9\]"):
+        _run(versions.diff_ontology_versions(conn, T, 1, 9))
+
+
+def test_lock_is_reentrant_and_records_once_at_the_outermost_exit(monkeypatch):
+    from app.ontology import governance
+
+    recorded: list[str] = []
+
+    async def _record(conn, tenant_id):
+        recorded.append(tenant_id)
+
+    monkeypatch.setattr(governance, "_record_version", _record)
+    pool = _LockPool(busy_attempts=0)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            async with governance.ontology_write_lock(pool, T):
+                assert pool.in_use == 1
+            assert recorded == []
+
+    _run(_use())
+    assert recorded == [T] and pool.in_use == 0
+
+
+def test_failed_write_records_nothing(monkeypatch):
+    from app.ontology import governance
+
+    recorded: list[str] = []
+
+    async def _record(conn, tenant_id):
+        recorded.append(tenant_id)
+
+    monkeypatch.setattr(governance, "_record_version", _record)
+
+    async def _use():
+        async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T):
+            raise ValueError("refused")
+
+    with pytest.raises(ValueError, match="refused"):
+        _run(_use())
+    assert recorded == []
+
+
+def test_recording_failure_does_not_fail_the_committed_write(monkeypatch):
+    from app.ontology import governance
+
+    async def _boom(conn, tenant_id):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(versions, "record_ontology_version", _boom)
+
+    async def _use():
+        async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T):
+            return "ok"
+
+    _run(_use())
+
+
+def test_governed_resolves_the_tenant_from_arguments(monkeypatch):
+    from app.ontology import governance
+
+    seen: list[str] = []
+
+    class _Lock:
+        def __init__(self, pool, tenant_id):
+            seen.append(tenant_id)
+
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(governance, "ontology_write_lock", _Lock)
+
+    @governance.governed
+    async def by_tenant(pool, tenant_id, name):
+        return name
+
+    @governance.governed
+    async def by_urn(pool, urn):
+        return urn
+
+    assert _run(by_tenant("pool", "globex", name="x")) == "x"
+    _run(by_urn("pool", urn=_ot_urn("Order")))
+    assert seen == ["globex", T]
+
+
+def test_startup_records_a_baseline_for_every_tenant_with_definitions(monkeypatch):
+    from app.ontology import governance
+
+    locked: list[str] = []
+
+    class _Lock:
+        def __init__(self, pool, tenant_id):
+            locked.append(tenant_id)
+
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Pool:
+        async def fetch(self, sql):
+            assert "UNION" in sql and "FROM object_set" in sql
+            return [{"tenant_id": "acme"}, {"tenant_id": "globex"}]
+
+    monkeypatch.setattr(governance, "ontology_write_lock", _Lock)
+    _run(versions.record_baselines(_Pool()))
+    assert locked == ["acme", "globex"]
+
+
+def test_lock_probe_failure_gives_the_connection_back():
+    from app.ontology import governance
+
+    class _Broken(_LockPool):
+        async def fetchval(self, sql, key):
+            raise ConnectionError("gone")
+
+    pool = _Broken(busy_attempts=0)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            pass
+
+    with pytest.raises(ConnectionError):
+        _run(_use())
+    assert pool.in_use == 0

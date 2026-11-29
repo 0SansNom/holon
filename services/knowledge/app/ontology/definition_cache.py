@@ -72,6 +72,10 @@ def object_type_dataset_key(tenant_id: str, source_dataset_urn: str) -> str:
     return f"ot-ds:{tenant_id}:{source_dataset_urn}"
 
 
+def object_type_name_key(tenant_id: str, name: str) -> str:
+    return f"ot-name:{tenant_id}:{name}"
+
+
 def object_type_list_key(tenant_id: str) -> str:
     return f"ot-list:{tenant_id}"
 
@@ -85,11 +89,13 @@ def invalidate_object_type(*, urn: str, tenant_id: str | None = None) -> None:
     invalidate(object_type_key(urn), property_classifications_key(urn))
     if tenant_id:
         invalidate_prefix(f"ot-ds:{tenant_id}:")
+        invalidate_prefix(f"ot-name:{tenant_id}:")
         invalidate(object_type_list_key(tenant_id))
     else:
         # Dataset and list keys are tenant-scoped; without a tenant, drop
         # every list/dataset entry so a publish cannot serve a stale row.
         invalidate_prefix("ot-ds:")
+        invalidate_prefix("ot-name:")
         invalidate_prefix("ot-list:")
 
 

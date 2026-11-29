@@ -7,17 +7,13 @@ from typing import Any, Literal, Optional
 
 LifecycleTarget = Literal["object_type", "property", "registry"]
 
-VALID_LIFECYCLE_STATUSES = frozenset({
-    "experimental",
-    "active",
-    "deprecated",
-    "example",
-    "promoted",
-})
-PROPERTY_LIFECYCLE_STATUSES = frozenset({"experimental", "active", "deprecated", "example"})
-REGISTRY_LIFECYCLE_STATUSES = PROPERTY_LIFECYCLE_STATUSES
+# One axis: maturity. Whether a definition is a demo or endorsed is not a
+# stage it moves through, so it has no place here.
+VALID_LIFECYCLE_STATUSES = frozenset({"experimental", "active", "deprecated"})
+PROPERTY_LIFECYCLE_STATUSES = VALID_LIFECYCLE_STATUSES
+REGISTRY_LIFECYCLE_STATUSES = VALID_LIFECYCLE_STATUSES
 OBJECT_TYPE_LIFECYCLE_STATUSES = VALID_LIFECYCLE_STATUSES
-NON_DELETABLE_OBJECT_TYPE_STATUSES = frozenset({"active", "promoted"})
+NON_DELETABLE_OBJECT_TYPE_STATUSES = frozenset({"active"})
 
 
 def normalize_lifecycle_status(lifecycle_status: str) -> str:
@@ -31,19 +27,22 @@ def normalize_lifecycle_status(lifecycle_status: str) -> str:
 
 def assert_lifecycle_for_target(lifecycle_status: str, *, target: LifecycleTarget) -> str:
     """Validate a status is allowed on the given ontology target."""
-    status = normalize_lifecycle_status(lifecycle_status)
-    if status == "promoted" and target != "object_type":
-        raise ValueError(
-            f"lifecycle_status 'promoted' is only valid on ObjectType, not {target!r}"
-        )
-    if target == "property" and status not in PROPERTY_LIFECYCLE_STATUSES:
-        raise ValueError(
-            f"property lifecycle_status must be one of {sorted(PROPERTY_LIFECYCLE_STATUSES)}"
-        )
-    if target == "registry" and status not in REGISTRY_LIFECYCLE_STATUSES:
-        raise ValueError(
-            f"lifecycle_status must be one of {sorted(REGISTRY_LIFECYCLE_STATUSES)}"
-        )
+    return normalize_lifecycle_status(lifecycle_status)
+
+
+def effective_lifecycle(own: Optional[str], *parents: Optional[str]) -> str:
+    """A definition is never more mature than what it depends on.
+
+    Computed on read rather than written back, so a parent moving back to
+    `active` restores every child's own status instead of leaving it
+    overwritten.
+    """
+    status = own or "experimental"
+    parent_statuses = [p or "experimental" for p in parents]
+    if status == "deprecated" or "deprecated" in parent_statuses:
+        return "deprecated"
+    if status == "active" and "experimental" in parent_statuses:
+        return "experimental"
     return status
 
 

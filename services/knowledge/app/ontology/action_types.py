@@ -7,6 +7,7 @@ from typing import Optional
 
 import asyncpg
 
+from .governance import ontology_write_lock
 from .type_classes import normalize_type_classes
 from .lifecycle import normalize_deprecation_metadata
 from ..action_structural import validate_edit_declaration, is_property_edit
@@ -291,6 +292,29 @@ async def create_action_type(
                 raise ValueError(f"parameter {parameter_name!r} appears in more than one section")
             seen_in_section.add(parameter_name)
 
+    new_action = {
+        "name": name, "target_object_type": target_object_type, "target_interface": target_interface,
+    }
+    async with ontology_write_lock(pool, tenant_id):
+        if await get_action_type(pool, tenant_id, name) is not None:
+            from .publishing_validate_implements import assert_action_change_compatible
+
+            await assert_action_change_compatible(
+                pool, tenant_id=tenant_id, action_name=name, new_action=new_action,
+            )
+        await _write_action_type(
+            pool, tenant_id, name, target_object_type, target_interface, required_permission, risk_level,
+            description, parameters, edits, submission_criteria, function_side_effect, writeback_dataset,
+            edit_function, sections, classes, dep, notify_webhook,
+        )
+    return await get_action_type(pool, tenant_id, name)
+
+
+async def _write_action_type(
+    pool, tenant_id, name, target_object_type, target_interface, required_permission, risk_level,
+    description, parameters, edits, submission_criteria, function_side_effect, writeback_dataset,
+    edit_function, sections, classes, dep, notify_webhook,
+) -> None:
     await pool.execute(
         """
         INSERT INTO action_type
@@ -325,7 +349,6 @@ async def create_action_type(
         dep["lifecycle_status"], dep["deprecation_reason"], dep["deprecation_deadline"], dep["replacement_urn"],
         notify_webhook,
     )
-    return await get_action_type(pool, tenant_id, name)
 
 
 def _parse_action_type_row(row: asyncpg.Record) -> dict:

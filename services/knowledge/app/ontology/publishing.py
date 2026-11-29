@@ -12,7 +12,10 @@ from holon_common import EventActor, EventEnvelope, build_urn, outbox
 from holon_common.correlation import current_correlation_id
 
 from . import markings as markings_module
+from .governance import ontology_write_lock
 from .object_types import get_object_type, get_object_type_version, validate_ot_metadata
+from .properties import assert_unique_property_names, rename_property_fields
+from .urns import local_name, tenant_of
 
 
 from .publishing_validate import (
@@ -49,6 +52,7 @@ async def propose_object_type_version(
     deprecation_reason: Optional[str] = None,
     deprecation_deadline=None,
     replacement_urn: Optional[str] = None,
+    carry_from_version: Optional[int] = None,
 ) -> dict:
     """Creates a `draft` version — never touches the live `object_type`
     row (everything else in this build keeps reading the current
@@ -56,18 +60,23 @@ async def propose_object_type_version(
     otherwise). A partial update (only `description`, say) carries the
     current published value forward for whatever isn't overridden, so
     proposing a version never silently blanks out the other field.
-    """
-    current = await get_object_type(pool, object_type_urn)
-    if current is None:
-        raise ValueError(f"unknown ObjectType: {object_type_urn}")
 
-    # Drafts that fail publishing validation remain in `object_type_version`
-    # as unpublished drafts. Compute the next version number relative to the
-    # maximum version in `object_type_version` to prevent UNIQUE constraint collisions.
-    highest_known_version = await pool.fetchval(
-        "SELECT COALESCE(MAX(version), 0) FROM object_type_version WHERE object_type_urn = $1", object_type_urn
-    )
-    next_version = max(current["version"], highest_known_version) + 1
+    `carry_from_version`: carry unspecified fields from that draft instead
+    of from live (a branch revising its own draft), keeping its base.
+    """
+    live = await get_object_type(pool, object_type_urn)
+    if live is None:
+        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+    current = live
+    base_version = live["version"]
+    if carry_from_version is not None:
+        carried = await get_object_type_version(pool, object_type_urn, carry_from_version)
+        if carried is None:
+            raise ValueError(f"no version {carry_from_version} found for {object_type_urn}")
+        current = {**carried, "version": live["version"], "name": live["name"]}
+        base_version = carried.get("base_version") or live["version"]
+
+    next_version = await _next_version(pool, object_type_urn, live["version"])
     new_mapping = property_mapping if property_mapping is not None else current["property_mapping"]
     if isinstance(new_mapping, str):
         new_mapping = json.loads(new_mapping)
@@ -126,6 +135,34 @@ async def propose_object_type_version(
         replacement_urn=new_replacement,
     )
 
+    fields = {
+        "property_mapping": new_mapping, "description": new_description, "implements": new_implements,
+        "derived_properties": new_derived_properties, "project_urn": new_project_urn, "markings": new_markings,
+        "property_formats": new_property_formats, "conditional_formats": new_conditional_formats,
+        "property_types": new_property_types, "link_constraint_bindings": new_link_bindings,
+        "interface_property_bindings": new_iface_prop_bindings, "primary_key": new_primary_key,
+        "title_key": new_title_key, "plural_display_name": new_plural, "visibility": new_visibility,
+        "icon": new_icon, **dep,
+    }
+    return await _insert_draft(
+        pool, object_type_urn=object_type_urn, tenant_id=current["tenant_id"], version=next_version,
+        fields=fields, base_version=base_version,
+    )
+
+
+async def _next_version(pool: asyncpg.Pool, object_type_urn: str, live_version: int) -> int:
+    # Drafts that fail publishing validation remain in `object_type_version`
+    # as unpublished drafts; number past them to avoid UNIQUE collisions.
+    highest_known_version = await pool.fetchval(
+        "SELECT COALESCE(MAX(version), 0) FROM object_type_version WHERE object_type_urn = $1", object_type_urn
+    )
+    return max(live_version, highest_known_version) + 1
+
+
+async def _insert_draft(
+    pool: asyncpg.Pool, *, object_type_urn: str, tenant_id: str, version: int, fields: dict, base_version: int
+) -> dict:
+    f = fields
     await pool.execute(
         """
         INSERT INTO object_type_version
@@ -133,20 +170,239 @@ async def propose_object_type_version(
              project_urn, markings, property_formats, conditional_formats, property_types,
              link_constraint_bindings, interface_property_bindings,
              primary_key, title_key, plural_display_name, lifecycle_status, visibility, icon,
-             deprecation_reason, deprecation_deadline, replacement_urn, status)
+             deprecation_reason, deprecation_deadline, replacement_urn, base_version, status)
         VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7::jsonb, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb,
                 $13::jsonb, $14::jsonb,
-                $15, $16, $17, $18, $19, $20, $21, $22, $23, 'draft')
+                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'draft')
         """,
-        object_type_urn, current["tenant_id"], next_version,
-        json.dumps(new_mapping), new_description, json.dumps(new_implements), json.dumps(new_derived_properties),
-        new_project_urn, json.dumps(new_markings), json.dumps(new_property_formats),
-        json.dumps(new_conditional_formats), json.dumps(new_property_types),
-        json.dumps(new_link_bindings), json.dumps(new_iface_prop_bindings),
-        new_primary_key, new_title_key, new_plural, dep["lifecycle_status"], new_visibility, new_icon,
-        dep["deprecation_reason"], dep["deprecation_deadline"], dep["replacement_urn"],
+        object_type_urn, tenant_id, version,
+        json.dumps(f["property_mapping"]), f["description"], json.dumps(f["implements"] or []),
+        json.dumps(f["derived_properties"] or {}), f["project_urn"], json.dumps(f["markings"] or []),
+        json.dumps(f["property_formats"] or {}), json.dumps(f["conditional_formats"] or {}),
+        json.dumps(f["property_types"] or {}), json.dumps(f["link_constraint_bindings"] or {}),
+        json.dumps(f["interface_property_bindings"] or {}),
+        f["primary_key"], f["title_key"], f["plural_display_name"] or "", f["lifecycle_status"],
+        f["visibility"], f["icon"], f["deprecation_reason"], f["deprecation_deadline"], f["replacement_urn"],
+        base_version,
     )
-    return await get_object_type_version(pool, object_type_urn, next_version)
+    return await get_object_type_version(pool, object_type_urn, version)
+
+
+# Every field a draft carries; the unit of the three-way merge.
+_DRAFT_FIELDS: tuple[str, ...] = (
+    "property_mapping", "description", "implements", "derived_properties", "project_urn", "markings",
+    "property_formats", "conditional_formats", "property_types", "link_constraint_bindings",
+    "interface_property_bindings", "primary_key", "title_key", "plural_display_name", "lifecycle_status",
+    "visibility", "icon", "deprecation_reason", "deprecation_deadline", "replacement_urn",
+)
+
+
+def three_way_merge(base: dict, ours: dict, theirs: dict) -> tuple[dict, list[str]]:
+    """Field-level merge of a draft (`ours`) onto live (`theirs`) from their
+    common `base`. Returns `(merged, conflicting_fields)`."""
+    merged: dict = {}
+    conflicts: list[str] = []
+    for field in _DRAFT_FIELDS:
+        b, o, t = (
+            _comparable(field, side.get(field)) for side in (base, ours, theirs)
+        )
+        if o == b or o == t:
+            merged[field] = theirs.get(field)
+        elif t == b:
+            merged[field] = ours.get(field)
+        else:
+            conflicts.append(field)
+            merged[field] = ours.get(field)
+    return merged, conflicts
+
+
+def _strip_pins(rule):
+    if isinstance(rule, dict):
+        return {k: _strip_pins(v) for k, v in rule.items() if k != "value_type_version"}
+    if isinstance(rule, list):
+        return [_strip_pins(v) for v in rule]
+    return rule
+
+
+def _comparable(field: str, value):
+    """Publishing re-pins Value Type revisions; a pin alone is not an edit."""
+    return _strip_pins(value) if field == "property_types" else value
+
+
+def _assert_draft_is_current(object_type_urn: str, draft: dict, live_version: Optional[int]) -> None:
+    base = draft.get("base_version")
+    if base is not None and live_version is not None and base != live_version:
+        raise ValueError(
+            f"version {draft['version']} of {object_type_urn} was proposed against v{base}, "
+            f"but live is now v{live_version} — rebase it first so v{live_version}'s changes aren't lost"
+        )
+
+
+async def rebase_object_type_version(pool: asyncpg.Pool, *, object_type_urn: str, version: int) -> dict:
+    """New draft = live + the draft's own changes since its base. Refuses
+    when the same field was changed on both sides."""
+    draft = await get_object_type_version(pool, object_type_urn, version)
+    if draft is None:
+        raise ValueError(f"no version {version} found for {object_type_urn}")
+    if draft["status"] == "published":
+        raise ValueError(f"version {version} of {object_type_urn} is already published")
+    live = await get_object_type(pool, object_type_urn)
+    if live is None:
+        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+    base_version = draft.get("base_version")
+    if base_version is None:
+        raise ValueError(f"version {version} predates base tracking — propose a fresh draft instead")
+    if base_version == live["version"]:
+        return draft
+    base = await get_object_type_version(pool, object_type_urn, base_version)
+    if base is None:
+        raise ValueError(f"base v{base_version} of {object_type_urn} has no history row — propose a fresh draft")
+    merged, conflicts = three_way_merge(base, draft, live)
+    if conflicts:
+        raise ValueError(
+            f"cannot rebase version {version} onto v{live['version']}: "
+            f"both sides changed {conflicts} — propose a fresh draft"
+        )
+    dep = validate_ot_metadata(
+        property_mapping=merged["property_mapping"],
+        primary_key=merged["primary_key"] or "id",
+        title_key=merged["title_key"],
+        lifecycle_status=merged["lifecycle_status"] or "experimental",
+        visibility=merged["visibility"] or "normal",
+        deprecation_reason=merged["deprecation_reason"],
+        deprecation_deadline=merged["deprecation_deadline"],
+        replacement_urn=merged["replacement_urn"],
+    )
+    merged.update(dep)
+    merged["primary_key"] = merged["primary_key"] or "id"
+    merged["visibility"] = merged["visibility"] or "normal"
+    return await _insert_draft(
+        pool,
+        object_type_urn=object_type_urn,
+        tenant_id=live["tenant_id"],
+        version=await _next_version(pool, object_type_urn, live["version"]),
+        fields=merged,
+        base_version=live["version"],
+    )
+
+
+async def propose_property_rename(pool: asyncpg.Pool, *, object_type_urn: str, old: str, new: str) -> dict:
+    """A draft where `old` becomes `new` in every per-property map at once.
+    Publishing it goes through the usual review and the removed-property
+    guard, so a rename still used by a link, action, set or edit is refused."""
+    live = await get_object_type(pool, object_type_urn)
+    if live is None:
+        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+    fields = {field: live.get(field) for field in _DRAFT_FIELDS}
+    renamed = rename_property_fields(fields, old, new)
+    return await _insert_draft(
+        pool,
+        object_type_urn=object_type_urn,
+        tenant_id=live["tenant_id"],
+        version=await _next_version(pool, object_type_urn, live["version"]),
+        fields=renamed,
+        base_version=live["version"],
+    )
+
+
+async def _instance_state_keyed_by_primary_key(pool: asyncpg.Pool, current: dict) -> list[str]:
+    urn, tenant_id, name = current["urn"], current["tenant_id"], current["name"]
+    checks = (
+        ("instance markings", "SELECT EXISTS (SELECT 1 FROM instance_marking WHERE object_type_urn = $1)", (urn,)),
+        (
+            "action edits",
+            "SELECT EXISTS (SELECT 1 FROM object_instance_edit WHERE tenant_id = $1 AND object_type = $2)",
+            (tenant_id, name),
+        ),
+        (
+            "materialised links",
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM relation_type rt
+                WHERE (rt.source_object_type_urn = $1 OR rt.target_object_type_urn = $1 OR rt.mid_object_type_urn = $1)
+                  AND (EXISTS (SELECT 1 FROM relation_link l WHERE l.relation_urn = rt.urn)
+                       OR EXISTS (SELECT 1 FROM relation_link_overlay o WHERE o.relation_urn = rt.urn))
+            )
+            """,
+            (urn,),
+        ),
+    )
+    held: list[str] = []
+    for label, sql, args in checks:
+        if await pool.fetchval(sql, *args):
+            held.append(label)
+    return held
+
+
+def _link_aggregate_end(relations: list[dict], start_name: str, rule: dict) -> Optional[str]:
+    """URN of the ObjectType a `link_aggregate` path ends on, or None."""
+    from .publishing_validate_derived import _find_relation_by_link_name, _link_aggregate_path
+
+    current, end = start_name, None
+    for hop in _link_aggregate_path(rule) or []:
+        relation = _find_relation_by_link_name(relations, current, hop)
+        if relation is None:
+            return None
+        if local_name(relation["source_object_type_urn"]) == current:
+            end = relation["target_object_type_urn"]
+        else:
+            end = relation["source_object_type_urn"]
+        current = local_name(end)
+    return end
+
+
+async def _assert_removed_properties_unreferenced(pool: asyncpg.Pool, current: dict, removed: set[str]) -> None:
+    """A property dropped from the mapping must not still back a link, an
+    action edit or an object set filter."""
+    from .action_types import list_action_types
+    from .object_types import list_object_types
+    from .relation_types import list_relation_types
+
+    urn, tenant_id, name = current["urn"], current["tenant_id"], current["name"]
+    refs: list[str] = []
+    relations = await list_relation_types(pool, tenant_id)
+    for rel in relations:
+        storage = rel.get("storage_kind") or "foreign_key"
+        if storage == "foreign_key" and rel["source_object_type_urn"] == urn and rel["source_property"] in removed:
+            refs.append(f"RelationType {rel['name']} (foreign key {rel['source_property']!r})")
+        if storage == "object_backed" and rel.get("mid_object_type_urn") == urn:
+            for prop in (rel.get("mid_source_property"), rel.get("mid_target_property")):
+                if prop in removed:
+                    refs.append(f"RelationType {rel['name']} (mid property {prop!r})")
+    for action in await list_action_types(pool, tenant_id):
+        if action.get("target_object_type") != name:
+            continue
+        for edit in action.get("edits") or []:
+            prop = str(edit.get("property") or "").split(".", 1)[0] if isinstance(edit, dict) else None
+            if prop in removed:
+                refs.append(f"ActionType {action['name']} (edits {prop!r})")
+    for other in await list_object_types(pool, tenant_id):
+        for derived_name, rule in (other.get("derived_properties") or {}).items():
+            if not (isinstance(rule, dict) and rule.get("kind") == "link_aggregate"):
+                continue
+            if rule.get("property") in removed and _link_aggregate_end(relations, other["name"], rule) == urn:
+                refs.append(f"ObjectType {other['name']} (derived {derived_name!r} aggregates {rule['property']!r})")
+    edited = await pool.fetch(
+        "SELECT DISTINCT property_name FROM object_instance_edit "
+        "WHERE tenant_id = $1 AND object_type = $2 AND property_name = ANY($3::text[])",
+        tenant_id, name, sorted(removed),
+    )
+    for row in edited:
+        refs.append(f"instance edits on {row['property_name']!r}")
+    rows = await pool.fetch("SELECT name, definition FROM object_set WHERE object_type_urn = $1", urn)
+    for row in rows:
+        definition = row["definition"]
+        if isinstance(definition, str):
+            definition = json.loads(definition)
+        used = {
+            str(p.get("property") or "").split(".", 1)[0]
+            for p in (definition or {}).get("all", [])
+            if isinstance(p, dict)
+        }
+        for prop in sorted(used & removed):
+            refs.append(f"ObjectSet {row['name']} (filters on {prop!r})")
+    if refs:
+        raise ValueError(f"cannot remove propert{'y' if len(removed) == 1 else 'ies'} {sorted(removed)}: still used by {'; '.join(refs)}")
 
 
 async def _run_publish_validations(
@@ -178,6 +434,7 @@ async def _run_publish_validations(
     title_key = draft.get("title_key")
     lifecycle_status = draft.get("lifecycle_status") or "experimental"
     visibility = draft.get("visibility") or "normal"
+    assert_unique_property_names(draft["property_mapping"], derived_properties or {})
     validate_ot_metadata(
         property_mapping=draft["property_mapping"],
         primary_key=primary_key,
@@ -188,18 +445,31 @@ async def _run_publish_validations(
         deprecation_deadline=draft.get("deprecation_deadline"),
         replacement_urn=draft.get("replacement_urn"),
     )
-    if current and (current.get("lifecycle_status") or "experimental") in ("active", "promoted"):
+    if current:
         live_pk = current.get("primary_key") or "id"
         if primary_key != live_pk:
-            raise ValueError(
-                f"cannot change primary_key from {live_pk!r} to {primary_key!r} while "
-                f"lifecycle_status is active or promoted — deprecate or keep the existing key"
-            )
+            if (current.get("lifecycle_status") or "experimental") == "active":
+                raise ValueError(
+                    f"cannot change primary_key from {live_pk!r} to {primary_key!r} while "
+                    f"lifecycle_status is active — deprecate or keep the existing key"
+                )
+            held = await _instance_state_keyed_by_primary_key(pool, current)
+            if held:
+                raise ValueError(
+                    f"cannot change primary_key from {live_pk!r} to {primary_key!r}: "
+                    f"{', '.join(held)} are keyed by the current instance ids"
+                )
+        removed = (
+            set(current.get("property_mapping") or {}) | set(current.get("derived_properties") or {})
+        ) - (set(draft["property_mapping"]) | set(derived_properties or {}))
+        if removed:
+            await _assert_removed_properties_unreferenced(pool, current, removed)
     if implements:
         await _validate_implements(
             pool,
             tenant_id=draft["tenant_id"],
             object_type_name=object_type_name,
+            object_type_urn=draft["object_type_urn"],
             property_mapping=draft["property_mapping"],
             implements=implements,
             property_types=property_types,
@@ -284,6 +554,7 @@ async def _write_publish(
             f"cannot publish version {version} of {object_type_urn}: "
             f"live is already at version {live_version}"
         )
+    _assert_draft_is_current(object_type_urn, draft, live_version)
     # Prefer the locked read for the event payload — `previous_version`
     # passed by the caller may be stale after a concurrent publish.
     event_previous_version = live_version if live_version is not None else previous_version
@@ -291,15 +562,16 @@ async def _write_publish(
         "UPDATE object_type_version SET status = 'published', published_at = now() WHERE object_type_urn = $1 AND version = $2",
         object_type_urn, version,
     )
-    lifecycle = draft.get("lifecycle_status") or "experimental"
-    if lifecycle in ("experimental", "deprecated", "example") and isinstance(property_types, dict):
-        cascaded_props: dict = {}
-        for key, rule in property_types.items():
-            if isinstance(rule, dict):
-                cascaded_props[key] = {**rule, "lifecycle_status": lifecycle}
-            else:
-                cascaded_props[key] = rule
-        property_types = cascaded_props
+    from .value_types import pin_value_type_versions
+
+    # Typed properties validate against the Value Type revisions current
+    # at publish: a later Value Type edit reaches this ObjectType only
+    # through its next reviewed publish.
+    property_types = await pin_value_type_versions(conn, draft["tenant_id"], property_types)
+    await conn.execute(
+        "UPDATE object_type_version SET property_types = $1::jsonb WHERE object_type_urn = $2 AND version = $3",
+        json.dumps(property_types), object_type_urn, version,
+    )
 
     await conn.execute(
         """
@@ -321,13 +593,6 @@ async def _write_publish(
         draft.get("lifecycle_status") or "experimental", draft.get("visibility") or "normal", draft.get("icon"),
         draft.get("deprecation_reason"), draft.get("deprecation_deadline"), draft.get("replacement_urn"),
         object_type_urn,
-    )
-    from .relation_types import cascade_lifecycle_from_object_type
-
-    await cascade_lifecycle_from_object_type(
-        conn,
-        object_type_urn=object_type_urn,
-        lifecycle_status=draft.get("lifecycle_status") or "experimental",
     )
     event_id = uuid.uuid4().hex
     event = EventEnvelope(
@@ -368,6 +633,24 @@ async def publish_object_type_version(
     identity_url: Optional[str] = None,
     identity_token: Optional[str] = None,
 ) -> dict:
+    async with ontology_write_lock(pool, tenant_of(object_type_urn)):
+        return await _publish_object_type_version_unlocked(
+            pool,
+            object_type_urn=object_type_urn,
+            version=version,
+            identity_url=identity_url,
+            identity_token=identity_token,
+        )
+
+
+async def _publish_object_type_version_unlocked(
+    pool: asyncpg.Pool,
+    *,
+    object_type_urn: str,
+    version: int,
+    identity_url: Optional[str] = None,
+    identity_token: Optional[str] = None,
+) -> dict:
     """The only thing that ever updates the live `object_type` row past
     its bootstrap state — every other reader in this build
     (`resolver.py`, `serving_store.py`, `search.py`, every `/objects/...`
@@ -394,7 +677,8 @@ async def publish_object_type_version(
             f"cannot publish version {version} of {object_type_urn}: "
             f"live is already at version {previous_version}"
         )
-    object_type_name = current["name"] if current else object_type_urn.rsplit(":", 1)[-1]
+    _assert_draft_is_current(object_type_urn, draft, previous_version)
+    object_type_name = current["name"] if current else local_name(object_type_urn)
     implements = draft.get("implements") or []
     derived_properties = draft.get("derived_properties") or {}
     project_urn = draft.get("project_urn")

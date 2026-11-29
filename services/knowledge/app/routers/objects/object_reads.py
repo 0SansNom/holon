@@ -249,9 +249,7 @@ async def _read_object_link(
             "pageSize": page_size,
         }
     neighbor_type, neighbor_rows, direction = result
-    neighbor_ot = await ontology.get_object_type(
-        core.pool, ontology.object_type_urn(principal.tenant_id, core.WORKSPACE_ID, neighbor_type)
-    )
+    neighbor_ot = await ontology.get_object_type_by_name(core.pool, principal.tenant_id, neighbor_type)
     items = []
     link_objects = []
     for row in neighbor_rows:

@@ -12,8 +12,8 @@ from typing import Any, Optional
 import asyncpg
 
 from .lifecycle import REGISTRY_LIFECYCLE_STATUSES
-from .object_types import get_object_type
-from .urns import object_type_urn
+from .object_types import get_object_type, resolve_object_type_urn
+from .governance import governed
 
 VALID_OPS = frozenset({"eq", "neq", "in", "gt", "gte", "lt", "lte", "contains"})
 VALID_LIFECYCLE = REGISTRY_LIFECYCLE_STATUSES
@@ -137,6 +137,7 @@ def matches_predicates(instance: dict, definition: dict, property_mapping: dict)
     return True
 
 
+@governed
 async def create_object_set(
     pool: asyncpg.Pool,
     *,
@@ -154,8 +155,8 @@ async def create_object_set(
         raise ValueError(f"invalid lifecycle_status: {lifecycle_status!r}")
     if visibility not in VALID_VISIBILITY:
         raise ValueError(f"invalid visibility: {visibility!r}")
-    ot_urn = object_type_urn(tenant_id, workspace_id, object_type)
-    ot = await get_object_type(pool, ot_urn)
+    ot_urn = await resolve_object_type_urn(pool, tenant_id, object_type)
+    ot = await get_object_type(pool, ot_urn) if ot_urn else None
     if ot is None:
         raise ValueError(f"unknown ObjectType: {object_type}")
     validate_definition(definition, ot["property_mapping"], ot.get("property_types"))
@@ -184,6 +185,7 @@ async def create_object_set(
     return await get_object_set(pool, urn)  # type: ignore[return-value]
 
 
+@governed
 async def update_object_set(
     pool: asyncpg.Pool,
     *,

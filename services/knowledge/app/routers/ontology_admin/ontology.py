@@ -25,6 +25,32 @@ async def list_ontology_definitions(principal: Principal = Depends(core.current_
     return await ontology.list_object_types(core.pool, principal.tenant_id)
 
 
+@router.get("/ontology-versions")
+async def list_ontology_versions(
+    limit: int = 100, principal: Principal = Depends(core.current_principal)
+) -> list[dict]:
+    """The tenant's whole-ontology history, newest first, with what changed."""
+    return await ontology.list_ontology_versions(core.pool, principal.tenant_id, limit=max(1, min(limit, 500)))
+
+
+@router.get("/ontology-versions/{version}")
+async def get_ontology_version(version: int, principal: Principal = Depends(core.current_principal)) -> dict:
+    found = await ontology.get_ontology_version(core.pool, principal.tenant_id, version)
+    if found is None:
+        raise HolonError.not_found('OntologyVersionNotFound', f"unknown ontology version: {version}")
+    return found
+
+
+@router.get("/ontology-versions/{from_version}/diff/{to_version}")
+async def diff_ontology_versions(
+    from_version: int, to_version: int, principal: Principal = Depends(core.current_principal)
+) -> dict:
+    try:
+        return await ontology.diff_ontology_versions(core.pool, principal.tenant_id, from_version, to_version)
+    except LookupError as exc:
+        raise HolonError.not_found('OntologyVersionNotFound', str(exc)) from exc
+
+
 @router.get("/ontology/health-check")
 async def get_ontology_health_check(principal: Principal = Depends(core.current_principal)) -> list[dict]:
     """Structural anti-pattern detection (`ontology_health.py`) — registered
@@ -46,8 +72,7 @@ async def get_ontology_definition(name: str, principal: Principal = Depends(core
     `/catalog/datasets`, not by the PDP (row/column security has
     nothing to enforce on a definition with no rows).
     """
-    object_type_urn = ontology.object_type_urn(principal.tenant_id, workspace_id, name)
-    object_type = await ontology.get_object_type(core.pool, object_type_urn)
+    object_type = await ontology.get_object_type_by_name(core.pool, principal.tenant_id, name)
     if object_type is None:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}")
     return object_type

@@ -135,8 +135,7 @@ async def _invoke_function_side_effect(
             )
             return
         target_object_type = definition["target_object_type"]
-        object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, target_object_type)
-        object_type = await ontology.get_object_type(pool, object_type_urn)
+        object_type = await ontology.get_object_type_by_name(pool, tenant_id, target_object_type)
         row = await serving_store.get_instance(pool, target_object_type, tenant_id, instance_id)
         if object_type is None or row is None:
             return
@@ -179,8 +178,7 @@ async def _resolve_function_backed_edits(
     if registration is None:
         raise ValueError(f"{action_name}'s edit_function {function_name!r} is not a registered, active Function plugin")
 
-    object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    object_type_def = await ontology.get_object_type(pool, object_type_urn)
+    object_type_def = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
     if object_type_def is None:
         raise LookupError(f"{object_type} not found")
     instance_row = await _get_unmasked_instance(pool, object_type, tenant_id, workspace_id, instance_id)

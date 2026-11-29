@@ -6,6 +6,7 @@ from typing import Optional
 
 import asyncpg
 
+from .governance import governed, ontology_write_lock
 from .lifecycle import normalize_deprecation_metadata
 from .interface_contract import (  # noqa: F401
     _INTERFACE_PROPERTY_TYPE_KINDS,
@@ -24,6 +25,7 @@ from .interface_contract import (  # noqa: F401
     property_type_binding_key,
     property_types_tighten,
     relation_other_endpoint,
+    relation_traversals,
     resolve_interface_property_path,
     validate_interface_property_types,
     validate_link_constraints,
@@ -31,6 +33,7 @@ from .interface_contract import (  # noqa: F401
 )
 
 
+@governed
 async def create_interface_type(
     pool: asyncpg.Pool,
     *,
@@ -128,6 +131,26 @@ async def update_interface_type(
     the key referenced from every ObjectType's `implements` list.
     `None` means "leave unchanged".
     """
+    async with ontology_write_lock(pool, tenant_id):
+        return await _update_interface_type_unlocked(pool, **{k: v for k, v in locals().items() if k != "pool"})
+
+
+async def _update_interface_type_unlocked(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    name: str,
+    required_properties: Optional[list[str]] = None,
+    required_actions: Optional[list[str]] = None,
+    description: Optional[str] = None,
+    lifecycle_status: Optional[str] = None,
+    deprecation_reason: Optional[str] = None,
+    deprecation_deadline=None,
+    replacement_urn: Optional[str] = None,
+    property_types: Optional[dict] = None,
+    link_constraints: Optional[list] = None,
+    parent_interfaces: Optional[list] = None,
+) -> dict:
     current = await get_interface_type(pool, tenant_id, name)
     if current is None:
         raise ValueError(f"unknown interface: {name!r}")
@@ -291,6 +314,11 @@ async def delete_interface_type(
     convention), published implementers (direct or via child extends),
     and child interfaces that still extend this one.
     """
+    async with ontology_write_lock(pool, tenant_id):
+        return await _delete_interface_type_unlocked(pool, tenant_id=tenant_id, name=name)
+
+
+async def _delete_interface_type_unlocked(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> dict:
     current = await get_interface_type(pool, tenant_id, name)
     if current is None:
         raise ValueError(f"unknown interface: {name!r}")
@@ -310,6 +338,23 @@ async def delete_interface_type(
             f"cannot delete interface {name!r}: "
             f"{len(implementers)} implementer(s) still declare it — {implementers}"
         )
+    actions = [
+        row["name"] for row in await pool.fetch(
+            "SELECT name FROM action_type WHERE tenant_id = $1 AND target_interface = $2 ORDER BY name",
+            tenant_id, name,
+        )
+    ]
+    if actions:
+        raise ValueError(f"cannot delete interface {name!r}: ActionTypes {actions} target it")
+    linking = [
+        iface["name"] for iface in await list_interface_types(pool, tenant_id)
+        if any(
+            c.get("target_kind") == "interface" and c.get("target") == name
+            for c in iface.get("link_constraints") or []
+        )
+    ]
+    if linking:
+        raise ValueError(f"cannot delete interface {name!r}: link constraints on {linking} target it")
     await pool.execute(
         "DELETE FROM interface_type WHERE tenant_id = $1 AND name = $2",
         tenant_id,

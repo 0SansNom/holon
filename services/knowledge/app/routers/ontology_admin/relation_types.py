@@ -97,8 +97,8 @@ async def update_relation_type(
     here — they're the structural identity of the link. See
     `ontology/relation_types.py`'s `update_relation_type` docstring.
     """
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    current = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    current = await ontology.get_relation_type(core.pool, urn) if urn else None
     if current is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "write")
@@ -151,8 +151,8 @@ async def update_relation_type(
 
 @router.get("/relation-types/{name}")
 async def get_relation_type(name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -163,8 +163,8 @@ async def get_relation_type(name: str, principal: Principal = Depends(core.curre
 async def get_relation_type_permissions(
     name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -197,8 +197,8 @@ async def get_relation_type_writeback_status(
     """
     from ... import link_overlays
 
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -232,8 +232,8 @@ async def get_relation_type_writeback_status(
 async def delete_relation_type(
     name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    current = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    current = await ontology.get_relation_type(core.pool, urn) if urn else None
     if current is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "approve")
@@ -282,8 +282,7 @@ async def create_relation_type(request: RelationTypeRequest, principal: Principa
     if not decision.allowed:
         raise HolonError.forbidden("PermissionDenied", decision.reason)
 
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, request.name)
-    if await ontology.get_relation_type(core.pool, urn) is not None:
+    if await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('RelationTypeAlreadyExists', f"RelationType already exists: {request.name}")
 
     project_urn = await _validate_optional_project_urn(request.project_urn)
