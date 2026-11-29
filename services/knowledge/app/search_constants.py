@@ -35,6 +35,9 @@ _INDEX_MAPPING = {
             "confidential_props": {"type": "object", "dynamic": True},
             "index_generation": {"type": "long"},
             "indexed_at": {"type": "double"},
+            "conj_markings": {"type": "keyword"},
+            "conj_count": {"type": "integer"},
+            "marking_groups": {"type": "object", "enabled": False},
         },
     }
 }

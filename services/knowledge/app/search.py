@@ -18,6 +18,8 @@ from .search_documents import (  # noqa: F401
     _principal_marking_tokens,
     _rebac_object_type_filter,
     _required_marking_tokens,
+    groups_from_meta,
+    hit_passes_marking_groups,
     _searchable_columns,
     _sortable_prop_values,
     _struct_field_text_fragments,
@@ -100,6 +102,9 @@ _MAPPING_ADDITIONS = {
         "confidential_props": {"type": "object", "dynamic": True},
         "index_generation": {"type": "long"},
         "indexed_at": {"type": "double"},
+        "conj_markings": {"type": "keyword"},
+        "conj_count": {"type": "integer"},
+        "marking_groups": {"type": "object", "enabled": False},
     },
 }
 
@@ -122,6 +127,18 @@ async def count_outside_policy(base_url: str, password: str) -> int:
         response.raise_for_status()
         return int(response.json().get("count", 0))
 
+async def marking_groups_by_instance(pool, tenant_id: str, instance_markings: dict[str, list[str]]) -> dict[str, list[dict]]:
+    """Category groups for each instance, used to index disjunctive markings."""
+    from .ontology.markings import marking_authz_meta
+
+    names = sorted({name for markings in instance_markings.values() for name in markings})
+    meta = await marking_authz_meta(pool, tenant_id, names) if names else []
+    return {
+        instance_id: groups_from_meta(markings, meta)
+        for instance_id, markings in instance_markings.items()
+    }
+
+
 async def index_rows(
     base_url: str,
     password: str,
@@ -135,6 +152,7 @@ async def index_rows(
     shared_property_types: dict | None = None,
     property_classifications: dict[str, str] | None = None,
     instance_markings: dict[str, list[str]] | None = None,
+    instance_marking_groups: dict[str, list[dict]] | None = None,
     index_generation: int | None = None,
     indexed_at: float | None = None,
 ) -> None:
@@ -154,6 +172,7 @@ async def index_rows(
             shared_property_types=shared_property_types,
             property_classifications=property_classifications,
             instance_markings=(instance_markings or {}).get(str(row["id"])),
+            marking_groups=(instance_marking_groups or {}).get(str(row["id"])),
         )
         document["index_generation"] = generation
         document["indexed_at"] = stamped_at
@@ -193,6 +212,7 @@ async def search(
     from . import policy
 
     include_confidential = await policy.confidential_visible(principal)
+    fetch_size = min(max(size, 1) * 3, 200)
     query = build_search_query(
         principal=principal,
         query_text=query_text,
@@ -200,7 +220,7 @@ async def search(
         object_type=object_type,
         object_types=object_types,
         from_=from_,
-        size=size,
+        size=fetch_size,
         selectable_props=selectable_props,
         property_filters=property_filters,
         allow_leading_wildcards=allow_leading_wildcards,
@@ -214,12 +234,16 @@ async def search(
         body = response.json()
 
     hits = body["hits"]["hits"]
+    visible = [hit for hit in hits if hit_passes_marking_groups(hit["_source"], held_markings)]
+    dropped = len(hits) - len(visible)
+    visible = visible[:size]
     aggregations = body.get("aggregations") or {}
     facet_buckets = aggregations.get("object_types", {}).get("buckets", [])
     return {
         "total": body["hits"]["total"]["value"],
+        "markingPageShort": dropped > 0 and len(visible) < size and len(hits) == fetch_size,
         "results": [
-            present_search_hit(hit["_source"], include_confidential=include_confidential) for hit in hits
+            present_search_hit(hit["_source"], include_confidential=include_confidential) for hit in visible
         ],
         "facets": {bucket["key"]: bucket["doc_count"] for bucket in facet_buckets},
         "property_facets": _merge_property_facets(

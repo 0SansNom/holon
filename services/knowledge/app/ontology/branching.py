@@ -15,6 +15,7 @@ from .publishing import (
     rebase_object_type_version,
     _run_publish_validations,
     _write_publish,
+    precheck_project_scope,
     propose_object_type_version,
 )
 
@@ -179,10 +180,15 @@ async def review_branch(
         raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
 
     if decision == "approved":
+        checked = await precheck_project_scope(
+            pool, object_type_urn=object_type_urn, version=branch["version"],
+            identity_url=identity_url, identity_token=identity_token,
+        )
         async with ontology_write_lock(pool, tenant_of(object_type_urn)):
             await _merge_branch_unlocked(
                 pool, branch=branch, object_type_urn=object_type_urn, reviewer_urn=reviewer_urn,
                 note=note, identity_url=identity_url, identity_token=identity_token,
+                checked_project_urn=checked,
             )
     else:
         await pool.execute(
@@ -202,6 +208,7 @@ async def _merge_branch_unlocked(
     note: Optional[str],
     identity_url: Optional[str],
     identity_token: Optional[str],
+    checked_project_urn: Optional[str] = None,
 ) -> None:
     decision = "approved"
     draft_version = branch["version"]
@@ -249,6 +256,7 @@ async def _merge_branch_unlocked(
         interface_property_bindings=interface_property_bindings,
         identity_url=identity_url,
         identity_token=identity_token,
+        checked_project_urn=checked_project_urn,
     )
 
     # Atomic: review record + publish + branch merge in one transaction.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Optional
 
 import asyncpg
@@ -17,7 +18,31 @@ from .lifecycle import (
     normalize_deprecation_metadata,
 )
 
+logger = logging.getLogger(__name__)
+
 INITIAL_CLASSIFICATION = "internal"
+
+
+def _tenant_of_urn(urn: str) -> str | None:
+    if not urn.startswith("hl:"):
+        return None
+    try:
+        return tenant_of(urn)
+    except Exception:
+        return None
+
+
+async def _see_epoch(pool, tenant_id: str | None) -> None:
+    """Drop this process's cached definitions when another replica has written."""
+    if not tenant_id:
+        return
+    try:
+        epoch = await pool.fetchval("SELECT epoch FROM ontology_epoch WHERE tenant_id = $1", tenant_id)
+    except Exception:
+        logger.exception("ontology epoch read failed for %s; dropping cached definitions", tenant_id)
+        definition_cache.drop_tenant(tenant_id)
+        return
+    definition_cache.observe_epoch(tenant_id, int(epoch or 0))
 
 VALID_VISIBILITIES = frozenset({"prominent", "normal", "hidden"})
 
@@ -31,7 +56,7 @@ _OT_JSONB_KEYS: tuple[str, ...] = (
     "link_constraint_bindings", "interface_property_bindings", "column_classification",
 )
 # object_type_version has no column_classification column.
-_OTV_JSONB_KEYS: tuple[str, ...] = _OT_JSONB_KEYS[:-1]
+_OTV_JSONB_KEYS: tuple[str, ...] = _OT_JSONB_KEYS[:-1] + ("renamed_properties",)
 
 # Scalar metadata mirrored on live + version rows.
 _OT_META_KEYS: tuple[str, ...] = (
@@ -124,6 +149,18 @@ async def snapshot_initial_version(conn, urn: str) -> None:
     )
 
 
+async def snapshot_live_as_published(conn, urn: str) -> None:
+    """History row for the live definition at its current version number."""
+    await conn.execute(
+        f"""
+        INSERT INTO object_type_version (object_type_urn, tenant_id, version, {_OTV_SNAPSHOT_COLUMNS}, status, published_at)
+        SELECT urn, tenant_id, version, {_OTV_SNAPSHOT_COLUMNS}, 'published', now()
+        FROM object_type WHERE urn = $1
+        """,
+        urn,
+    )
+
+
 def _with_effective_lifecycle(parsed: dict) -> dict:
     """Adds `properties` (one entry per property, every map joined) and
     `effective_property_lifecycle`: each property's own status capped by
@@ -206,6 +243,7 @@ async def create_object_type(
 
 
 async def get_object_type_by_dataset(pool: asyncpg.Pool, tenant_id: str, source_dataset_urn: str) -> dict | None:
+    await _see_epoch(pool, tenant_id)
     cache_key = definition_cache.object_type_dataset_key(tenant_id, source_dataset_urn)
     if definition_cache.has(cache_key):
         return definition_cache.get(cache_key)
@@ -221,6 +259,7 @@ async def get_object_type_by_dataset(pool: asyncpg.Pool, tenant_id: str, source_
 async def resolve_object_type_urn(pool, tenant_id: str, name: str) -> Optional[str]:
     """An ObjectType's name is unique per tenant; its URN records the
     workspace it was created in, so it cannot be rebuilt from the name."""
+    await _see_epoch(pool, tenant_id)
     cache_key = definition_cache.object_type_name_key(tenant_id, name)
     if definition_cache.has(cache_key):
         return definition_cache.get(cache_key)
@@ -238,6 +277,7 @@ async def get_object_type_by_name(pool, tenant_id: str, name: str) -> dict | Non
 
 
 async def get_object_type(pool: asyncpg.Pool, urn: str) -> dict | None:
+    await _see_epoch(pool, _tenant_of_urn(urn))
     cache_key = definition_cache.object_type_key(urn)
     if definition_cache.has(cache_key):
         return definition_cache.get(cache_key)
@@ -281,6 +321,7 @@ async def upsert_property_classification(
 
 
 async def get_property_classifications(pool: asyncpg.Pool, object_type_urn: str) -> dict[str, str]:
+    await _see_epoch(pool, _tenant_of_urn(object_type_urn))
     cache_key = definition_cache.property_classifications_key(object_type_urn)
     if definition_cache.has(cache_key):
         return definition_cache.get(cache_key) or {}
@@ -294,6 +335,7 @@ async def get_property_classifications(pool: asyncpg.Pool, object_type_urn: str)
 
 async def list_object_types(pool: asyncpg.Pool, tenant_id: str) -> list[dict]:
     """List all ObjectTypes for a tenant."""
+    await _see_epoch(pool, tenant_id)
     cache_key = definition_cache.object_type_list_key(tenant_id)
     if definition_cache.has(cache_key):
         return definition_cache.get(cache_key) or []

@@ -424,12 +424,6 @@ async def _update_relation_type_unlocked(
         mid_object_type_urn=new_mid_urn,
         mid_source_property=new_mid_src,
         mid_target_property=new_mid_tgt,
-        # Legacy rows predating the rule stay editable (e.g. to deprecate
-        # them); only a change to cardinality/storage must comply.
-        enforce_fk_cardinality=(
-            new_cardinality != current["cardinality"]
-            or new_storage != (current.get("storage_kind") or "foreign_key")
-        ),
     )
     if new_storage == "object_backed":
         _validate_endpoint_properties(

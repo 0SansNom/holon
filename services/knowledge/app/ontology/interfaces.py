@@ -6,6 +6,7 @@ from typing import Optional
 
 import asyncpg
 
+from .urns import validate_definition_name
 from .governance import governed, ontology_write_lock
 from .lifecycle import normalize_deprecation_metadata
 from .interface_contract import (  # noqa: F401
@@ -50,6 +51,7 @@ async def create_interface_type(
     link_constraints: Optional[list] = None,
     parent_interfaces: Optional[list] = None,
 ) -> dict:
+    validate_definition_name(name, kind="interface")
     dep = normalize_deprecation_metadata(
         lifecycle_status,
         deprecation_reason=deprecation_reason,

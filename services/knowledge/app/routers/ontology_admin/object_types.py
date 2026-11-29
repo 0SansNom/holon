@@ -17,7 +17,7 @@ from ._auth import (
     IDENTITY_URL,
     _ALLOWED_CLASSIFICATIONS,
     _authorize_ontology_governance,
-    _authorize_ontology_write,
+    _object_type_for_governance,
     _identity_validation_token,
     _link_object_type_to_project,
 )
@@ -139,11 +139,7 @@ async def propose_object_type_version(
     Workspace `write` (editor+), same tier as branch creation — publishing
     and review stay `approve` (admin-only).
     """
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.propose_object_type_version(
             core.pool,
@@ -192,11 +188,7 @@ async def publish_object_type_version(
     and updates the live `object_type` row — the only thing that
     ever does, past its bootstrap-seeded state.
     """
-    await _authorize_ontology_governance(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "approve")
     try:
         result = await ontology.publish_object_type_version(
             core.pool,
@@ -224,11 +216,7 @@ async def reindex_object_type_search_route(
     workspace_id: str = Depends(core.current_workspace),
 ) -> dict:
     """Rebuild OpenSearch documents for one ObjectType from the serving store."""
-    await _authorize_ontology_governance(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from None
+    object_type_urn = await _object_type_for_governance(principal, name, "approve")
     opensearch_url = os.environ["HOLON_OPENSEARCH_URL"]
     opensearch_password = os.environ["HOLON_OPENSEARCH_PASSWORD"]
     try:
@@ -280,11 +268,7 @@ async def create_branch(name: str, request: CreateBranchRequest, principal: Prin
     work — same `write`-tier (editor+) gate `propose_object_type_version`
     itself uses, one level up.
     """
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.create_branch(
             core.pool,
@@ -337,11 +321,7 @@ async def update_branch_draft(
     """Follow-up to a `changes_requested` review: proposes a new draft
     version and moves the branch's pointer to it — the branch stays open.
     """
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.update_branch_draft(
             core.pool,
@@ -367,11 +347,7 @@ async def rebase_object_type_version(
 ) -> dict:
     """Re-applies a stale draft's own changes onto the current live version
     as a new draft (publishing a stale draft is refused)."""
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.rebase_object_type_version(core.pool, object_type_urn=object_type_urn, version=version)
     except ValueError as exc:
@@ -380,6 +356,8 @@ async def rebase_object_type_version(
 
 class RenamePropertyRequest(BaseModel):
     new_name: str
+    # Rename inside this draft instead of starting from live.
+    from_version: Optional[int] = None
 
 
 @router.post("/ontology/{name}/properties/{property_name}/rename")
@@ -391,14 +369,11 @@ async def rename_property(
     workspace_id: str = Depends(core.current_workspace),
 ) -> dict:
     """Proposes a draft renaming the property in every per-property map."""
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.propose_property_rename(
-            core.pool, object_type_urn=object_type_urn, old=property_name, new=request.new_name
+            core.pool, object_type_urn=object_type_urn, old=property_name, new=request.new_name,
+            from_version=request.from_version,
         )
     except ValueError as exc:
         raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
@@ -408,11 +383,7 @@ async def rename_property(
 async def rebase_branch(
     name: str, branch_name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    await _authorize_ontology_write(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "write")
     try:
         return await ontology.rebase_branch(core.pool, object_type_urn=object_type_urn, branch_name=branch_name)
     except ValueError as exc:
@@ -429,11 +400,7 @@ async def review_branch(
     (`implements`/`derived_properties`) and the `knowledge.objecttype.published`
     event still apply unchanged.
     """
-    await _authorize_ontology_governance(principal, workspace_id)
-    try:
-        object_type_urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id, workspace_id=workspace_id)
-    except KeyError as exc:
-        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    object_type_urn = await _object_type_for_governance(principal, name, "approve")
     try:
         result = await ontology.review_branch(
             core.pool,

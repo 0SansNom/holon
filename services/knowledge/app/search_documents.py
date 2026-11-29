@@ -199,6 +199,7 @@ def build_search_document(
     shared_property_types: dict | None = None,
     property_classifications: dict[str, str] | None = None,
     instance_markings: list[str] | None = None,
+    marking_groups: list[dict] | None = None,
 ) -> dict[str, Any]:
     """One OpenSearch document. Confidential values never enter ``text`` or ``props``."""
     classifications = property_classifications or {}
@@ -241,6 +242,16 @@ def build_search_document(
     if required:
         document["required_markings"] = required
         document["required_marking_count"] = len(required)
+    if marking_groups:
+        document["marking_groups"] = marking_groups
+        conjunctive = [
+            name
+            for group in marking_groups
+            if group.get("category_type") != "DISJUNCTIVE"
+            for name in group.get("names") or []
+        ]
+        document["conj_markings"] = [f"mark:{name}" for name in conjunctive]
+        document["conj_count"] = len(conjunctive)
     props = _keyword_prop_values(row, property_mapping, property_types)
     public_props = {key: value for key, value in props.items() if key not in secret_names}
     secret_props = {key: value for key, value in props.items() if key in secret_names}
@@ -249,6 +260,48 @@ def build_search_document(
     if secret_props:
         document["confidential_props"] = secret_props
     return document
+
+def groups_from_meta(names: list[str], meta: list[dict]) -> list[dict]:
+    """Group applied marking names by category for the search document.
+
+    A name missing from the registry is its own conjunctive group, so a
+    principal who does not hold it cannot see the document.
+    """
+    by_name = {item["name"]: item for item in meta}
+    grouped: dict[str, dict] = {}
+    for name in names:
+        item = by_name.get(name) or {
+            "name": name,
+            "category_id": f"unknown:{name}",
+            "category_type": "CONJUNCTIVE",
+        }
+        category_id = item["category_id"]
+        bucket = grouped.setdefault(
+            category_id,
+            {"category_id": category_id, "category_type": item["category_type"], "names": []},
+        )
+        bucket["names"].append(name)
+    return list(grouped.values())
+
+
+def hit_passes_marking_groups(source: dict[str, Any], held_markings: list[str] | None) -> bool:
+    """Same category rules as object reads. Documents without groups keep the index clause."""
+    from .ontology.markings import category_groups_satisfied
+
+    if "marking_groups" not in source and "conj_count" not in source:
+        return True
+    groups = source.get("marking_groups") or []
+    if not groups:
+        return not source.get("required_markings")
+    meta = [
+        {"name": name, "category_id": group["category_id"], "category_type": group["category_type"]}
+        for group in groups
+        for name in group.get("names") or []
+    ]
+    held = set(held_markings or [])
+    flags = {item["name"]: item["name"] in held for item in meta}
+    return category_groups_satisfied(meta, flags)
+
 
 def _required_marking_tokens(markings: list[str] | None) -> list[str]:
     return [f"mark:{name}" for name in (markings or []) if name]
@@ -261,19 +314,54 @@ def _rebac_object_type_filter(allowed_object_types: list[str]) -> dict[str, Any]
     return {"terms": {"object_type": list(allowed_object_types)}}
 
 def _marking_filter(held_marking_tokens: list[str]) -> dict[str, Any]:
-    """Unmarked documents stay visible. Marked documents require the
-    principal to hold every `required_markings` token (terms_set).
+    """Unmarked documents stay visible.
+
+    Documents indexed with category groups (`conj_count` present) match
+    when every conjunctive marking is held. Disjunctive groups are checked
+    afterwards with the same evaluator as object reads. Older documents,
+    which have no `conj_count`, still require every marking token.
     """
+    terms_set = {
+        "terms_set": {
+            "required_markings": {
+                "terms": held_marking_tokens,
+                "minimum_should_match_field": "required_marking_count",
+            }
+        }
+    }
     return {
         "bool": {
             "should": [
                 {"bool": {"must_not": {"exists": {"field": "required_markings"}}}},
                 {
-                    "terms_set": {
-                        "required_markings": {
-                            "terms": held_marking_tokens,
-                            "minimum_should_match_field": "required_marking_count",
-                        }
+                    "bool": {
+                        "must": [
+                            {"bool": {"must_not": {"exists": {"field": "conj_count"}}}},
+                            terms_set,
+                        ]
+                    }
+                },
+                {
+                    "bool": {
+                        "must": [
+                            {"exists": {"field": "conj_count"}},
+                            {
+                                "bool": {
+                                    "should": [
+                                        {"term": {"conj_count": 0}},
+                                        {
+                                            "terms_set": {
+                                                "conj_markings": {
+                                                    "terms": held_marking_tokens,
+                                                    "minimum_should_match_field": "conj_count",
+                                                }
+                                            }
+                                        },
+                                    ],
+                                    "minimum_should_match": 1,
+                                }
+                            },
+                        ]
                     }
                 },
             ],

@@ -38,6 +38,7 @@ from holon_common import Principal, build_urn, outbox
 
 from .approval import (
     APPROVAL_TTL,
+    assert_not_self_approval,
     get_approval,
     list_approvals,
     reject_action,
@@ -55,6 +56,7 @@ from .declarative import (
     revert_declarative_action,
     validate_generic_action,
 )
+from .declarative_edits import _bind_invocation_id
 from .hardcoded import (
     _event,
     WORKFLOW_ENGINE_URN_NAME,
@@ -283,6 +285,19 @@ async def _apply_now(
                 json.dumps(edits_for_invocation) if edits_for_invocation is not None else None,
                 json.dumps(prior_for_invocation) if prior_for_invocation is not None else None,
             )
+            if object_type is not None and instance_id is not None:
+                from ..action_structural import property_edit_keys
+
+                await _bind_invocation_id(
+                    conn,
+                    tenant_id=tenant_id,
+                    object_type=object_type,
+                    instance_id=instance_id,
+                    property_names=property_edit_keys(result),
+                    invocation_id=invocation_id,
+                    at=at,
+                    actor_urn=actor.urn,
+                )
             await outbox.enqueue(conn, event)
 
     await _invoke_function_side_effect(
@@ -346,6 +361,9 @@ async def approve_action(
     preview = await pool.fetchrow("SELECT * FROM action_approval WHERE id = $1", approval_id)
     if preview is None:
         raise LookupError(f"approval {approval_id} not found")
+    from holon_common.urn import parse as parse_urn
+
+    workspace_id = parse_urn(preview["instance_urn"]).workspace
 
     definition = await _get_action_definition(pool, preview["tenant_id"], preview["action_name"])
     if definition is None:
@@ -371,6 +389,7 @@ async def approve_action(
                 raise ValueError(f"approval {approval_id} is already {row['status']}")
             if row["expires_at"] < datetime.now(timezone.utc):
                 raise ValueError(f"approval {approval_id} has expired")
+            assert_not_self_approval(row["requested_by_urn"], decider.urn)
 
             action_name = row["action_name"]
             tenant_id = row["tenant_id"]
@@ -407,11 +426,24 @@ async def approve_action(
                 decider.urn, at, note, approval_id,
             )
             invocation_id = await conn.fetchval(
-                "INSERT INTO action_invocation (tenant_id, action_name, instance_urn, actor_urn, actor_type, reason, edits, prior_values) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb) RETURNING id",
+                "INSERT INTO action_invocation (tenant_id, action_name, instance_urn, actor_urn, actor_type, reason, edits, prior_values, approval_id) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9) RETURNING id",
                 tenant_id, action_name, instance_urn, decider.urn, decider.type, reason,
                 json.dumps(edits_for_invocation) if edits_for_invocation is not None else None,
                 json.dumps(prior_for_invocation) if prior_for_invocation is not None else None,
+                approval_id,
+            )
+            from ..action_structural import property_edit_keys
+
+            await _bind_invocation_id(
+                conn,
+                tenant_id=tenant_id,
+                object_type=object_type,
+                instance_id=instance_id,
+                property_names=property_edit_keys(result),
+                invocation_id=invocation_id,
+                at=at,
+                actor_urn=decider.urn,
             )
             event_payload = {"action_name": action_name, "instance_urn": instance_urn, "reason": reason, "approval_id": approval_id}
             if writeback_edits is not None:
@@ -460,6 +492,9 @@ async def compensate_from_workflow_engine(pool: asyncpg.Pool, *, approval_id: in
         raise ValueError(f"approval {approval_id} is {row['status']}, not approved — nothing to compensate")
 
     instance_urn = row["instance_urn"]
+    from holon_common.urn import parse as parse_urn
+
+    workspace_id = parse_urn(instance_urn).workspace
     decider = Principal(
         urn=build_urn(row["tenant_id"], "global", "service-account", WORKFLOW_ENGINE_URN_NAME),
         type="service_account",

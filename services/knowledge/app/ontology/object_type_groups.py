@@ -14,6 +14,7 @@ import json
 import asyncpg
 
 from .object_types import resolve_object_type_urn
+from .urns import validate_definition_name
 from .governance import governed
 
 
@@ -27,6 +28,7 @@ async def create_object_type_group(
     description: str,
     object_types: list[str],
 ) -> dict:
+    validate_definition_name(name, kind="ObjectTypeGroup")
     if await get_object_type_group(pool, tenant_id, name) is not None:
         raise ValueError(f"an ObjectType group named {name!r} already exists")
     return await _write_object_type_group(

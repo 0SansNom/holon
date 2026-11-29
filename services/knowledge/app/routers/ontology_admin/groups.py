@@ -134,8 +134,7 @@ async def create_object_set(request: ObjectSetRequest, principal: Principal = De
 
 @router.get("/object-sets/{name}")
 async def get_object_set(name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
-    urn = ontology.object_set_urn(principal.tenant_id, workspace_id, name)
-    row = await ontology.get_object_set(core.pool, urn)
+    row = await ontology.get_object_set_by_name(core.pool, principal.tenant_id, name)
     if row is None:
         raise HolonError.not_found('ObjectSetNotFound', f"unknown object set: {name}")
     return row
@@ -145,7 +144,10 @@ async def get_object_set(name: str, principal: Principal = Depends(core.current_
 async def update_object_set(
     name: str, request: UpdateObjectSetRequest, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    await _authorize_ontology_governance(principal, workspace_id)
+    current = await ontology.get_object_set_by_name(core.pool, principal.tenant_id, name)
+    if current is None:
+        raise HolonError.not_found('ObjectSetNotFound', f"unknown object set: {name}")
+    await _authorize_ontology_governance(principal, current["workspace_id"])
     try:
         return await ontology.update_object_set(
             core.pool,
@@ -170,13 +172,12 @@ async def update_object_set(
 @router.get("/object-sets/{name}/objects")
 async def evaluate_object_set(name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
     """Evaluate the set filter against live instances — PDP-gated via `_resolve_many`."""
-    urn = ontology.object_set_urn(principal.tenant_id, workspace_id, name)
-    obj_set = await ontology.get_object_set(core.pool, urn)
+    obj_set = await ontology.get_object_set_by_name(core.pool, principal.tenant_id, name)
     if obj_set is None:
         raise HolonError.not_found('ObjectSetNotFound', f"unknown object set: {name}")
     if obj_set.get("visibility") == "hidden":
         try:
-            await _authorize_ontology_governance(principal, workspace_id)
+            await _authorize_ontology_governance(principal, obj_set["workspace_id"])
         except HolonError:
             # A hidden set stays absent. The governance denial must not remain
             # the cause, or a log of this 404 shows that the set exists.

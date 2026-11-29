@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
@@ -22,6 +22,8 @@ from .declarative_edits import (  # noqa: F401
     _apply_instance_edit_rows,
     _compensate_declarative_action,
     _get_unmasked_instance,
+    _load_masked_instance,
+    _referenced_instance_for_principal,
     _write_instance_edits,
     revert_declarative_action,
 )
@@ -108,16 +110,20 @@ async def validate_generic_action(
         value = parameters[name]
         if declaration.get("kind", "value_type") == "object_reference":
             referenced_type = declaration["object_type"]
-            referenced_instance = await _get_unmasked_instance(
-                pool, referenced_type, tenant_id, workspace_id, str(value)
+            referenced_instance = await _referenced_instance_for_principal(
+                pool,
+                referenced_type,
+                tenant_id,
+                workspace_id,
+                str(value),
+                principal,
             )
             if referenced_instance is None:
                 _fail_param(name, f"parameter {name!r}: {referenced_type}/{value} does not exist", required=required)
                 continue
             set_name = declaration.get("object_set")
             if set_name:
-                set_urn = ontology.object_set_urn(tenant_id, workspace_id, set_name)
-                obj_set = await ontology.get_object_set(pool, set_urn)
+                obj_set = await ontology.get_object_set_by_name(pool, tenant_id, set_name)
                 if obj_set is None:
                     _fail_param(name, f"parameter {name!r}: unknown object_set {set_name!r}", required=required)
                     continue
@@ -185,7 +191,9 @@ async def validate_generic_action(
             if type_error is not None:
                 messages.append(type_error)
 
-    instance_row = await _get_unmasked_instance(pool, object_type, tenant_id, workspace_id, instance_id)
+    instance_row = await _load_masked_instance(
+        pool, object_type, tenant_id, workspace_id, instance_id, principal
+    )
     if instance_row is None:
         raise LookupError(f"{object_type}/{instance_id} not found")
 
@@ -226,7 +234,8 @@ async def request_generic_action(
     Validation failures raise ``ActionValidationError`` (HTTP 400
     ``ActionValidationFailed`` on public routes).
     """
-    from . import APPROVAL_TTL, _apply_now
+    from . import _apply_now
+    from .approval import bounded_approval_ttl
 
     report = await validate_generic_action(
         pool,
@@ -250,8 +259,7 @@ async def request_generic_action(
             object_type=object_type, instance_id=instance_id, parameters=parameters,
         )
 
-    ttl = timedelta(seconds=ttl_seconds) if ttl_seconds is not None else APPROVAL_TTL
-    expires_at = datetime.now(timezone.utc) + ttl
+    expires_at = datetime.now(timezone.utc) + bounded_approval_ttl(ttl_seconds)
     event = _event(
         event_type="knowledge.action.requested",
         tenant_id=tenant_id,

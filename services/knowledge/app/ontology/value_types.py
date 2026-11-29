@@ -9,6 +9,7 @@ import asyncpg
 from holon_common import build_urn
 
 from .lifecycle import normalize_deprecation_metadata
+from .urns import validate_definition_name
 from .governance import governed
 from .value_type_validate import (  # noqa: F401
     BASE_TYPES,
@@ -91,6 +92,7 @@ async def create_value_type(
     deprecation_deadline=None,
     replacement_urn: Optional[str] = None,
 ) -> dict:
+    validate_definition_name(name, kind="ValueType")
     if base_type not in BASE_TYPES:
         raise ValueError(f"unknown base_type: {base_type!r} (expected one of {sorted(BASE_TYPES)})")
     dep = normalize_deprecation_metadata(

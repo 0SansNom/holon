@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 import asyncpg
 
@@ -219,25 +220,42 @@ async def _materialize_sync(
 
     shared_rows = await ontology.list_shared_property_types(pool, tenant_id)
     shared_by_name = {row["api_name"]: row for row in shared_rows}
+    tombstoned = await serving_store.list_tombstoned_ids(pool, object_type_name, tenant_id)
+    eligible = [row for row in index_rows if str(row.get("id")) not in tombstoned]
     instance_markings = await ontology.get_instance_markings_bulk(
         pool,
         object_type_urn=object_type_urn,
         tenant_id=tenant_id,
-        instance_ids=[str(row["id"]) for row in index_rows],
+        instance_ids=[str(row["id"]) for row in eligible],
     )
+    marking_groups = await search.marking_groups_by_instance(pool, tenant_id, instance_markings)
     classifications = await ontology.get_property_classifications(pool, object_type_urn)
-    await search.index_rows(
+    generation = time.time_ns()
+    indexed_at = time.time()
+    if eligible:
+        await search.index_rows(
+            opensearch_url,
+            opensearch_password,
+            object_type_name=object_type_name,
+            tenant_id=tenant_id,
+            classification=(object_type or dynamic_type)["classification"],
+            property_mapping=property_mapping,
+            rows=eligible,
+            property_types=property_types,
+            shared_property_types=shared_by_name,
+            property_classifications=classifications,
+            instance_markings=instance_markings,
+            instance_marking_groups=marking_groups,
+            index_generation=generation,
+            indexed_at=indexed_at,
+        )
+    await search.delete_object_type_documents(
         opensearch_url,
         opensearch_password,
         object_type_name=object_type_name,
         tenant_id=tenant_id,
-        classification=object_type["classification"],
-        property_mapping=property_mapping,
-        rows=index_rows,
-        property_types=property_types,
-        shared_property_types=shared_by_name,
-        property_classifications=classifications,
-        instance_markings=instance_markings,
+        keep_generation=generation,
+        indexed_before=indexed_at,
     )
 
 async def _process_sync_completed(

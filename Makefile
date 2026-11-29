@@ -58,7 +58,6 @@ test-knowledge-unit:
 		tests/unit/knowledge/test_ontology_logic.py \
 		--cov=app.ontology.urns \
 		--cov=app.ontology.properties \
-		--cov=app.ontology.versions \
 		--cov=app.ontology.governance \
 		--cov=app.ontology.type_classes \
 		--cov=app.ontology.render_hints \

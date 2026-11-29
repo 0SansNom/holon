@@ -7,6 +7,7 @@ from typing import Optional
 
 import asyncpg
 
+from .urns import validate_definition_name
 from .governance import ontology_write_lock
 from .type_classes import normalize_type_classes
 from .lifecycle import normalize_deprecation_metadata
@@ -165,12 +166,10 @@ async def create_action_type(
     """Structural validation only — real references (a parameter's
     `value_type`, an edit's target property, `writeback_dataset` naming
     a real Connectivity `write_target`) are checked against live state
-    at invocation time (`actions.request_generic_action`), not here: an
-    Action Type may be registered before the ObjectType — or the write
-    target — it references even exists yet, same "define now, validate
-    against real state at the point of use" posture `interface_type`'s
-    `required_properties` already has. `edit_function` follows the same
-    posture as `function_side_effect` (also unchecked here, resolved
+    at invocation time (`actions.request_generic_action`), not here. The
+    target ObjectType or interface itself must exist (a foreign key holds
+    it too), so deleting a type an action still targets is refused.
+    `edit_function` follows the same posture as `function_side_effect` (also unchecked here, resolved
     only at invocation via `function_registry`) rather than being
     validated eagerly — kept consistent rather than introducing a
     second, stricter tier for one function-name field but not the other.
@@ -182,8 +181,17 @@ async def create_action_type(
     writeback target on one would silently never fire. Rejected here
     rather than accepted and quietly ignored.
     """
+    validate_definition_name(name, kind="ActionType")
     if (target_object_type is None) == (target_interface is None):
         raise ValueError("exactly one of target_object_type or target_interface is required")
+    if target_object_type is not None and not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id = $1 AND name = $2)", tenant_id, target_object_type
+    ):
+        raise ValueError(f"target_object_type does not exist: {target_object_type}")
+    if target_interface is not None and not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM interface_type WHERE tenant_id = $1 AND name = $2)", tenant_id, target_interface
+    ):
+        raise ValueError(f"target_interface does not exist: {target_interface}")
     if risk_level not in _ALLOWED_RISK_LEVELS:
         raise ValueError(f"unknown risk_level: {risk_level!r} (expected one of {sorted(_ALLOWED_RISK_LEVELS)})")
     if not description:

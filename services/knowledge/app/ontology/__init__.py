@@ -102,11 +102,15 @@ from .typed_values import (
     validate_value_type_casts,
 )
 from .action_types import create_action_type, get_action_type, list_action_types
+from .governance import OntologyBusyError, ontology_write_lock, set_ontology_actor
+from .urns import local_name, tenant_of, workspace_of
 from .versions import (
     diff_ontology_versions,
     get_ontology_version,
     list_ontology_versions,
-    record_baselines,
+    plan_restore,
+    reconcile_forever,
+    restore_ontology_version,
 )
 from .publishing import (
     propose_object_type_version,
@@ -146,6 +150,7 @@ from .object_type_groups import (
 from .object_sets import (
     create_object_set,
     get_object_set,
+    get_object_set_by_name,
     list_object_sets,
     matches_predicates,
     object_set_urn,
@@ -236,7 +241,15 @@ __all__ = [
     "diff_ontology_versions",
     "get_ontology_version",
     "list_ontology_versions",
-    "record_baselines",
+    "plan_restore",
+    "reconcile_forever",
+    "restore_ontology_version",
+    "OntologyBusyError",
+    "set_ontology_actor",
+    "ontology_write_lock",
+    "local_name",
+    "tenant_of",
+    "workspace_of",
     "rebase_branch",
     "effective_lifecycle",
     "get_value_type_revision",
@@ -266,6 +279,7 @@ __all__ = [
     "delete_object_type_group",
     "create_object_set",
     "get_object_set",
+    "get_object_set_by_name",
     "list_object_sets",
     "update_object_set",
     "object_set_urn",

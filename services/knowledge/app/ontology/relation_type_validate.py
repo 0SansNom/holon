@@ -75,7 +75,6 @@ def _validate_storage(
     mid_object_type_urn: Optional[str],
     mid_source_property: Optional[str],
     mid_target_property: Optional[str],
-    enforce_fk_cardinality: bool = True,
 ) -> None:
     if storage_kind not in VALID_STORAGE_KINDS:
         raise ValueError(f"invalid storage_kind: {storage_kind!r} (must be one of {sorted(VALID_STORAGE_KINDS)})")
@@ -84,7 +83,7 @@ def _validate_storage(
             raise ValueError("source_property is required for foreign_key storage")
         # The key lives on the source row, so each source reaches at most
         # one target: anything else is not what traversal will do.
-        if enforce_fk_cardinality and cardinality not in FOREIGN_KEY_CARDINALITIES:
+        if cardinality not in FOREIGN_KEY_CARDINALITIES:
             raise ValueError(
                 f"foreign_key storage (key on the source) supports cardinality "
                 f"{sorted(FOREIGN_KEY_CARDINALITIES)}, not {cardinality!r} — "

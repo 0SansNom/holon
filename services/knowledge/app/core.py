@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Optional
 
-from fastapi import Header, Query
+from fastapi import Depends, Header, Query
 
 from holon_common import HolonError, Principal, active_jwt, build_urn, make_principal_dependency, require_urn_tenant_match
 from holon_common.iceberg_env import iceberg_catalog_config_from_env
@@ -72,7 +72,14 @@ ICEBERG_CONFIG = iceberg_catalog_config_from_env()
 def iceberg_kwargs(tenant_id: str) -> dict:
     return _iceberg_kwargs(tenant_id, config=ICEBERG_CONFIG)
 
-current_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
+_authenticated_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
+
+
+async def current_principal(principal: Principal = Depends(_authenticated_principal)) -> Principal:
+    """The caller, also recorded as the author of any ontology version its
+    governed writes produce."""
+    ontology.set_ontology_actor(principal.urn)
+    return principal
 
 
 async def current_workspace(
@@ -303,5 +310,10 @@ async def _authorize_markings(principal: Principal, markings: list[str]) -> bool
     held: dict[str, bool] = {}
     for name in {m["name"] for m in meta}:
         marking_urn = build_urn(principal.tenant_id, "global", "marking", name)
-        held[name] = await authz.check_rebac(principal.urn, "marking", marking_urn, "hold")
+        agent_holds = await authz.check_rebac(principal.urn, "marking", marking_urn, "hold")
+        if agent_holds and principal.on_behalf_of:
+            agent_holds = await authz.check_rebac(
+                principal.on_behalf_of, "marking", marking_urn, "hold"
+            )
+        held[name] = agent_holds
     return ontology.category_groups_satisfied(meta, held)

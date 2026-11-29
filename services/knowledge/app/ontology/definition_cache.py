@@ -1,13 +1,11 @@
 """In-process cache for compiled ontology definitions (SAS R7.7).
 
-The conceptual ontology changes on a human timescale (publish, not
-per-request). Every object read currently re-fetches the same
-`object_type` row. This cache is the first of the three mitigations
-in SAS §7.4: keep compiled definitions in memory and invalidate on
-write. It is per-process on purpose — Knowledge is a single modulith
-replica in the bootstrap topology (ADR 023). Write paths MUST call
-`invalidate_object_type` so a publish is visible on the next read
-in the same process.
+The cache is per process. Knowledge runs more than one replica, so a
+write on another pod is not visible here until `observe_epoch` sees a
+new `ontology_epoch` for the tenant and drops that tenant's entries.
+The TTL is only a backstop. Write paths still call
+`invalidate_object_type` so the writer itself does not wait for the
+epoch check.
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ from typing import Any, Optional
 
 _DEFAULT_TTL_SECONDS = 30.0
 _store: dict[str, tuple[Any, float]] = {}
+_epochs: dict[str, int] = {}
 
 
 def _now() -> float:
@@ -99,5 +98,41 @@ def invalidate_object_type(*, urn: str, tenant_id: str | None = None) -> None:
         invalidate_prefix("ot-list:")
 
 
+def _tenant_cached(tenant_id: str) -> bool:
+    list_key = object_type_list_key(tenant_id)
+    prefixes = (
+        f"ot:hl:{tenant_id}:",
+        f"ot-props:hl:{tenant_id}:",
+        f"ot-ds:{tenant_id}:",
+        f"ot-name:{tenant_id}:",
+    )
+    return any(key == list_key or key.startswith(prefixes) for key in _store)
+
+
+def drop_tenant(tenant_id: str) -> None:
+    """Drop every cached definition for one tenant."""
+    invalidate_prefix(f"ot:hl:{tenant_id}:")
+    invalidate_prefix(f"ot-props:hl:{tenant_id}:")
+    invalidate_prefix(f"ot-ds:{tenant_id}:")
+    invalidate_prefix(f"ot-name:{tenant_id}:")
+    invalidate(object_type_list_key(tenant_id))
+
+
+def observe_epoch(tenant_id: str, epoch: int) -> None:
+    """Record the tenant's ontology epoch. A change drops that tenant's cache.
+
+    The first observation also drops leftover entries, so a process that
+    cached definitions before it knew the epoch cannot keep them.
+    """
+    previous = _epochs.get(tenant_id)
+    if previous == epoch:
+        return
+    dirty = previous is not None or _tenant_cached(tenant_id)
+    _epochs[tenant_id] = epoch
+    if dirty:
+        drop_tenant(tenant_id)
+
+
 def clear() -> None:
     _store.clear()
+    _epochs.clear()

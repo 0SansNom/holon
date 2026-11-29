@@ -103,7 +103,7 @@ def _evaluate_one_criterion(
         except (TypeError, KeyError):
             passed = False
         if not passed:
-            return custom or f"submission criterion failed: principal.{field} {operator} {expected!r} (actual: {actual!r})"
+            return custom or f"submission criterion failed: principal.{field} {operator} {expected!r}"
         return None
 
     property_name = criterion["property"]
@@ -115,7 +115,7 @@ def _evaluate_one_criterion(
     except TypeError:
         passed = False
     if not passed:
-        return custom or f"submission criterion failed: {property_name} {operator} {expected!r} (actual: {actual!r})"
+        return custom or f"submission criterion failed: {property_name} {operator} {expected!r}"
     return None
 
 def _deep_set(obj: dict, path: list[str], value: Any) -> dict:

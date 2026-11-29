@@ -16,6 +16,8 @@ from app.search import (  # noqa: E402
     POLICY_VERSION,
     build_search_document,
     build_search_query,
+    groups_from_meta,
+    hit_passes_marking_groups,
     present_search_hit,
     _marking_filter,
     _principal_marking_tokens,
@@ -150,11 +152,35 @@ def test_required_marking_tokens_are_prefixed() -> None:
 
 def test_marking_filter_allows_unmarked_or_fully_held() -> None:
     clause = _marking_filter(["mark:pii"])
-    should = clause["bool"]["should"]
-    assert any("must_not" in (item.get("bool") or {}) for item in should)
-    terms_set = next(item["terms_set"] for item in should if "terms_set" in item)
-    assert terms_set["required_markings"]["minimum_should_match_field"] == "required_marking_count"
-    assert terms_set["required_markings"]["terms"] == ["mark:pii"]
+    encoded = str(clause)
+    assert "required_markings" in encoded
+    assert "conj_markings" in encoded
+    assert "conj_count" in encoded
+    assert "mark:pii" in encoded
+    assert clause["bool"]["minimum_should_match"] == 1
+
+def test_disjunctive_group_is_visible_when_one_marking_is_held() -> None:
+    meta = [
+        {"name": "eu", "category_id": "region", "category_type": "DISJUNCTIVE"},
+        {"name": "us", "category_id": "region", "category_type": "DISJUNCTIVE"},
+    ]
+    document = build_search_document(
+        object_type_name="Customer",
+        tenant_id="acme",
+        classification="internal",
+        property_mapping=_MAPPING,
+        row={"id": "1", "name": "Ada", "email": "a@b.c", "lifetime_value": 1},
+        property_classifications=_CLASSIFICATIONS,
+        instance_markings=["eu", "us"],
+        marking_groups=groups_from_meta(["eu", "us"], meta),
+    )
+    assert document["conj_count"] == 0
+    assert hit_passes_marking_groups(document, ["eu"]) is True
+    assert hit_passes_marking_groups(document, []) is False
+    shown = present_search_hit(document, include_confidential=False)
+    assert "marking_groups" not in shown
+    assert "conj_count" not in shown
+
 
 def test_denied_query_does_not_search_confidential_fields() -> None:
     query = build_search_query(

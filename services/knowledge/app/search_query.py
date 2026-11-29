@@ -157,6 +157,8 @@ def present_search_hit(source: dict[str, Any], *, include_confidential: bool) ->
     into ``text`` and ``props`` for the existing search UI.
     """
     document = dict(source)
+    for internal in ("marking_groups", "conj_markings", "conj_count"):
+        document.pop(internal, None)
     if include_confidential:
         extra = document.get("confidential_text") or ""
         if extra:

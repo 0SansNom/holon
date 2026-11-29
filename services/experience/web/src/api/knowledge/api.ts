@@ -44,13 +44,22 @@ import type {
   ActionApprovalStatus,
   TypeClassCatalogEntry,
   ObjectListPage,
+  OntologyChanges,
+  OntologyRestorePlan,
   OntologyVersionDiff,
   OntologyVersionSummary,
 } from "./types";
 
 export const knowledgeApi = {
   listObjectTypes: () => api.get<ObjectType[]>(`${ontologyUrl('/objectTypes')}`),
-  listOntologyVersions: () => api.get<OntologyVersionSummary[]>(`${ontologyUrl('/versions')}`),
+  listOntologyVersions: (before?: number) =>
+    api.get<OntologyVersionSummary[]>(
+      `${ontologyUrl('/versions')}${before !== undefined ? `?before=${before}&limit=50` : '?limit=50'}`,
+    ),
+  getOntologyRestorePlan: (version: number) =>
+    api.get<OntologyRestorePlan>(`${ontologyUrl(`/versions/${version}/restore-plan`)}`),
+  restoreOntologyVersion: (version: number) =>
+    api.post<{ restored_from: number; changes: OntologyChanges }>(`${ontologyUrl(`/versions/${version}/restore`)}`),
   diffOntologyVersions: (from: number, to: number) =>
     api.get<OntologyVersionDiff>(`${ontologyUrl(`/versions/${from}/diff/${to}`)}`),
   getOntologyHealthCheck: () => api.get<HealthCheckFinding[]>(`${holonUrl('/ontology/health-check')}`),

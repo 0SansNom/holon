@@ -144,6 +144,101 @@ async def _apply_declarative_edits(
         prior = {**prior, STRUCTURAL_KEY: structural}
     return result, prior
 
+async def _bind_invocation_id(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    object_type: str,
+    instance_id: str,
+    property_names: list[str],
+    invocation_id: int,
+    at: datetime,
+    actor_urn: str,
+) -> None:
+    """Mark the edit rows this invocation just wrote, inside its transaction.
+
+    A later write of the same property replaces `invocation_id`. Compensation
+    restores a property only while it still points at this invocation.
+    """
+    if not property_names:
+        return
+    await conn.execute(
+        """
+        UPDATE object_instance_edit SET invocation_id = $1
+        WHERE tenant_id = $2 AND object_type = $3 AND instance_id = $4
+          AND property_name = ANY($5::text[]) AND set_at = $6 AND set_by_urn = $7
+        """,
+        invocation_id, tenant_id, object_type, instance_id, property_names, at, actor_urn,
+    )
+
+
+async def _load_serving_instance(
+    pool: asyncpg.Pool, object_type: str, tenant_id: str, instance_id: str
+) -> Optional[dict]:
+    """Serving-store row plus Action overlays. No warehouse fallback."""
+    from .. import serving_store
+
+    row = await serving_store.get_instance(pool, object_type, tenant_id, instance_id)
+    if row is None:
+        return None
+    edit_rows = await pool.fetch(
+        "SELECT property_name, property_value FROM object_instance_edit "
+        "WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3",
+        tenant_id,
+        object_type,
+        str(instance_id),
+    )
+    return _apply_instance_edit_rows(row, edit_rows)
+
+
+async def _load_masked_instance(
+    pool: asyncpg.Pool,
+    object_type: str,
+    tenant_id: str,
+    workspace_id: str,
+    instance_id: str,
+    principal: Principal,
+) -> Optional[dict]:
+    """The instance a read would return: serving store, overlays, confidential fields masked."""
+    row = await _load_serving_instance(pool, object_type, tenant_id, instance_id)
+    if row is None:
+        return None
+    from .. import ontology
+    from ..masking import _mask_confidential_properties
+
+    definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
+    if definition is None:
+        return row
+    masked = await _mask_confidential_properties(definition["urn"], principal, [row])
+    return masked[0]
+
+
+async def _referenced_instance_for_principal(
+    pool: asyncpg.Pool,
+    object_type: str,
+    tenant_id: str,
+    workspace_id: str,
+    instance_id: str,
+    principal: Principal,
+) -> Optional[dict]:
+    """Object-reference parameter. A missing type, a denied read, and a missing row are the same answer."""
+    from holon_common import HolonError
+
+    from .. import core
+
+    try:
+        object_type_urn = await core._object_type_urn_for(object_type, tenant_id, workspace_id)
+    except KeyError:
+        return None
+    try:
+        await core._authorize_object_type(principal, object_type_urn, "read")
+    except HolonError as exc:
+        if exc.status_code in (403, 404):
+            return None
+        raise
+    return await _load_masked_instance(pool, object_type, tenant_id, workspace_id, instance_id, principal)
+
+
 async def _compensate_declarative_action(
     pool: asyncpg.Pool,
     *,
@@ -155,50 +250,67 @@ async def _compensate_declarative_action(
     decider: Principal,
     error: str,
 ) -> None:
-    """Reverts a declarative Action Type's writeback by deleting the
-    specific `object_instance_edit` rows this approval wrote. Which
-    properties those are is read from the `action_invocation` row
-    `approve_action` itself inserted (the most recent one matching this
-    `tenant_id`/`action_name`/`instance_urn`) rather than recomputed from
-    the Action Type's static `edits` declaration — that list is empty for
-    a function-backed Action Type (`edit_function`), whose actual written
-    properties are only known at invocation time, so reading them back
-    from what was *actually* written is correct for both kinds and
-    strictly more precise than recomputing from the definition. Not a
-    general undo-stack: `object_instance_edit` is last-write-wins with no
-    history, so this reverts to "no edit recorded for these properties,"
-    not a restore of whatever value was there before.
+    """Restore the prior values of the invocation this approval applied.
+
+    The invocation is the one stored with `approval_id`, not the latest
+    write of this action on the instance. A property whose edit row now
+    belongs to a later invocation is left as it is (`skipped_properties`).
     """
     object_type, instance_id = _object_type_and_instance_id_from_instance_urn(instance_urn)
     invocation = await pool.fetchrow(
-        "SELECT edits FROM action_invocation WHERE tenant_id = $1 AND action_name = $2 AND instance_urn = $3 "
-        "ORDER BY id DESC LIMIT 1",
-        tenant_id, action_name, instance_urn,
+        "SELECT id, edits, prior_values FROM action_invocation "
+        "WHERE tenant_id = $1 AND approval_id = $2 ORDER BY id DESC LIMIT 1",
+        tenant_id, approval_id,
     )
-    edits = json.loads(invocation["edits"]) if invocation and invocation["edits"] else {}
+    if invocation is None:
+        raise ValueError(f"approval {approval_id} has no recorded invocation to compensate")
+    edits = invocation["edits"] or {}
+    if isinstance(edits, str):
+        edits = json.loads(edits)
+    prior_values = invocation["prior_values"] or {}
+    if isinstance(prior_values, str):
+        prior_values = json.loads(prior_values)
     from ..action_structural import STRUCTURAL_KEY, property_edit_keys, revert_structural
 
-    property_names = property_edit_keys(edits)
+    property_priors = {
+        key: prior_values[key]
+        for key in property_edit_keys(prior_values)
+        if isinstance(prior_values.get(key), dict) and "existed" in prior_values[key]
+    }
     structural = edits.get(STRUCTURAL_KEY) if isinstance(edits, dict) else None
 
     at = datetime.now(timezone.utc)
-    event = _event(
-        event_type="knowledge.action.compensated",
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-        instance_urn=instance_urn,
-        actor=decider,
-        payload={"action_name": action_name, "instance_urn": instance_urn, "approval_id": approval_id, "error": error},
-    )
+    skipped: list[str] = []
+    restored: list[str] = []
     async with pool.acquire() as conn:
         async with conn.transaction():
-            if property_names:
-                await conn.execute(
-                    "DELETE FROM object_instance_edit WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3 "
-                    "AND property_name = ANY($4::text[])",
-                    tenant_id, object_type, instance_id, property_names,
+            for property_name, prior in property_priors.items():
+                current = await conn.fetchrow(
+                    "SELECT invocation_id FROM object_instance_edit WHERE tenant_id = $1 AND object_type = $2 "
+                    "AND instance_id = $3 AND property_name = $4 FOR UPDATE",
+                    tenant_id, object_type, instance_id, property_name,
                 )
-            if structural:
+                if current is None:
+                    continue
+                if current["invocation_id"] != invocation["id"]:
+                    skipped.append(property_name)
+                    continue
+                if prior["existed"]:
+                    await conn.execute(
+                        "UPDATE object_instance_edit SET property_value = $1::jsonb, set_by_action_urn = $2, "
+                        "set_by_urn = $3, set_at = $4, invocation_id = NULL "
+                        "WHERE tenant_id = $5 AND object_type = $6 AND instance_id = $7 AND property_name = $8",
+                        json.dumps(prior["value"]), "compensate", decider.urn, at,
+                        tenant_id, object_type, instance_id, property_name,
+                    )
+                else:
+                    await conn.execute(
+                        "DELETE FROM object_instance_edit WHERE tenant_id = $1 AND object_type = $2 "
+                        "AND instance_id = $3 AND property_name = $4 AND invocation_id = $5",
+                        tenant_id, object_type, instance_id, property_name, invocation["id"],
+                    )
+                restored.append(property_name)
+            if structural and not skipped:
                 await revert_structural(
                     conn,
                     tenant_id=tenant_id,
@@ -210,6 +322,21 @@ async def _compensate_declarative_action(
             await conn.execute(
                 "UPDATE action_approval SET status = 'failed', decision_note = $1 WHERE id = $2",
                 f"compensated: {error}", approval_id,
+            )
+            event = _event(
+                event_type="knowledge.action.compensated",
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                instance_urn=instance_urn,
+                actor=decider,
+                payload={
+                    "action_name": action_name,
+                    "instance_urn": instance_urn,
+                    "approval_id": approval_id,
+                    "error": error,
+                    "restored_properties": restored,
+                    "skipped_properties": skipped,
+                },
             )
             await outbox.enqueue(conn, event)
 

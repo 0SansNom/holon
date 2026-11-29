@@ -47,6 +47,30 @@ def property_view(object_type: dict) -> list[dict]:
     return view
 
 
+def _decoded(value: Any) -> Any:
+    import json
+
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def primary_key_column(definition: dict) -> str:
+    """The source column instance ids come from."""
+    pk = definition.get("primary_key") or "id"
+    return (_decoded(definition.get("property_mapping")) or {}).get(pk, pk)
+
+
+def compose_renames(existing: dict, old: str, new: str) -> dict:
+    """`existing` maps live names to draft names; renaming `old` (a draft
+    name) to `new` extends it. Renaming back to the live name cancels it."""
+    out = dict(existing or {})
+    origin = next((live for live, draft in out.items() if draft == old), old)
+    if origin == new:
+        out.pop(origin, None)
+    else:
+        out[origin] = new
+    return out
+
+
 def assert_unique_property_names(property_mapping: dict, derived_properties: dict) -> None:
     clash = sorted(set(property_mapping) & set(derived_properties))
     if clash:

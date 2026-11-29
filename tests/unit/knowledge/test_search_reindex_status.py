@@ -186,7 +186,13 @@ def _patch_ingest(catalog, monkeypatch, invalid_ids: set[str]) -> list[dict]:
         indexed.extend(rows)
 
     monkeypatch.setattr(catalog, "_fetch_dataset_rows", fetch_rows)
+    async def no_tombstones(*args, **kwargs):
+        return set()
+
     monkeypatch.setattr(catalog.serving_store, "materialize", noop)
+    monkeypatch.setattr(catalog.serving_store, "list_tombstoned_ids", no_tombstones)
+    monkeypatch.setattr(catalog.search, "delete_object_type_documents", noop)
+    monkeypatch.setattr(catalog.search, "marking_groups_by_instance", no_markings)
     monkeypatch.setattr(catalog.ontology, "get_object_type_by_dataset", get_object_type_by_dataset)
     monkeypatch.setattr(catalog.ontology, "get_object_type", get_object_type)
     monkeypatch.setattr(catalog.ontology, "partition_rows_by_property_types", partition)

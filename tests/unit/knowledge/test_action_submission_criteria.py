@@ -102,6 +102,31 @@ def test_evaluate_any_and_principal() -> None:
     assert err == "agents only"
 
 
+def test_approval_window_cannot_outlive_the_cap() -> None:
+    from datetime import timedelta
+
+    from app.actions.approval import APPROVAL_TTL, assert_not_self_approval, bounded_approval_ttl
+
+    assert bounded_approval_ttl(None) == APPROVAL_TTL
+    assert bounded_approval_ttl(30) == timedelta(seconds=30)
+    assert bounded_approval_ttl(10**9) == APPROVAL_TTL
+    with pytest.raises(ValueError):
+        bounded_approval_ttl(0)
+    with pytest.raises(ValueError):
+        assert_not_self_approval("hl:acme:global:user:jdoe", "hl:acme:global:user:jdoe")
+
+
+def test_failure_message_does_not_include_the_stored_value() -> None:
+    err = _evaluate_criteria(
+        {"salary": "84000"},
+        [{"property": "salary", "operator": "eq", "value": "1"}],
+        principal=None,
+    )
+    assert err is not None
+    assert "84000" not in err
+    assert "salary" in err
+
+
 def test_reject_bad_group() -> None:
     with pytest.raises(ValueError, match="exactly one"):
         validate_submission_criterion({"all": [], "any": []})

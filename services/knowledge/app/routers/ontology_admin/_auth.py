@@ -72,9 +72,31 @@ async def _authorize_marking_administer(
     `approve` (bootstrap / ontology admins who did not create the marking).
     """
     marking_urn = build_urn(principal.tenant_id, "global", "marking", marking_name)
-    if await core.authz.check_rebac(principal.urn, "marking", marking_urn, "administer"):
+    agent_administers = await core.authz.check_rebac(principal.urn, "marking", marking_urn, "administer")
+    if agent_administers and principal.on_behalf_of:
+        agent_administers = await core.authz.check_rebac(
+            principal.on_behalf_of, "marking", marking_urn, "administer"
+        )
+    if agent_administers:
         return
     await _authorize_ontology_governance(principal, workspace_id)
+
+
+async def _object_type_for_governance(principal: Principal, name: str, permission: str) -> str:
+    """Resolves an ObjectType by its tenant-wide name and authorizes
+    `permission` on the workspace it belongs to (its URN's workspace), not on
+    whichever workspace the request names — otherwise an admin of one
+    workspace could govern another workspace's types."""
+    try:
+        urn = await core._object_type_urn_for(name, tenant_id=principal.tenant_id)
+    except KeyError as exc:
+        raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {name}") from exc
+    home = ontology.workspace_of(urn)
+    if permission == "approve":
+        await _authorize_ontology_governance(principal, home)
+    else:
+        await _authorize_ontology_write(principal, home)
+    return urn
 
 
 async def _authorize_ontology_write(principal: Principal, workspace_id: str) -> None:
@@ -166,7 +188,8 @@ async def _seed_relation_type_authz(*, tenant_id: str, workspace_id: str, urn: s
     except Exception as exc:
         logger.exception("SpiceDB parent_workspace write failed for RelationType %s — compensating PG delete", urn)
         try:
-            await core.pool.execute("DELETE FROM relation_type WHERE urn = $1", urn)
+            async with ontology.ontology_write_lock(core.pool, tenant_id):
+                await core.pool.execute("DELETE FROM relation_type WHERE urn = $1", urn)
         except Exception:
             logger.exception(
                 "compensating RelationType delete also failed for %s — row may exist in PG without ReBAC parent",

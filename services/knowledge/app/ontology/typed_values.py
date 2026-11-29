@@ -46,17 +46,25 @@ async def _cached_get_value_type(
 async def _resolve_value_type(
     pool: asyncpg.Pool, tenant_id: str, name: Optional[str], version: Optional[int], cache: Optional[TypeCache]
 ) -> Optional[dict]:
-    """The revision a published ObjectType pinned, else the live Value Type."""
-    if isinstance(version, int):
-        key = ("value_type_revision", f"{name}@{version}")
-        if cache is not None and key in cache:
-            return cache[key]
-        revision = await value_types_module.get_value_type_revision(pool, tenant_id, name, version)
-        if cache is not None:
-            cache[key] = revision
-        if revision is not None:
-            return revision
-    return await _cached_get_value_type(pool, tenant_id, name, cache)
+    """The revision a published ObjectType pinned (archived, or the live row
+    while it is still at that version); unpinned leaves use the live one."""
+    if not isinstance(version, int):
+        return await _cached_get_value_type(pool, tenant_id, name, cache)
+    key = ("value_type_revision", f"{name}@{version}")
+    if cache is not None and key in cache:
+        return cache[key]
+    revision = await value_types_module.get_value_type_revision(pool, tenant_id, name, version)
+    if revision is None:
+        live = await _cached_get_value_type(pool, tenant_id, name, cache)
+        if live is None or int(live.get("version") or 1) != version:
+            raise ValueError(
+                f"Value Type {name!r} revision {version} pinned by this ObjectType no longer exists — "
+                f"republish the ObjectType to pin a current revision"
+            )
+        revision = live
+    if cache is not None:
+        cache[key] = revision
+    return revision
 
 
 async def _cached_get_shared_property_type(

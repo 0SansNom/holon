@@ -13,6 +13,7 @@ import asyncpg
 
 from .lifecycle import REGISTRY_LIFECYCLE_STATUSES
 from .object_types import get_object_type, resolve_object_type_urn
+from .urns import validate_definition_name
 from .governance import governed
 
 VALID_OPS = frozenset({"eq", "neq", "in", "gt", "gte", "lt", "lte", "contains"})
@@ -151,6 +152,7 @@ async def create_object_set(
     lifecycle_status: str = "experimental",
     visibility: str = "normal",
 ) -> dict:
+    validate_definition_name(name, kind="ObjectSet")
     if lifecycle_status not in VALID_LIFECYCLE:
         raise ValueError(f"invalid lifecycle_status: {lifecycle_status!r}")
     if visibility not in VALID_VISIBILITY:
@@ -198,10 +200,10 @@ async def update_object_set(
     lifecycle_status: Optional[str] = None,
     visibility: Optional[str] = None,
 ) -> dict:
-    urn = object_set_urn(tenant_id, workspace_id, name)
-    current = await get_object_set(pool, urn)
+    current = await get_object_set_by_name(pool, tenant_id, name)
     if current is None:
         raise ValueError(f"unknown object set: {name}")
+    urn = current["urn"]
     ot = await get_object_type(pool, current["object_type_urn"])
     if ot is None:
         raise ValueError("backing ObjectType no longer exists")
@@ -231,6 +233,13 @@ async def update_object_set(
         urn,
     )
     return await get_object_set(pool, urn)  # type: ignore[return-value]
+
+
+async def get_object_set_by_name(pool, tenant_id: str, name: str) -> Optional[dict]:
+    """Object set names are unique per tenant; the URN records the workspace
+    the set was created in."""
+    row = await pool.fetchrow("SELECT * FROM object_set WHERE tenant_id = $1 AND name = $2", tenant_id, name)
+    return _parse_row(row) if row else None
 
 
 async def get_object_set(pool: asyncpg.Pool, urn: str) -> Optional[dict]:

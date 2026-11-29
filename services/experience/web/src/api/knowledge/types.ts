@@ -173,25 +173,40 @@ export interface ObjectType {
   effective_property_lifecycle?: Record<string, RegistryLifecycleStatus>;
 }
 
-export interface RegistryChanges {
+export interface FieldChange {
+  before: unknown;
+  after: unknown;
+}
+
+/** `changed` lists field names in history entries, before/after values in a diff. */
+export interface RegistryChanges<Changed = string[]> {
   added: string[];
   removed: string[];
-  changed: Record<string, string[]>;
+  changed: Record<string, Changed>;
 }
 
 export type OntologyChanges = Record<string, RegistryChanges>;
+export type OntologyValueChanges = Record<string, RegistryChanges<Record<string, FieldChange>>>;
 
 export interface OntologyVersionSummary {
   version: number;
   content_hash: string;
   changes: OntologyChanges;
+  actor_urn: string;
+  restored_from: number | null;
   created_at: string;
 }
 
 export interface OntologyVersionDiff {
   from: number;
   to: number;
+  changes: OntologyValueChanges;
+}
+
+export interface OntologyRestorePlan {
+  version: number;
   changes: OntologyChanges;
+  blockers: string[];
 }
 
 export interface ObjectTypeProperty {

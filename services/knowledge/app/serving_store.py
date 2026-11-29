@@ -79,6 +79,9 @@ async def materialize(
         object_type=object_type, tenant_id=tenant_id, snapshot_id=snapshot_id, rows=rows
     )
     if not records:
+        await _append_deletion_history(
+            conn, object_type=object_type, tenant_id=tenant_id, snapshot_id=snapshot_id, keep_ids=[]
+        )
         await conn.execute(
             "DELETE FROM object_instance WHERE object_type = $1 AND tenant_id = $2",
             object_type,
@@ -127,6 +130,10 @@ async def materialize(
             payloads,
             snapshot_ids,
         )
+    keep_ids = [r[2] for r in records]
+    await _append_deletion_history(
+        conn, object_type=object_type, tenant_id=tenant_id, snapshot_id=snapshot_id, keep_ids=keep_ids
+    )
     await conn.execute(
         """
         DELETE FROM object_instance
@@ -134,7 +141,31 @@ async def materialize(
         """,
         object_type,
         tenant_id,
-        [r[2] for r in records],
+        keep_ids,
+    )
+
+
+async def _append_deletion_history(
+    conn: asyncpg.Connection,
+    *,
+    object_type: str,
+    tenant_id: str,
+    snapshot_id: int,
+    keep_ids: list[str],
+) -> None:
+    """Append a deleted marker for every serving-store row this snapshot drops."""
+    await conn.execute(
+        """
+        INSERT INTO object_instance_history (object_type, tenant_id, instance_id, data, source_snapshot_id, deleted)
+        SELECT oi.object_type, oi.tenant_id, oi.instance_id, '{}'::jsonb, $3, true
+        FROM object_instance oi
+        WHERE oi.object_type = $1 AND oi.tenant_id = $2
+          AND NOT (oi.instance_id = ANY($4::text[]))
+        """,
+        object_type,
+        tenant_id,
+        snapshot_id,
+        keep_ids,
     )
 
 
@@ -184,13 +215,13 @@ async def get_instance_as_of(
     """
     row = await pool.fetchrow(
         """
-        SELECT data, recorded_at FROM object_instance_history
+        SELECT data, recorded_at, deleted FROM object_instance_history
         WHERE object_type = $1 AND tenant_id = $2 AND instance_id = $3 AND recorded_at <= $4
         ORDER BY recorded_at DESC LIMIT 1
         """,
         object_type, tenant_id, str(instance_id), as_of,
     )
-    if row is None:
+    if row is None or row["deleted"]:
         return None
     data = dict(json.loads(row["data"]))
     data["materializedAt"] = row["recorded_at"].isoformat()

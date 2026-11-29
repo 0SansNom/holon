@@ -82,6 +82,7 @@ async def reindex_object_type_search(
                 tenant_id=tenant_id,
                 instance_ids=[str(row["id"]) for row in index_rows],
             )
+            marking_groups = await search.marking_groups_by_instance(pool, tenant_id, instance_markings)
             await search.index_rows(
                 opensearch_url,
                 opensearch_password,
@@ -94,6 +95,7 @@ async def reindex_object_type_search(
                 shared_property_types=shared_by_name,
                 property_classifications=classifications,
                 instance_markings=instance_markings,
+                instance_marking_groups=marking_groups,
                 index_generation=generation,
                 indexed_at=started,
             )

@@ -36,6 +36,16 @@ class ReviewBranchRequest(BaseModel):
     note: Optional[str] = None
 
 
+async def _governing_workspace(principal: Principal, resource_type: str, resource_name: str, requested: str) -> str:
+    """A RelationType is governed by the workspace it belongs to; the other
+    registries are tenant-wide and governed from the requesting workspace."""
+    if resource_type == "relation_type":
+        urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, resource_name)
+        if urn is not None:
+            return ontology.workspace_of(urn)
+    return requested
+
+
 @router.post("/ontology-resources/{resource_type}/{resource_name}/branches", status_code=201)
 async def create_resource_branch(
     resource_type: str, resource_name: str, request: CreateResourceBranchRequest, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
@@ -49,6 +59,7 @@ async def create_resource_branch(
     registry's `create_*`/`update_*`.
     """
     _validate_resource_type(resource_type)
+    workspace_id = await _governing_workspace(principal, resource_type, resource_name, workspace_id)
     await _authorize_ontology_write(principal, workspace_id)
     try:
         return await ontology.create_resource_branch(
@@ -96,6 +107,7 @@ async def update_resource_branch_draft(
     principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace),
 ) -> dict:
     _validate_resource_type(resource_type)
+    workspace_id = await _governing_workspace(principal, resource_type, resource_name, workspace_id)
     await _authorize_ontology_write(principal, workspace_id)
     try:
         return await ontology.update_resource_branch_draft(
@@ -125,6 +137,7 @@ async def review_resource_branch(
     already do still applies unchanged.
     """
     _validate_resource_type(resource_type)
+    workspace_id = await _governing_workspace(principal, resource_type, resource_name, workspace_id)
     await _authorize_ontology_governance(principal, workspace_id)
     try:
         return await ontology.review_resource_branch(

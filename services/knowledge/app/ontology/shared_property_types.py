@@ -17,6 +17,7 @@ from .shared_property_detach import (  # noqa: F401
     _property_types_reference_spt,
 )
 from .type_classes import normalize_type_classes
+from .urns import validate_definition_name
 from .governance import governed
 
 
@@ -108,6 +109,7 @@ async def create_shared_property_type(
     aliases: Optional[list[str]] = None,
     project_urn: Optional[str] = None,
 ) -> dict:
+    validate_definition_name(api_name, kind="SharedPropertyType")
     if struct_properties is not None and value_type:
         raise ValueError("provide either value_type or struct_properties, not both")
     visibility, hints, classes, fmt = _normalize_metadata(

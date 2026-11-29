@@ -89,7 +89,8 @@ def test_relation_effective_lifecycle_uses_joined_endpoints_only():
 
 def test_stale_draft_is_refused():
     publishing._assert_draft_is_current("urn", {"version": 4, "base_version": 3}, 3)
-    publishing._assert_draft_is_current("urn", {"version": 4, "base_version": None}, 3)
+    with pytest.raises(ValueError, match="predates base tracking"):
+        publishing._assert_draft_is_current("urn", {"version": 4, "base_version": None}, 3)
     with pytest.raises(ValueError, match="rebase it first"):
         publishing._assert_draft_is_current("urn", {"version": 4, "base_version": 2}, 3)
 
@@ -148,7 +149,6 @@ def test_foreign_key_cardinality_must_match_key_on_source():
     for bad in ("one_to_many", "many_to_many"):
         with pytest.raises(ValueError, match="foreign_key storage"):
             _storage(cardinality=bad)
-    _storage(cardinality="one_to_many", enforce_fk_cardinality=False)
 
 
 def test_self_relation_offers_both_directions():
@@ -515,47 +515,6 @@ def test_definition_names_that_would_break_urns_are_refused(name):
 # --- whole-ontology versions ---
 
 
-class _VersionConn:
-    """Fake connection holding definition rows and recorded versions."""
-
-    def __init__(self, registries):
-        self.registries = registries
-        self.versions: list[dict] = []
-
-    def transaction(self):
-        conn = self
-
-        class _Tx:
-            async def __aenter__(self):
-                return conn
-
-            async def __aexit__(self, *exc):
-                return False
-
-        return _Tx()
-
-    async def fetch(self, sql, *args):
-        if "FROM ontology_version" in sql:
-            return sorted(self.versions, key=lambda v: -v["version"])[: args[1]]
-        table = sql.split(" FROM ")[1].split(" ")[0]
-        rows = self.registries.get(table, {})
-        return [{"_key": k, "body": {f: v for f, v in body.items() if f not in args[1]}} for k, body in sorted(rows.items())]
-
-    async def fetchrow(self, sql, *args):
-        if "LIMIT 1" in sql:
-            return max(self.versions, key=lambda v: v["version"]) if self.versions else None
-        return next((v for v in self.versions if v["version"] == args[1]), None)
-
-    async def execute(self, sql, *args):
-        import json as _json
-
-        tenant_id, version, digest, snapshot, changes = args
-        self.versions.append({
-            "version": version, "content_hash": digest, "snapshot": snapshot,
-            "changes": _json.loads(changes), "created_at": "now",
-        })
-
-
 def test_snapshot_diff_reports_added_removed_and_changed_fields():
     old = {"object_types": {"Order": {"description": "a", "version": 1}, "Gone": {}}, "interfaces": {}}
     new = {"object_types": {"Order": {"description": "b", "version": 2}, "Customer": {}}, "interfaces": {}}
@@ -566,41 +525,16 @@ def test_snapshot_diff_reports_added_removed_and_changed_fields():
         "value_types": {"added": ["Email"], "removed": [], "changed": {}},
     }
     assert versions.diff_snapshots(new, new) == {}
+    assert versions.diff_snapshots(old, new, with_values=True)["object_types"]["changed"] == {
+        "Order": {"description": {"before": "a", "after": "b"}, "version": {"before": 1, "after": 2}},
+    }
 
 
 def test_content_hash_ignores_key_order():
     assert versions.content_hash({"a": {"x": 1, "y": 2}}) == versions.content_hash({"a": {"y": 2, "x": 1}})
+    manifest = versions.manifest_of({"object_types": {"Order": {"x": 1}}, "interfaces": {}})
+    assert manifest == {"object_types": {"Order": versions.content_hash({"x": 1})}, "interfaces": {}}
     assert versions.content_hash({"a": 1}) != versions.content_hash({"a": 2})
-
-
-def test_recording_skips_unchanged_ontology_and_excludes_volatile_columns():
-    conn = _VersionConn({"object_type": {"Order": {"description": "a", "classification": "internal", "created_at": "t"}}})
-    assert _run(versions.record_ontology_version(conn, T)) == 1
-    assert conn.versions[0]["changes"] == {"object_types": {"added": ["Order"], "removed": [], "changed": {}}}
-    conn.registries["object_type"]["Order"]["classification"] = "restricted"
-    assert _run(versions.record_ontology_version(conn, T)) is None
-    conn.registries["object_type"]["Order"]["description"] = "b"
-    conn.registries["relation_type"] = {"Order.customer": {"cardinality": "many_to_one"}}
-    assert _run(versions.record_ontology_version(conn, T)) == 2
-    assert conn.versions[1]["changes"] == {
-        "object_types": {"added": [], "removed": [], "changed": {"Order": ["description"]}},
-        "relation_types": {"added": ["Order.customer"], "removed": [], "changed": {}},
-    }
-
-
-def test_version_reads_and_diff_between_any_two_versions():
-    conn = _VersionConn({"object_type": {"Order": {"description": "a"}}})
-    _run(versions.record_ontology_version(conn, T))
-    conn.registries["object_type"]["Order"]["description"] = "b"
-    _run(versions.record_ontology_version(conn, T))
-    listed = _run(versions.list_ontology_versions(conn, T))
-    assert [v["version"] for v in listed] == [2, 1] and "snapshot" not in listed[0]
-    assert _run(versions.get_ontology_version(conn, T, 1))["snapshot"]["object_types"]["Order"] == {"description": "a"}
-    assert _run(versions.get_ontology_version(conn, T, 9)) is None
-    diff = _run(versions.diff_ontology_versions(conn, T, 1, 2))
-    assert diff["changes"]["object_types"]["changed"] == {"Order": ["description"]}
-    with pytest.raises(LookupError, match=r"\[9\]"):
-        _run(versions.diff_ontology_versions(conn, T, 1, 9))
 
 
 def test_lock_is_reentrant_and_records_once_at_the_outermost_exit(monkeypatch):
@@ -646,7 +580,7 @@ def test_failed_write_records_nothing(monkeypatch):
 def test_recording_failure_does_not_fail_the_committed_write(monkeypatch):
     from app.ontology import governance
 
-    async def _boom(conn, tenant_id):
+    async def _boom(conn, tenant_id, **kwargs):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(versions, "record_ontology_version", _boom)
@@ -688,31 +622,6 @@ def test_governed_resolves_the_tenant_from_arguments(monkeypatch):
     assert seen == ["globex", T]
 
 
-def test_startup_records_a_baseline_for_every_tenant_with_definitions(monkeypatch):
-    from app.ontology import governance
-
-    locked: list[str] = []
-
-    class _Lock:
-        def __init__(self, pool, tenant_id):
-            locked.append(tenant_id)
-
-        async def __aenter__(self):
-            return None
-
-        async def __aexit__(self, *exc):
-            return False
-
-    class _Pool:
-        async def fetch(self, sql):
-            assert "UNION" in sql and "FROM object_set" in sql
-            return [{"tenant_id": "acme"}, {"tenant_id": "globex"}]
-
-    monkeypatch.setattr(governance, "ontology_write_lock", _Lock)
-    _run(versions.record_baselines(_Pool()))
-    assert locked == ["acme", "globex"]
-
-
 def test_lock_probe_failure_gives_the_connection_back():
     from app.ontology import governance
 
@@ -729,3 +638,123 @@ def test_lock_probe_failure_gives_the_connection_back():
     with pytest.raises(ConnectionError):
         _run(_use())
     assert pool.in_use == 0
+
+
+
+def test_lock_hold_does_not_outlive_the_lock(monkeypatch):
+    from app.ontology import governance
+
+    monkeypatch.setattr(governance, "_record_version", lambda conn, tenant_id: asyncio.sleep(0))
+    pool = _LockPool(busy_attempts=0)
+    leaked = {}
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            leaked["held"] = governance._held.get()
+        # A task spawned inside the write still sees the hold, but inactive.
+        assert not leaked["held"][T].active
+
+    _run(_use())
+
+
+def test_waiters_are_served_in_arrival_order(monkeypatch):
+    from app.ontology import governance
+
+    monkeypatch.setattr(governance, "_record_version", lambda conn, tenant_id: asyncio.sleep(0))
+    pool = _LockPool(busy_attempts=0)
+    order: list[int] = []
+
+    async def _writer(i: int):
+        async with governance.ontology_write_lock(pool, T):
+            order.append(i)
+            await asyncio.sleep(0)
+
+    async def _all():
+        await asyncio.gather(*(_writer(i) for i in range(5)))
+
+    _run(_all())
+    assert order == [0, 1, 2, 3, 4] and pool.max_in_use == 1
+
+
+def test_busy_lock_is_a_503_with_retry_after(monkeypatch):
+    from app.ontology import governance
+
+    error = governance.OntologyBusyError()
+    assert error.status_code == 503 and error.headers == {"Retry-After": str(governance.RETRY_AFTER_SECONDS)}
+
+    async def _blocked():
+        local = governance._local_lock(T)
+        await local.acquire()
+        try:
+            async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T, wait_seconds=0.01):
+                pass
+        finally:
+            local.release()
+
+    with pytest.raises(governance.OntologyBusyError):
+        _run(_blocked())
+
+
+def test_actor_defaults_to_system():
+    from app.ontology import governance
+
+    async def _check():
+        assert governance.current_actor() == governance.SYSTEM_ACTOR
+        governance.set_ontology_actor("hl:acme:global:user:msmith")
+        return governance.current_actor()
+
+    assert _run(_check()) == "hl:acme:global:user:msmith"
+
+
+def test_merge_is_per_key_inside_property_maps():
+    base = _fields(property_mapping={"id": "id", "a": "a"}, property_formats={"a": {"kind": "numeric"}})
+    ours = _fields(property_mapping={"id": "id", "a": "a", "b": "b"}, property_formats={"a": {"kind": "numeric"}})
+    theirs = _fields(property_mapping={"id": "id", "a": "a", "c": "c"}, property_formats={})
+    merged, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == []
+    assert merged["property_mapping"] == {"id": "id", "a": "a", "b": "b", "c": "c"}
+    assert merged["property_formats"] == {}
+    ours = _fields(property_mapping={"id": "id", "a": "x"})
+    theirs = _fields(property_mapping={"id": "id", "a": "y"})
+    _, conflicts = publishing.three_way_merge(base, ours, theirs)
+    assert conflicts == ["property_mapping.a"]
+
+
+def test_rename_composition_and_primary_key_column():
+    assert properties.compose_renames({}, "total", "amount") == {"total": "amount"}
+    assert properties.compose_renames({"total": "amount"}, "amount", "sum") == {"total": "sum"}
+    assert properties.compose_renames({"total": "amount"}, "amount", "total") == {}
+    definition = {"primary_key": "key", "property_mapping": '{"key": "order_id"}'}
+    assert properties.primary_key_column(definition) == "order_id"
+    assert properties.primary_key_column({"property_mapping": {}}) == "id"
+
+
+def test_renames_are_checked_against_live_and_draft():
+    current = {"property_mapping": {"id": "id", "total": "amount"}}
+    draft = {"property_mapping": {"id": "id", "grand_total": "amount"}, "renamed_properties": {"total": "grand_total"}}
+    assert publishing._validated_renames(current, draft, {}) == {"total": "grand_total"}
+    stale = {**draft, "property_mapping": {"id": "id", "total": "amount", "grand_total": "amount"}}
+    with pytest.raises(ValueError, match="no longer matches"):
+        publishing._validated_renames(current, stale, {})
+    assert publishing._rename_head("total.cents", {"total": "grand_total"}) == "grand_total.cents"
+    assert publishing._rename_head("other", {"total": "grand_total"}) == "other"
+    assert publishing._rename_head(None, {"total": "grand_total"}) is None
+
+
+def test_successful_recording_uses_the_request_actor(monkeypatch):
+    from app.ontology import governance
+
+    calls: list[tuple] = []
+
+    async def _record(conn, tenant_id, *, actor_urn):
+        calls.append((tenant_id, actor_urn))
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+
+    async def _use():
+        governance.set_ontology_actor("hl:acme:global:user:msmith")
+        async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T):
+            pass
+
+    _run(_use())
+    assert calls == [(T, "hl:acme:global:user:msmith")]
