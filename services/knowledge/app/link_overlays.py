@@ -180,7 +180,7 @@ def overlay_mid_rows(
         if not filter_is_source and target_id != current:
             continue
         mid_id = overlay.get("mid_id") or f"overlay:{source_id}:{target_id}"
-        rows.append({"id": mid_id, src_col: source_id, tgt_col: target_id, "_overlay": True})
+        rows.append({"__primaryKey": mid_id, src_col: source_id, tgt_col: target_id, "_overlay": True})
     return rows
 
 

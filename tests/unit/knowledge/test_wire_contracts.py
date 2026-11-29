@@ -95,20 +95,21 @@ def test_struct_projection_parse_and_assemble():
 
 def test_object_wire_and_public_surface():
     row = object_wire.enrich_object_row(
-        {"id": 7, "__apiName": "Kept"}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"__primaryKey": 7, "customer_number": 7, "__apiName": "Kept"},
+        object_type="Customer", tenant_id="acme", workspace_id="main",
     )
     assert row["__apiName"] == "Kept"
     assert row["__primaryKey"] == 7
     assert row["__rid"] == "hl:acme:main:object:Customer/7"
     kept = object_wire.enrich_object_row(
-        {"id": 1, "__rid": "already"}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"__primaryKey": 1, "__rid": "already"}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     assert kept["__rid"] == "already"
     assert "__rid" not in object_wire.enrich_object_row(
         {}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     page = object_wire.enrich_page(
-        {"data": [{"id": 1}]}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"data": [{"__primaryKey": 1}]}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     assert page["data"][0]["__primaryKey"] == 1
     empty = object_wire.enrich_page({}, object_type="Customer", tenant_id="acme", workspace_id="main")
@@ -208,6 +209,13 @@ def test_action_wire_notify_and_event():
     finally:
         os.environ.pop("HOLON_ACTION_NOTIFY_WEBHOOK", None)
 
+    notify.httpx.AsyncClient = _factory
+    _run(notify.post_notification("http://queued", {"event": "applied"}))
+    assert holder["client"].posts[0] == ("http://queued", {"event": "applied"})
+    notify.httpx.AsyncClient = lambda *a, **k: _Boom()
+    with pytest.raises(RuntimeError):
+        _run(notify.post_notification("http://queued", {"event": "applied"}))
+
     actor = Principal(urn="hl:acme:global:user:jdoe", type="user", tenant_id="acme", display_name="Jane")
     set_correlation_id("corr-1")
     event = hardcoded._event(
@@ -279,7 +287,7 @@ def test_catalog_and_search_constants_import():
     assert catalog_state.join_link_backfill_status == "idle"
     assert catalog_state.search_reindex_status["state"] == "idle"
     assert search_constants.INDEX_NAME == "holon-search"
-    assert search_constants.POLICY_VERSION == 2
+    assert search_constants.POLICY_VERSION == 3
     from prometheus_client import REGISTRY
 
     assert "holon_search_reindex_failed_object_types" in REGISTRY._names_to_collectors

@@ -124,7 +124,7 @@ authz = _NotReady("authz")
 producer = None
 
 
-async def _object_type_urn_for(object_type: str, tenant_id: str = TENANT_ID, workspace_id: str = WORKSPACE_ID) -> str:
+async def _object_type_urn_for(object_type: str, tenant_id: str, workspace_id: Optional[str] = None) -> str:
     """Resolve ObjectType URN for this tenant/workspace, raising `KeyError`
     if no such ObjectType is catalogued.
     """
@@ -134,7 +134,7 @@ async def _object_type_urn_for(object_type: str, tenant_id: str = TENANT_ID, wor
     return urn
 
 
-async def _type_handle(object_type: str, tenant_id: str = TENANT_ID, workspace_id: str = WORKSPACE_ID) -> Optional[dict]:
+async def _type_handle(object_type: str, tenant_id: str, workspace_id: Optional[str] = None) -> Optional[dict]:
     """Resolve any ObjectType (seeded or self-serve) to a fetch handle —
     ontology row → `functools.partial(resolver.fetch_generic, dataset)`
     with `id_kwarg="id_value"`. Built on `_object_type_urn_for`. Returns
@@ -194,17 +194,12 @@ async def held_marking_names(principal: Principal) -> list[str]:
             if spicedb_object_id(build_urn(principal.tenant_id, "global", "marking", row["name"])) in held_ids
         ]
     except Exception:
-        logger.exception("marking LookupResources failed; falling back to per-marking CheckPermission")
-        held: list[str] = []
-        for row in markings:
-            marking_urn = build_urn(principal.tenant_id, "global", "marking", row["name"])
-            if await authz.check_rebac(principal.urn, "marking", marking_urn, "hold"):
-                if principal.on_behalf_of and not await authz.check_rebac(
-                    principal.on_behalf_of, "marking", marking_urn, "hold"
-                ):
-                    continue
-                held.append(row["name"])
-        return held
+        logger.exception("marking LookupResources failed; falling back to one bulk CheckPermissions")
+        urns = {build_urn(principal.tenant_id, "global", "marking", row["name"]): row["name"] for row in markings}
+        held_urns = await authz.check_rebac_bulk(principal.urn, "marking", list(urns), "hold")
+        if principal.on_behalf_of:
+            held_urns &= await authz.check_rebac_bulk(principal.on_behalf_of, "marking", list(held_urns), "hold")
+        return [urns[urn] for urn in urns if urn in held_urns]
 
 
 async def readable_object_type_names(principal: Principal) -> list[str]:
@@ -228,15 +223,11 @@ async def readable_object_type_names(principal: Principal) -> list[str]:
             readable_ids &= mandant_ids
         candidates = [ot for ot in types if spicedb_object_id(ot["urn"]) in readable_ids]
     except Exception:
-        logger.exception("object_type LookupResources failed; falling back to per-type CheckPermission")
-        candidates = []
-        for ot in types:
-            if await authz.check_rebac(principal.urn, "object_type", ot["urn"], "read"):
-                if principal.on_behalf_of and not await authz.check_rebac(
-                    principal.on_behalf_of, "object_type", ot["urn"], "read"
-                ):
-                    continue
-                candidates.append(ot)
+        logger.exception("object_type LookupResources failed; falling back to one bulk CheckPermissions")
+        readable = await authz.check_rebac_bulk(principal.urn, "object_type", [ot["urn"] for ot in types], "read")
+        if principal.on_behalf_of:
+            readable &= await authz.check_rebac_bulk(principal.on_behalf_of, "object_type", list(readable), "read")
+        candidates = [ot for ot in types if ot["urn"] in readable]
 
     allowed: list[str] = []
     for ot in candidates:

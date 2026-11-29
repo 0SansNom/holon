@@ -56,8 +56,10 @@ def test_aggregate_fk_children_groups_once() -> None:
             tenant_id="acme",
             child_object_type_urn="hl:acme:main:object-type:Order",
             fk_column="customer_id",
+            fk_property="customerId",
             parent_ids=["c1", "c2"],
             value_column="amount",
+            value_property="amount",
         )
         assert grouped == []
         assert marked == []

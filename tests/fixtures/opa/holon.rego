@@ -15,4 +15,12 @@ allow := false if {
     not input.principal.country in allowed_countries
 }
 
+# `restricted` is stricter than `confidential`: its own, smaller allowlist.
+allow := false if {
+    input.resource.classification == "restricted"
+    not input.principal.country in restricted_countries
+}
+
 allowed_countries := {"FR", "DE", "ES", "IT", "NL", "BE", "SE", "PL"}
+
+restricted_countries := {"FR"}

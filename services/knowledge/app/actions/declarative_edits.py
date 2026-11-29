@@ -1,7 +1,6 @@
 """Instance edit write / apply / compensate / revert for declarative actions."""
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -175,20 +174,17 @@ async def _bind_invocation_id(
 async def _load_serving_instance(
     pool: asyncpg.Pool, object_type: str, tenant_id: str, instance_id: str
 ) -> Optional[dict]:
-    """Serving-store row plus Action overlays. No warehouse fallback."""
-    from .. import serving_store
+    """Serving-store row with pending Action edits on its columns. No warehouse fallback."""
+    from .. import ontology, serving_store
 
     row = await serving_store.get_instance(pool, object_type, tenant_id, instance_id)
     if row is None:
         return None
-    edit_rows = await pool.fetch(
-        "SELECT property_name, property_value FROM object_instance_edit "
-        "WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3",
-        tenant_id,
-        object_type,
-        str(instance_id),
+    definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
+    edits = await serving_store.load_edits(pool, object_type, tenant_id, [str(instance_id)])
+    return serving_store.overlay_edits(
+        row, edits.get(str(instance_id), {}), (definition or {}).get("property_mapping") or {}
     )
-    return _apply_instance_edit_rows(row, edit_rows)
 
 
 async def _load_masked_instance(
@@ -444,57 +440,9 @@ async def revert_declarative_action(
         "revertedStructural": bool(structural),
     }
 
-def _apply_instance_edit_rows(row: dict, edit_rows: list) -> dict:
-    """Merge ``object_instance_edit`` rows onto an instance dict (criteria + reads)."""
-    merged = dict(row)
-    for edit in edit_rows:
-        value = edit["property_value"]
-        if isinstance(value, str):
-            value = json.loads(value)
-        merged[edit["property_name"]] = value
-    return merged
-
 async def _get_unmasked_instance(
     pool: asyncpg.Pool, object_type: str, tenant_id: str, workspace_id: str, instance_id: str
 ) -> Optional[dict]:
-    """Fetch raw unmasked object instance for submission criteria evaluation.
-
-    Includes ``object_instance_edit`` overlays so criteria see the same
-    world as public reads (Action-written props like ``cancelled`` /
-    ``account_closed`` before writeback).
-    """
-    import functools
-
-    from .. import core, ontology, resolver, serving_store
-    from pyiceberg.exceptions import NoSuchTableError
-
-    row = await serving_store.get_instance(pool, object_type, tenant_id, instance_id)
-    if row is None and await serving_store.is_tombstoned(pool, object_type, tenant_id, instance_id):
-        return None
-
-    if row is None:
-        definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
-        if definition is None:
-            return None
-        dataset_name = definition["source_dataset_urn"].rsplit(":", 1)[-1]
-        try:
-            rows = await asyncio.to_thread(
-                functools.partial(resolver.fetch_generic, dataset_name),
-                id_value=instance_id,
-                **core.iceberg_kwargs(tenant_id),
-            )
-        except NoSuchTableError:
-            return None
-        if not rows:
-            return None
-        row = dict(rows[0])
-
-    edit_rows = await pool.fetch(
-        "SELECT property_name, property_value FROM object_instance_edit "
-        "WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3",
-        tenant_id,
-        object_type,
-        str(instance_id),
-    )
-    return _apply_instance_edit_rows(row, edit_rows)
-
+    """The instance as reads see it, unmasked — what submission criteria and
+    Function-backed edits are evaluated against. Serving store only."""
+    return await _load_serving_instance(pool, object_type, tenant_id, instance_id)

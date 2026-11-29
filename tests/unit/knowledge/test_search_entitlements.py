@@ -50,7 +50,7 @@ def _document() -> dict:
         tenant_id="acme",
         classification="confidential",
         property_mapping=_MAPPING,
-        row={"id": "1", "name": "Acme Robotics", "email": "contact@acme-robotics.example", "lifetime_value": "184500.00"},
+        row={"__primaryKey": "1", "name": "Acme Robotics", "email": "contact@acme-robotics.example", "lifetime_value": "184500.00"},
         property_types={
             "email": {"render_hints": ["searchable", "selectable"]},
             "lifetimeValue": {"render_hints": ["searchable", "selectable"]},
@@ -77,7 +77,7 @@ def test_unclassified_properties_inherit_a_confidential_object() -> None:
         tenant_id="acme",
         classification="confidential",
         property_mapping=_MAPPING,
-        row={"id": "1", "name": "Acme Robotics", "email": "contact@acme-robotics.example", "lifetime_value": "184500.00"},
+        row={"__primaryKey": "1", "name": "Acme Robotics", "email": "contact@acme-robotics.example", "lifetime_value": "184500.00"},
         property_types={
             "name": {"render_hints": ["searchable"]},
             "email": {"render_hints": ["searchable"]},
@@ -98,7 +98,7 @@ def test_public_only_row_has_no_confidential_fields() -> None:
         tenant_id="acme",
         classification="public",
         property_mapping={"comment": "comment"},
-        row={"id": "9", "comment": "Excellent"},
+        row={"__primaryKey": "9", "comment": "Excellent"},
         property_classifications={"comment": "public"},
     )
     assert "Excellent" in document["text"]
@@ -107,7 +107,7 @@ def test_public_only_row_has_no_confidential_fields() -> None:
 
 
 def test_query_requires_policy_version_and_hides_confidential_text_by_default() -> None:
-    query = build_search_query(principal=_principal("JP"), query_text="Acme", include_confidential=False)
+    query = build_search_query(principal=_principal("JP"), query_text="Acme", visible_levels=())
     filters = query["query"]["bool"]["filter"]
     assert {"term": {"policy_version": POLICY_VERSION}} in filters
     assert {"term": {"tenant_id": "acme"}} in filters
@@ -119,22 +119,22 @@ def test_cleared_query_also_searches_confidential_text() -> None:
     query = build_search_query(
         principal=_principal("FR"),
         query_text="contact@",
-        include_confidential=True,
+        visible_levels=("confidential",),
         property_filters={"email": "contact@acme-robotics.example"},
         selectable_props=["email"],
     )
     assert query["query"]["bool"]["must"][0]["simple_query_string"]["fields"] == ["text", "confidential_text"]
     post = query["post_filter"]
     assert {"term": {"confidential_props.email": "contact@acme-robotics.example"}} in post["bool"]["should"]
-    assert "cprop_email" in query["aggs"]
+    assert "confidential_prop_email" in query["aggs"]
 
 
 def test_present_hit_strips_confidential_fields_unless_cleared() -> None:
     source = _document()
-    hidden = present_search_hit(source, include_confidential=False)
+    hidden = present_search_hit(source, visible_levels=())
     assert "confidential_text" not in hidden
     assert "contact@acme-robotics.example" not in hidden["text"]
-    shown = present_search_hit(source, include_confidential=True)
+    shown = present_search_hit(source, visible_levels=("confidential",))
     assert "contact@acme-robotics.example" in shown["text"]
     assert shown["props"]["email"] == "contact@acme-robotics.example"
     assert "confidential_text" not in shown
@@ -169,7 +169,7 @@ def test_disjunctive_group_is_visible_when_one_marking_is_held() -> None:
         tenant_id="acme",
         classification="internal",
         property_mapping=_MAPPING,
-        row={"id": "1", "name": "Ada", "email": "a@b.c", "lifetime_value": 1},
+        row={"__primaryKey": "1", "name": "Ada", "email": "a@b.c", "lifetime_value": 1},
         property_classifications=_CLASSIFICATIONS,
         instance_markings=["eu", "us"],
         marking_groups=groups_from_meta(["eu", "us"], meta),
@@ -177,7 +177,7 @@ def test_disjunctive_group_is_visible_when_one_marking_is_held() -> None:
     assert document["conj_count"] == 0
     assert hit_passes_marking_groups(document, ["eu"]) is True
     assert hit_passes_marking_groups(document, []) is False
-    shown = present_search_hit(document, include_confidential=False)
+    shown = present_search_hit(document, visible_levels=())
     assert "marking_groups" not in shown
     assert "conj_count" not in shown
 
@@ -186,8 +186,27 @@ def test_denied_query_does_not_search_confidential_fields() -> None:
     query = build_search_query(
         principal=_principal("JP"),
         query_text='"contact@acme-robotics.example"',
-        include_confidential=False,
+        visible_levels=(),
     )
     assert query["query"]["bool"]["must"][0]["simple_query_string"]["fields"] == ["text"]
     assert query["query"]["bool"]["must"][0]["simple_query_string"]["query"] == '"contact@acme-robotics.example"'
 
+
+
+def test_restricted_values_get_their_own_fields_and_clearance() -> None:
+    document = build_search_document(
+        object_type_name="Customer",
+        tenant_id="acme",
+        classification="restricted",
+        property_mapping={"name": "name", "ssn": "ssn", "email": "email"},
+        row={"__primaryKey": "1", "name": "Ada", "ssn": "123-45", "email": "a@b.c"},
+        property_classifications={"name": "internal", "ssn": "restricted", "email": "confidential"},
+    )
+    assert "123-45" in document["restricted_text"] and "123-45" not in document["text"]
+    assert "a@b.c" in document["confidential_text"]
+    confidential_only = present_search_hit(document, visible_levels=("confidential",))
+    assert "123-45" not in confidential_only["text"] and "ssn" not in confidential_only.get("props", {})
+    cleared = present_search_hit(document, visible_levels=("confidential", "restricted"))
+    assert "123-45" in cleared["text"]
+    query = build_search_query(principal=_principal("FR"), query_text="x", visible_levels=("confidential",))
+    assert query["query"]["bool"]["must"][0]["simple_query_string"]["fields"] == ["text", "confidential_text"]

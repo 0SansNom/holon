@@ -19,6 +19,7 @@ workspace-`approve` governance gate `create_relation_type` already uses.
 
 from __future__ import annotations
 
+from .properties import primary_key_column
 from .urns import (
     object_type_urn,
     relation_type_urn,
@@ -168,6 +169,7 @@ from .resource_branching import (
 )
 
 __all__ = [
+    "primary_key_column",
     "INITIAL_CLASSIFICATION",
     "VALID_CARDINALITIES",
     "VALID_STORAGE_KINDS",

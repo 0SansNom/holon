@@ -9,6 +9,21 @@ from typing import Optional
 from holon_common import HolonError, Principal
 
 from . import core, ontology, serving_store
+from .serving_store import instance_key
+
+
+async def _with_edits(object_type: str, tenant_id: str, rows: list[dict]) -> list[dict]:
+    """Pending Action edits laid over serving-store rows, on their columns —
+    before markings and masking, so an edited value is protected exactly
+    like a stored one."""
+    if not rows:
+        return rows
+    definition = await ontology.get_object_type_by_name(core.pool, tenant_id, object_type)
+    mapping = (definition or {}).get("property_mapping") or {}
+    edits = await serving_store.load_edits(core.pool, object_type, tenant_id, [instance_key(r) for r in rows])
+    if not edits:
+        return rows
+    return [serving_store.overlay_edits(r, edits.get(instance_key(r), {}), mapping) for r in rows]
 
 
 def _fk_filtered_fetch(fetch_fn, filter_column: str):
@@ -68,14 +83,7 @@ async def _resolve_relation_neighbors(
         handle = await core._type_handle(neighbor_type, principal.tenant_id)
         if handle is None:
             return None
-        # Prefer ontology/API property overlays (Actions, link write) over the
-        # raw Iceberg column when the overlay key is present — including an
-        # explicit JSON null from unlink, which must clear the FK rather than
-        # falling back to the source column.
-        if relation["source_property"] in current_row:
-            fk_value = current_row[relation["source_property"]]
-        else:
-            fk_value = current_row.get(col)
+        fk_value = current_row.get(col)
         if fk_value is None:
             return None
         if neighbor_type not in authorized_types:
@@ -99,6 +107,7 @@ async def _resolve_relation_neighbors(
     neighbor_rows = await _resolve_many(
         neighbor_type, principal.tenant_id, fetch_fn, principal=principal,
         filter_column=col, filter_kwarg=col, filter_value=current_id,
+        filter_property=relation["source_property"],
     )
     return neighbor_type, neighbor_rows, "toward_many"
 
@@ -189,16 +198,17 @@ async def _resolve_object_backed_neighbors(
         authorized_types.add(mid_name)
 
     if current_type == source_name:
-        filter_col, project_col, neighbor_type = src_col, tgt_col, target_name
+        filter_col, filter_prop, project_col, neighbor_type = src_col, mid_src_prop, tgt_col, target_name
         filter_is_source = True
     else:
-        filter_col, project_col, neighbor_type = tgt_col, src_col, source_name
+        filter_col, filter_prop, project_col, neighbor_type = tgt_col, mid_tgt_prop, src_col, source_name
         filter_is_source = False
 
     fetch_fn = _fk_filtered_fetch(mid_handle["fetch_fn"], filter_col)
     mid_rows = await _resolve_many(
         mid_name, principal.tenant_id, fetch_fn, principal=principal,
         filter_column=filter_col, filter_kwarg=filter_col, filter_value=current_id,
+        filter_property=filter_prop,
     )
     overlays = await link_overlays.list_overlays_for_instance(
         core.pool,
@@ -229,7 +239,7 @@ async def _resolve_object_backed_neighbors(
     )
     attached: list[dict] = []
     for row in neighbors:
-        matching_mids = [m for m in mid_rows if str(m.get(project_col)) == str(row.get("id"))]
+        matching_mids = [m for m in mid_rows if str(m.get(project_col)) == instance_key(row)]
         if matching_mids:
             attached.append({**row, "_link_object": matching_mids[0], "_link_object_type": mid_name})
         else:
@@ -273,6 +283,7 @@ async def _resolve_many_by_ids(
     rows = await serving_store.get_instances(core.pool, object_type, tenant_id, instance_ids)
     if not rows:
         return []
+    rows = await _with_edits(object_type, tenant_id, rows)
     filtered = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, rows)
     if not filtered:
         return []
@@ -314,6 +325,7 @@ async def _resolve_one(
 
     data = await serving_store.get_instance(core.pool, object_type, tenant_id, instance_id)
     if data is not None:
+        data = (await _with_edits(object_type, tenant_id, [data]))[0]
         filtered = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, [data])
         if not filtered:
             return None
@@ -352,54 +364,41 @@ async def _resolve_many(
     filter_column: Optional[str] = None,
     filter_kwarg: Optional[str] = None,
     filter_value=None,
+    filter_property: Optional[str] = None,
     after_id: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> list[dict]:
-    """Resolve instances, optionally keyset-paged at the serving store.
+    """Resolve instances, keyset-paged at the serving store.
 
-    When `limit` is set, over-fetches from Postgres until `limit` rows
-    survive markings (or the store is exhausted). A serving-store miss
-    is an empty list — Iceberg is not scanned for instance reads.
+    With `limit`, keeps reading until `limit` rows survive markings or the
+    store is exhausted — a heavily marked type never ends a page early. A
+    serving-store miss is an empty list; Iceberg is not scanned for
+    instance reads.
     """
     object_type_urn = await core._object_type_urn_for(object_type, tenant_id)
-
-    probe = await serving_store.list_instances(
-        core.pool, object_type, tenant_id, filter_column=filter_column, filter_value=filter_value, limit=1
-    )
-    if probe or limit is None:
-        if limit is None and after_id is None:
-            rows = await serving_store.list_instances(
-                core.pool, object_type, tenant_id, filter_column=filter_column, filter_value=filter_value
-            )
-            if rows:
-                rows = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, rows)
-                return await core._mask_and_derive(object_type_urn, principal, rows)
-        elif probe or limit is not None:
-            collected: list[dict] = []
-            cursor = after_id
-            for _ in range(32):
-                need = (limit - len(collected)) if limit is not None else None
-                batch_limit = None if need is None else max(need * 3, need, 16)
-                batch = await serving_store.list_instances(
-                    core.pool,
-                    object_type,
-                    tenant_id,
-                    filter_column=filter_column,
-                    filter_value=filter_value,
-                    after_id=cursor,
-                    limit=batch_limit,
-                )
-                if not batch:
-                    break
-                filtered = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, batch)
-                masked = await core._mask_and_derive(object_type_urn, principal, filtered)
-                collected.extend(masked)
-                cursor = str(batch[-1].get("id"))
-                if limit is not None and len(collected) >= limit:
-                    return collected[:limit]
-                if batch_limit is not None and len(batch) < batch_limit:
-                    break
-            if collected or probe:
-                return collected if limit is None else collected[:limit]
-
-    return []
+    collected: list[dict] = []
+    cursor = after_id
+    while True:
+        need = None if limit is None else limit - len(collected)
+        batch_limit = 500 if need is None else max(need * 2, 16)
+        batch = await serving_store.list_instances(
+            core.pool,
+            object_type,
+            tenant_id,
+            filter_column=filter_column,
+            filter_value=filter_value,
+            filter_property=filter_property,
+            after_id=cursor,
+            limit=batch_limit,
+        )
+        if not batch:
+            break
+        cursor = instance_key(batch[-1])
+        batch = await _with_edits(object_type, tenant_id, batch)
+        filtered = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, batch)
+        collected.extend(await core._mask_and_derive(object_type_urn, principal, filtered))
+        if limit is not None and len(collected) >= limit:
+            return collected[:limit]
+        if len(batch) < batch_limit:
+            break
+    return collected

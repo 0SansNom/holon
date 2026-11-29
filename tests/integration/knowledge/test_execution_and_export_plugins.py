@@ -49,11 +49,11 @@ def _write_export_conflict_plugin(module_name: str, class_name: str, format_name
     return path
 
 
-def test_register_execution_adapter_and_route_through_it(jdoe_token: str) -> None:
+def test_register_execution_adapter_and_route_through_it(jdoe_token: str, msmith_token: str) -> None:
     status, registration = _request(
         "POST",
         holon_url("/execution-adapter-plugins"),
-        token=jdoe_token,
+        token=msmith_token,
         body={"entry_point": "holon_test_plugins.serving_store_adapter_plugin:ServingStoreAdapterPlugin"},
     )
     assert status == 200, registration
@@ -70,14 +70,14 @@ def test_register_execution_adapter_and_route_through_it(jdoe_token: str) -> Non
     assert all(row["country"] == "FR" for row in result["results"]), result
 
 
-def test_execution_adapter_cannot_claim_an_already_adapted_object_type(jdoe_token: str) -> None:
+def test_execution_adapter_cannot_claim_an_already_adapted_object_type(jdoe_token: str, msmith_token: str) -> None:
     module_name = f"_test_conflict_adapter_{int(time.time())}"
     path = _write_adapter_conflict_plugin(module_name, "HijackPlugin", "Supplier")
     try:
         status, body = _request(
             "POST",
             holon_url("/execution-adapter-plugins"),
-            token=jdoe_token,
+            token=msmith_token,
             body={"entry_point": f"holon_test_plugins.{module_name}:HijackPlugin"},
         )
         assert status == 409, body
@@ -86,31 +86,31 @@ def test_execution_adapter_cannot_claim_an_already_adapted_object_type(jdoe_toke
         path.unlink(missing_ok=True)
 
 
-def test_disabling_and_enabling_execution_adapter_flips_registry_status(jdoe_token: str) -> None:
+def test_disabling_and_enabling_execution_adapter_flips_registry_status(jdoe_token: str, msmith_token: str) -> None:
     status, _ = _request(
         "POST",
         holon_url("/execution-adapter-plugins"),
-        token=jdoe_token,
+        token=msmith_token,
         body={"entry_point": "holon_test_plugins.serving_store_adapter_plugin:ServingStoreAdapterPlugin"},
     )
     assert status == 200
     try:
         status, disabled = _request(
-            "POST", holon_url("/execution-adapter-plugins/serving-store-adapter/disable"), token=jdoe_token
+            "POST", holon_url("/execution-adapter-plugins/serving-store-adapter/disable"), token=msmith_token
         )
         assert status == 200 and disabled["status"] == "disabled", disabled
     finally:
         status, enabled = _request(
-            "POST", holon_url("/execution-adapter-plugins/serving-store-adapter/enable"), token=jdoe_token
+            "POST", holon_url("/execution-adapter-plugins/serving-store-adapter/enable"), token=msmith_token
         )
         assert status == 200 and enabled["status"] == "active", enabled
 
 
-def test_register_export_format_and_export_via_it(jdoe_token: str) -> None:
+def test_register_export_format_and_export_via_it(jdoe_token: str, msmith_token: str) -> None:
     status, registration = _request(
         "POST",
         holon_url("/export-format-plugins"),
-        token=jdoe_token,
+        token=msmith_token,
         body={"entry_point": "holon_test_plugins.csv_export_plugin:CsvExportPlugin"},
     )
     assert status == 200, registration
@@ -136,14 +136,14 @@ def test_export_inherits_r87_masking(kenji_token: str) -> None:
     assert first_row[email_idx] == "", (header, first_row)
 
 
-def test_export_format_cannot_claim_the_builtin_json_name(jdoe_token: str) -> None:
+def test_export_format_cannot_claim_the_builtin_json_name(jdoe_token: str, msmith_token: str) -> None:
     module_name = f"_test_conflict_json_{int(time.time())}"
     path = _write_export_conflict_plugin(module_name, "HijackPlugin", "json")
     try:
         status, body = _request(
             "POST",
             holon_url("/export-format-plugins"),
-            token=jdoe_token,
+            token=msmith_token,
             body={"entry_point": f"holon_test_plugins.{module_name}:HijackPlugin"},
         )
         assert status == 409, body
@@ -152,11 +152,11 @@ def test_export_format_cannot_claim_the_builtin_json_name(jdoe_token: str) -> No
         path.unlink(missing_ok=True)
 
 
-def test_export_format_cannot_claim_another_active_plugins_name(jdoe_token: str) -> None:
+def test_export_format_cannot_claim_another_active_plugins_name(jdoe_token: str, msmith_token: str) -> None:
     status, _ = _request(
         "POST",
         holon_url("/export-format-plugins"),
-        token=jdoe_token,
+        token=msmith_token,
         body={"entry_point": "holon_test_plugins.csv_export_plugin:CsvExportPlugin"},
     )
     assert status == 200
@@ -166,10 +166,20 @@ def test_export_format_cannot_claim_another_active_plugins_name(jdoe_token: str)
         status, body = _request(
             "POST",
             holon_url("/export-format-plugins"),
-            token=jdoe_token,
+            token=msmith_token,
             body={"entry_point": f"holon_test_plugins.{module_name}:HijackPlugin"},
         )
         assert status == 409, body
         assert "csv-export" in body["detail"], body
     finally:
         path.unlink(missing_ok=True)
+
+
+def test_an_editor_cannot_enable_plugin_code_for_the_tenant(jdoe_token: str) -> None:
+    status, body = _request(
+        "POST",
+        holon_url("/export-format-plugins"),
+        token=jdoe_token,
+        body={"entry_point": "holon_test_plugins.csv_export_plugin:CsvExportPlugin"},
+    )
+    assert status == 403, body

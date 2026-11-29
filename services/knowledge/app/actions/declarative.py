@@ -19,7 +19,6 @@ from .declarative_criteria import (  # noqa: F401
 )
 from .declarative_edits import (  # noqa: F401
     _apply_declarative_edits,
-    _apply_instance_edit_rows,
     _compensate_declarative_action,
     _get_unmasked_instance,
     _load_masked_instance,
@@ -191,14 +190,19 @@ async def validate_generic_action(
             if type_error is not None:
                 messages.append(type_error)
 
-    instance_row = await _load_masked_instance(
-        pool, object_type, tenant_id, workspace_id, instance_id, principal
-    )
-    if instance_row is None:
+    from .. import core
+
+    instance_row = await _get_unmasked_instance(pool, object_type, tenant_id, workspace_id, instance_id)
+    if instance_row is None or definition is None or not await core._filter_by_instance_markings(
+        definition["urn"], tenant_id, principal, [instance_row]
+    ):
         raise LookupError(f"{object_type}/{instance_id} not found")
 
     criteria_error = _evaluate_criteria(
-        instance_row, action_type["submission_criteria"], principal=principal
+        instance_row,
+        action_type["submission_criteria"],
+        principal=principal,
+        property_mapping=(definition or {}).get("property_mapping") or {},
     )
     submission_result = "VALID"
     if criteria_error is not None:
@@ -251,11 +255,14 @@ async def request_generic_action(
         raise ActionValidationError(report)
 
     action_type = report["actionType"]
+    from .. import core, ontology
+
+    workspace_id = ontology.workspace_of(await core._object_type_urn_for(object_type, tenant_id))
     instance_urn = build_urn(tenant_id, workspace_id, "instance", f"{object_type}/{instance_id}")
 
     if action_type["risk_level"] == "low":
         return await _apply_now(
-            pool, action_name, tenant_id, workspace_id, instance_urn, None, principal, reason,
+            pool, action_name, tenant_id, workspace_id, instance_urn, principal, reason,
             object_type=object_type, instance_id=instance_id, parameters=parameters,
         )
 

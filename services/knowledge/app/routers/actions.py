@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from holon_common import HolonError, Principal, build_urn, require_tenant_match
 
-from .. import actions
+from .. import actions, ontology
 from .. import core
 
 router = APIRouter()
@@ -70,6 +70,13 @@ def _require_workflow_engine(principal: Principal) -> None:
         )
 
 
+async def _approval_workspace(approval_id: int) -> str:
+    approval = await actions.get_approval(core.pool, approval_id)
+    if approval is None:
+        raise HolonError.not_found("ApprovalNotFound", f"approval {approval_id} not found", approval_id=approval_id)
+    return ontology.workspace_of(approval["instance_urn"])
+
+
 @router.post("/internal/approvals/{approval_id}/compensate")
 async def compensate_approval(
     approval_id: int, request: CompensationRequest, principal: Principal = Depends(core.current_principal)
@@ -78,7 +85,7 @@ async def compensate_approval(
     _require_workflow_engine(principal)
     try:
         return await actions.compensate_from_workflow_engine(
-            core.pool, approval_id=approval_id, workspace_id=core.WORKSPACE_ID, error=request.error
+            core.pool, approval_id=approval_id, workspace_id=await _approval_workspace(approval_id), error=request.error
         )
     except LookupError as exc:
         raise HolonError.not_found('ActionNotFound', str(exc)) from exc
@@ -98,7 +105,7 @@ async def approve_approval(
         return await actions.approve_action(
             core.pool,
             approval_id=approval_id,
-            workspace_id=core.WORKSPACE_ID,
+            workspace_id=ontology.workspace_of(approval["instance_urn"]),
             decider=principal,
             note=request.note,
         )
@@ -116,7 +123,8 @@ async def reject_approval(
     await _require_approval_access(approval, principal, "approve")
     try:
         return await actions.reject_action(
-            core.pool, approval_id=approval_id, workspace_id=core.WORKSPACE_ID, decider=principal, note=request.note
+            core.pool, approval_id=approval_id, workspace_id=ontology.workspace_of(approval["instance_urn"]),
+            decider=principal, note=request.note,
         )
     except ValueError as exc:
         raise HolonError.conflict('ApprovalConflict', str(exc)) from exc

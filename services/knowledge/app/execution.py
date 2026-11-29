@@ -1,6 +1,15 @@
 """Execution engine — ExecutionPlan execution via DuckDB and execution adapters.
 
 Handles point filtering, counting, group-by aggregation, and joins with plan-hash caching.
+
+A plan reads a pinned Iceberg snapshot of each dataset, seen as reads see
+it: Knowledge's own state is laid over the snapshot first — deleted
+instances and instances whose markings the caller does not hold are
+removed, pending Action edits replace stored values, instances an Action
+created are added, and link writes are applied to bridge tables. That
+overlay is part of the plan (and of its hash), so a cached result is only
+ever served to a caller who sees the same overlay, and a replay re-applies
+the same one.
 """
 
 from __future__ import annotations
@@ -12,11 +21,12 @@ from typing import Optional
 
 import asyncpg
 import duckdb
+import pyarrow as pa
+import pyarrow.compute as pc
 
-from holon_common import build_urn
 from holon_common.sql_ident import quote_identifier
 
-from . import catalog, execution_adapter_registry, ontology, resolver
+from . import catalog, execution_adapter_registry, ontology, resolver, serving_store
 
 _VALID_OPERATIONS = ("filter", "count", "group_by", "join")
 _VALID_AGGREGATE_FUNCTIONS = ("count", "sum", "avg", "min", "max")
@@ -24,9 +34,157 @@ _VALID_AGGREGATE_FUNCTIONS = ("count", "sum", "avg", "min", "max")
 
 def _compute_plan_hash(*, object_type_urn: str, operation: str, **operation_fields) -> str:
     canonical = json.dumps(
-        {"object_type_urn": object_type_urn, "operation": operation, **operation_fields}, sort_keys=True
+        {"object_type_urn": object_type_urn, "operation": operation, **operation_fields}, sort_keys=True, default=str
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _json_default(o: object) -> str:
+    """ISO 8601 for temporal values (matches FastAPI's own serialization of
+    the fresh path), str() for everything else (Decimal & co)."""
+    isoformat = getattr(o, "isoformat", None)
+    return isoformat() if callable(isoformat) else str(o)
+
+
+async def build_overlay(pool: asyncpg.Pool, principal, definition: dict) -> dict:
+    """Knowledge's state for one ObjectType, as `principal` may see it."""
+    from . import core
+
+    tenant_id = principal.tenant_id
+    name = definition["name"]
+    mapping = definition.get("property_mapping") or {}
+    tombstoned = await serving_store.list_tombstoned_ids(pool, name, tenant_id)
+
+    blocked: set[str] = set()
+    decisions: dict[str, bool] = {}
+    for row in await pool.fetch(
+        "SELECT instance_id, markings FROM instance_marking "
+        "WHERE object_type_urn = $1 AND tenant_id = $2 AND markings <> '[]'::jsonb",
+        definition["urn"], tenant_id,
+    ):
+        markings = row["markings"]
+        if isinstance(markings, str):
+            markings = json.loads(markings)
+        key = json.dumps(sorted(markings))
+        if key not in decisions:
+            decisions[key] = await core._authorize_markings(principal, markings)
+        if not decisions[key]:
+            blocked.add(row["instance_id"])
+
+    exclude = tombstoned | blocked
+    edits: dict[str, dict] = {}
+    for row in await pool.fetch(
+        "SELECT instance_id, property_name, property_value FROM object_instance_edit "
+        "WHERE tenant_id = $1 AND object_type = $2",
+        tenant_id, name,
+    ):
+        if row["instance_id"] in exclude:
+            continue
+        value = row["property_value"]
+        if isinstance(value, str):
+            value = json.loads(value)
+        edits.setdefault(row["instance_id"], {})[mapping.get(row["property_name"]) or row["property_name"]] = value
+
+    extra = []
+    for row in await pool.fetch(
+        "SELECT instance_id, data FROM object_instance WHERE tenant_id = $1 AND object_type = $2 "
+        "AND source_snapshot_id = $3 ORDER BY instance_id",
+        tenant_id, name, serving_store.ACTION_CREATED_SNAPSHOT,
+    ):
+        if row["instance_id"] in exclude:
+            continue
+        data = row["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        extra.append({**data, **edits.pop(row["instance_id"], {})})
+
+    return {
+        "object_type": name,
+        "pk": ontology.primary_key_column(definition),
+        "exclude": sorted(exclude),
+        "blocked": sorted(blocked),
+        "edits": {key: edits[key] for key in sorted(edits)},
+        "extra": extra,
+    }
+
+
+async def build_link_overlay(pool: asyncpg.Pool, tenant_id: str, relation_urn: str, src_col: str, tgt_col: str) -> dict:
+    """Link writes on a join_dataset or object_backed relation."""
+    from . import link_overlays
+
+    overlays = await link_overlays.list_overlays(pool, tenant_id=tenant_id, relation_urn=relation_urn)
+    return {
+        "src": src_col,
+        "tgt": tgt_col,
+        "remove": sorted([str(o["source_id"]), str(o["target_id"])] for o in overlays if o["op"] == "delete"),
+        "add": sorted([str(o["source_id"]), str(o["target_id"])] for o in overlays if o["op"] == "add"),
+    }
+
+
+def _with_rows(arrow: pa.Table, rows: list[dict]) -> pa.Table:
+    if not rows:
+        return arrow
+    columns = arrow.schema.names
+    try:
+        added = pa.Table.from_pylist([{c: r.get(c) for c in columns} for r in rows], schema=arrow.schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+        raise ValueError(f"an edited or Action-created value does not fit the dataset schema: {exc}") from exc
+    return pa.concat_tables([arrow, added])
+
+
+def _apply_overlay(arrow: pa.Table, overlay: Optional[dict]) -> pa.Table:
+    if not overlay:
+        return arrow
+    pk = overlay["pk"]
+    if pk not in arrow.column_names:
+        raise ValueError(f"primary key column {pk!r} is not in the dataset")
+    exclude = set(overlay["exclude"])
+    edits = overlay["edits"]
+    extra = [row for row in overlay["extra"] if str(row.get(serving_store.PK_KEY)) not in exclude]
+    replaced = exclude | set(edits) | {str(row.get(serving_store.PK_KEY)) for row in extra}
+    ids = pc.cast(arrow[pk], pa.string())
+    keep = pc.is_valid(ids)
+    edited_rows: list[dict] = []
+    if replaced:
+        is_replaced = pc.fill_null(pc.is_in(ids, value_set=pa.array(sorted(replaced), pa.string())), False)
+        keep = pc.and_(keep, pc.invert(is_replaced))
+        edited_ids = sorted(set(edits) - exclude)
+        if edited_ids:
+            is_edited = pc.fill_null(pc.is_in(ids, value_set=pa.array(edited_ids, pa.string())), False)
+            for row in arrow.filter(is_edited).to_pylist():
+                row.update(edits.get(str(row[pk]), {}))
+                edited_rows.append(row)
+    return _with_rows(arrow.filter(keep), edited_rows + extra)
+
+
+def _cast_like(arrow_type: pa.DataType, value: str):
+    if pa.types.is_integer(arrow_type):
+        return int(value)
+    if pa.types.is_floating(arrow_type):
+        return float(value)
+    return value
+
+
+def _apply_link_overlay(arrow: pa.Table, links: Optional[dict]) -> pa.Table:
+    if not links:
+        return arrow
+    src, tgt = links["src"], links["tgt"]
+    if links["remove"]:
+        pairs = pc.binary_join_element_wise(
+            pc.cast(arrow[src], pa.string()), pc.cast(arrow[tgt], pa.string()), "\x1f"
+        )
+        removed = pa.array(["\x1f".join(pair) for pair in links["remove"]], pa.string())
+        arrow = arrow.filter(pc.invert(pc.fill_null(pc.is_in(pairs, value_set=removed), False)))
+    added = []
+    for source_id, target_id in links["add"]:
+        row = {src: source_id, tgt: target_id}
+        added.append({c: _cast_like(arrow.schema.field(c).type, row[c]) for c in row})
+    return _with_rows(arrow, added)
+
+
+def _scan(dataset_name: str, snapshot_id: Optional[int], iceberg_config: dict, overlay=None, links=None) -> pa.Table:
+    arrow = resolver.scan_at(dataset_name, snapshot_id=snapshot_id, **iceberg_config).to_arrow()
+    return _apply_link_overlay(_apply_overlay(arrow, overlay), links)
 
 
 def _execute_duckdb_operation(
@@ -39,19 +197,15 @@ def _execute_duckdb_operation(
     snapshot_id: Optional[int] = None,
     aggregate_source_column: Optional[str] = None,
     aggregate_function: str = "count",
+    overlay: Optional[dict] = None,
 ):
     """The synchronous half of the DuckDB adapter, run through
-    `asyncio.to_thread` by its callers below. `snapshot_id` option:
-    omitted, this scans the table's current state (the normal fresh
-    execution path); given, it pins the scan to that exact historical
-    snapshot (`replay` below) — the only difference between "execute" and
-    "replay" is which snapshot DuckDB sees. `operation="count"` returns a
-    single `{"count": N}` dict instead of matching rows; `operation=
-    "group_by"` reuses `source_column` as the *group-by* column (same
-    param slot, no signature growth) and returns one `{"group": ...,
-    "aggregate": ...}` row per distinct group value.
+    `asyncio.to_thread` by its callers below, over the snapshot with the
+    overlay applied. `operation="count"` returns a single `{"count": N}`;
+    `operation="group_by"` reuses `source_column` as the group-by column and
+    returns one `{"group": ..., "aggregate": ...}` row per group.
     """
-    arrow_table = resolver.scan_at(dataset_name, snapshot_id=snapshot_id, **iceberg_config).to_arrow()
+    arrow_table = _scan(dataset_name, snapshot_id, iceberg_config, overlay)
     con = duckdb.connect()
     con.register("t", arrow_table)
     src = quote_identifier(source_column)
@@ -77,16 +231,13 @@ def _execute_duckdb_join(
     *,
     source_snapshot_id: Optional[int] = None,
     target_snapshot_id: Optional[int] = None,
+    source_overlay: Optional[dict] = None,
+    target_overlay: Optional[dict] = None,
 ):
-    """The join operator's own executor, kept separate from
-    `_execute_duckdb_operation` rather than folded in — it scans *two*
-    tables, not one, a different enough shape (two Arrow registrations,
-    an explicit column-prefixed `SELECT` to keep same-named columns on
-    both sides — every ObjectType's own `id` included — from colliding
-    or silently shadowing one another in the result).
-    """
-    source_arrow = resolver.scan_at(source_dataset_name, snapshot_id=source_snapshot_id, **iceberg_config).to_arrow()
-    target_arrow = resolver.scan_at(target_dataset_name, snapshot_id=target_snapshot_id, **iceberg_config).to_arrow()
+    """Foreign-key join: `s.fk = t.pk`, every column prefixed `s_`/`t_` so
+    same-named columns on both sides cannot collide."""
+    source_arrow = _scan(source_dataset_name, source_snapshot_id, iceberg_config, source_overlay)
+    target_arrow = _scan(target_dataset_name, target_snapshot_id, iceberg_config, target_overlay)
     con = duckdb.connect()
     con.register("s", source_arrow)
     con.register("t", target_arrow)
@@ -114,15 +265,19 @@ def _execute_duckdb_bridged_join(
     source_snapshot_id: Optional[int] = None,
     bridge_snapshot_id: Optional[int] = None,
     target_snapshot_id: Optional[int] = None,
+    source_overlay: Optional[dict] = None,
+    bridge_overlay: Optional[dict] = None,
+    bridge_links: Optional[dict] = None,
+    target_overlay: Optional[dict] = None,
 ):
     """M:N join via a bridge table (join_dataset) or mid ObjectType
     dataset (object_backed): ``s.pk = bridge.src AND bridge.tgt = t.pk``.
     Result shape matches FK join (`s_` / `t_` prefixes) so masking stays
     identical.
     """
-    source_arrow = resolver.scan_at(source_dataset_name, snapshot_id=source_snapshot_id, **iceberg_config).to_arrow()
-    bridge_arrow = resolver.scan_at(bridge_dataset_name, snapshot_id=bridge_snapshot_id, **iceberg_config).to_arrow()
-    target_arrow = resolver.scan_at(target_dataset_name, snapshot_id=target_snapshot_id, **iceberg_config).to_arrow()
+    source_arrow = _scan(source_dataset_name, source_snapshot_id, iceberg_config, source_overlay)
+    bridge_arrow = _scan(bridge_dataset_name, bridge_snapshot_id, iceberg_config, bridge_overlay, bridge_links)
+    target_arrow = _scan(target_dataset_name, target_snapshot_id, iceberg_config, target_overlay)
     con = duckdb.connect()
     con.register("s", source_arrow)
     con.register("j", bridge_arrow)
@@ -137,11 +292,43 @@ def _execute_duckdb_bridged_join(
     return con.execute(query).fetch_arrow_table().to_pylist()
 
 
-def _json_default(o: object) -> str:
-    """ISO 8601 for temporal values (matches FastAPI's own serialization of
-    the fresh path), str() for everything else (Decimal & co)."""
-    isoformat = getattr(o, "isoformat", None)
-    return isoformat() if callable(isoformat) else str(o)
+def _dataset_name(dataset_urn: str) -> str:
+    return dataset_urn.rsplit(":", 1)[-1]
+
+
+async def _latest_version(pool: asyncpg.Pool, dataset_urn: str, what: str) -> str:
+    version = await catalog.latest_dataset_version_urn(pool, dataset_urn)
+    if version is None:
+        raise ValueError(f"{what} has never been synced — nothing to execute against")
+    return version
+
+
+_FRESHNESS_KEYS = ("materializedAt", "sourceLagSeconds", "degraded")
+
+
+async def _overlay_adapter_rows(
+    pool: asyncpg.Pool, tenant_id: str, object_type: str, overlay: dict, column: str, value, rows: list[dict]
+) -> list[dict]:
+    """An adapter's `column = value` rows, seen through the overlay: hidden
+    and replaced instances go, and edited or Action-created ones that match
+    after the overlay come back."""
+    pk = overlay["pk"]
+    exclude = set(overlay["exclude"])
+    edits = overlay["edits"]
+    extra = [row for row in overlay["extra"] if str(row.get(serving_store.PK_KEY)) not in exclude]
+
+    def key(row: dict):
+        found = row.get(pk, row.get(serving_store.PK_KEY))
+        return None if found is None else str(found)
+
+    replaced = exclude | set(edits) | {str(row.get(serving_store.PK_KEY)) for row in extra}
+    kept = [row for row in rows if key(row) is not None and key(row) not in replaced]
+    edited = await serving_store.get_instances(pool, object_type, tenant_id, sorted(set(edits) - exclude))
+    candidates = [
+        {**{k: v for k, v in row.items() if k not in _FRESHNESS_KEYS}, **edits[serving_store.instance_key(row)]}
+        for row in edited
+    ] + extra
+    return kept + [row for row in candidates if str(row.get(column)) == str(value)]
 
 
 async def get_or_execute(
@@ -149,10 +336,10 @@ async def get_or_execute(
     iceberg_config: dict,
     *,
     tenant_id: str,
-    workspace_id: str,
     object_type_name: str,
     object_type_urn: str,
     property_mapping: dict,
+    overlays: dict,
     operation: str = "filter",
     filter_property: Optional[str] = None,
     filter_value: Optional[str] = None,
@@ -164,11 +351,14 @@ async def get_or_execute(
     target_object_type_name: Optional[str] = None,
     target_property_mapping: Optional[dict] = None,
     storage_kind: str = "foreign_key",
-    bridge_dataset_name: Optional[str] = None,
+    bridge_dataset_urn: Optional[str] = None,
     bridge_source_column: Optional[str] = None,
     bridge_target_column: Optional[str] = None,
     source_id_column: Optional[str] = None,
 ) -> dict:
+    """`overlays` holds `source` (always), `target` for a join, and for a
+    bridged join `bridge` (mid ObjectType overlay, object_backed only) and
+    `links` (link writes) — see `build_overlay` / `build_link_overlay`."""
     if operation not in _VALID_OPERATIONS:
         raise ValueError(f"unknown operation {operation!r} (must be one of {_VALID_OPERATIONS})")
     iceberg_config = {**iceberg_config, "tenant_id": tenant_id}
@@ -176,14 +366,11 @@ async def get_or_execute(
     object_type_row = await ontology.get_object_type(pool, object_type_urn)
     if object_type_row is None:
         raise ValueError(f"unknown ObjectType: {object_type_name}")
-    dataset_name = object_type_row["source_dataset_urn"].rsplit(":", 1)[-1]
-    dataset_urn = build_urn(tenant_id, workspace_id, "dataset", dataset_name)
-    dataset_version_urn = await catalog.latest_dataset_version_urn(pool, dataset_urn)
-    if dataset_version_urn is None:
-        raise ValueError(f"{object_type_name} has never been synced — nothing to execute against")
+    dataset_name = _dataset_name(object_type_row["source_dataset_urn"])
+    dataset_version_urn = await _latest_version(pool, object_type_row["source_dataset_urn"], object_type_name)
 
     target_dataset_name = target_dataset_version_urn = target_id_column = None
-    bridge_dataset_version_urn = None
+    bridge_dataset_name = bridge_dataset_version_urn = None
     aggregate_source_column = None
     source_column = None
 
@@ -217,19 +404,16 @@ async def get_or_execute(
             raise ValueError(
                 "join requires relation_name, target_object_type_name, and target_property_mapping"
             )
-        if "id" not in target_property_mapping:
-            raise ValueError(f"{target_object_type_name} has no 'id' property to join against")
         target_object_type_row = await ontology.get_object_type_by_name(
             pool, tenant_id, target_object_type_name
         )
         if target_object_type_row is None:
             raise ValueError(f"unknown ObjectType: {target_object_type_name}")
-        target_dataset_name = target_object_type_row["source_dataset_urn"].rsplit(":", 1)[-1]
-        target_dataset_urn = build_urn(tenant_id, workspace_id, "dataset", target_dataset_name)
-        target_dataset_version_urn = await catalog.latest_dataset_version_urn(pool, target_dataset_urn)
-        if target_dataset_version_urn is None:
-            raise ValueError(f"{target_object_type_name} has never been synced — nothing to join against")
-        target_id_column = target_property_mapping["id"]
+        target_dataset_name = _dataset_name(target_object_type_row["source_dataset_urn"])
+        target_dataset_version_urn = await _latest_version(
+            pool, target_object_type_row["source_dataset_urn"], target_object_type_name
+        )
+        target_id_column = ontology.primary_key_column(target_object_type_row)
 
         kind = storage_kind or "foreign_key"
         if kind == "foreign_key":
@@ -249,17 +433,13 @@ async def get_or_execute(
                 "target_dataset_version_urn": target_dataset_version_urn,
             }
         elif kind in ("join_dataset", "object_backed"):
-            if not bridge_dataset_name or not bridge_source_column or not bridge_target_column or not source_id_column:
+            if not bridge_dataset_urn or not bridge_source_column or not bridge_target_column or not source_id_column:
                 raise ValueError(
-                    f"{kind} join requires bridge_dataset_name, bridge_source_column, "
+                    f"{kind} join requires a bridge dataset, bridge_source_column, "
                     "bridge_target_column, and source_id_column"
                 )
-            bridge_dataset_urn = build_urn(tenant_id, workspace_id, "dataset", bridge_dataset_name)
-            bridge_dataset_version_urn = await catalog.latest_dataset_version_urn(pool, bridge_dataset_urn)
-            if bridge_dataset_version_urn is None:
-                raise ValueError(
-                    f"bridge dataset {bridge_dataset_name!r} has never been synced — nothing to join through"
-                )
+            bridge_dataset_name = _dataset_name(bridge_dataset_urn)
+            bridge_dataset_version_urn = await _latest_version(pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}")
             source_column = source_id_column
             hash_fields = {
                 "dataset_version_urn": dataset_version_urn,
@@ -276,6 +456,7 @@ async def get_or_execute(
         else:
             raise ValueError(f"unsupported join storage_kind: {kind!r}")
 
+    hash_fields["overlays"] = overlays
     plan_hash = _compute_plan_hash(object_type_urn=object_type_urn, operation=operation, **hash_fields)
 
     cached = await pool.fetchrow("SELECT plan, result, row_count FROM execution_run WHERE plan_hash = $1", plan_hash)
@@ -293,26 +474,30 @@ async def get_or_execute(
             "results": result,
         }
 
-    # An ObjectType with an active execution
-    # adapter plugin routes through it instead of the built-in DuckDB
-    # adapter (`filter`/`count` only, see module docstring); everything
-    # below (plan-hash caching, `execution_run` audit) is identical
-    # either way — proving the adapter *interface* is genuinely
-    # swappable, not a parallel code path.
-    adapter_plugin = (
-        await execution_adapter_registry.find_active_adapter_for_object_type(pool, object_type_name)
+    # An active execution adapter plugin replaces the built-in DuckDB adapter
+    # for `filter`/`count`; its rows then get the same overlay. A count is
+    # computed from the overlaid rows, so the adapter is asked to filter.
+    source_overlay = overlays["source"]
+    adapter_entry_point = (
+        await execution_adapter_registry.find_active_adapter_for_object_type(pool, tenant_id, object_type_name)
         if operation in ("filter", "count")
         else None
     )
-    if adapter_plugin is not None:
-        raw_result = await adapter_plugin.execute(
-            pool,
-            object_type=object_type_name,
+    if adapter_entry_point is not None:
+        from . import plugin_sandbox
+
+        adapter_rows = await plugin_sandbox.execute(
+            adapter_entry_point,
             tenant_id=tenant_id,
+            object_type=object_type_name,
             filter_property=filter_property,
             filter_value=filter_value,
-            operation=operation,
+            operation="filter",
         )
+        rows = await _overlay_adapter_rows(
+            pool, tenant_id, object_type_name, source_overlay, source_column, filter_value, list(adapter_rows or [])
+        )
+        raw_result = {"count": len(rows)} if operation == "count" else rows
     elif operation == "join":
         kind = storage_kind or "foreign_key"
         if kind == "foreign_key":
@@ -321,6 +506,7 @@ async def get_or_execute(
                 dataset_name, source_column, list(property_mapping.values()),
                 target_dataset_name, target_id_column, list(target_property_mapping.values()),
                 iceberg_config,
+                source_overlay=source_overlay, target_overlay=overlays["target"],
             )
         else:
             raw_result = await asyncio.to_thread(
@@ -329,23 +515,19 @@ async def get_or_execute(
                 bridge_dataset_name, bridge_source_column, bridge_target_column,
                 target_dataset_name, target_id_column, list(target_property_mapping.values()),
                 iceberg_config,
+                source_overlay=source_overlay, bridge_overlay=overlays.get("bridge"),
+                bridge_links=overlays.get("links"), target_overlay=overlays["target"],
             )
     else:
-        # The DuckDB adapter for processing operations.
-        # pyiceberg/DuckDB are synchronous, so this runs via
-        # asyncio.to_thread — calling it directly would block Knowledge's
-        # whole event loop for the scan's duration (see main.py's module
-        # docstring for why every synchronous call here goes through it).
         raw_result = await asyncio.to_thread(
             _execute_duckdb_operation, dataset_name, source_column, filter_value, operation, iceberg_config,
             aggregate_source_column=aggregate_source_column, aggregate_function=aggregate_function,
+            overlay=source_overlay,
         )
 
     # Normalize through JSON *once* and serve that exact form on both the
-    # fresh and the cached path. Without this the two paths disagree:
-    # fresh rows carry real datetimes (FastAPI serializes them ISO) while
-    # the cached copy went through `default=str` — a cache hit must be
-    # indistinguishable from a fresh run.
+    # fresh and the cached path: a cache hit must be indistinguishable from
+    # a fresh run.
     normalized = json.loads(json.dumps(raw_result, default=_json_default))
 
     plan_id = plan_hash[:16]
@@ -356,10 +538,8 @@ async def get_or_execute(
         "source_column": source_column,
         "dataset_name": dataset_name,
         "operation": operation,
-        # Stored so `replay()` is fully self-contained from the frozen
-        # plan alone — it must not need to re-derive any of this from the
-        # ObjectType's *current* property mapping or ontology state,
-        # which could itself have changed since this plan was first run.
+        # Everything `replay()` needs, frozen: it must not re-derive any of
+        # this from the ontology's or Knowledge's *current* state.
         "filter_property": filter_property,
         "filter_value": filter_value,
         "group_by_property": group_by_property,
@@ -379,6 +559,7 @@ async def get_or_execute(
         "target_id_column": target_id_column,
         "source_columns": list(property_mapping.values()) if operation == "join" else None,
         "target_columns": list(target_property_mapping.values()) if operation == "join" else None,
+        "overlays": overlays,
     }
     row_count = normalized["count"] if operation == "count" else len(normalized)
     await pool.execute(
@@ -389,7 +570,7 @@ async def get_or_execute(
         """,
         plan_hash,
         tenant_id,
-        json.dumps(plan),
+        json.dumps(plan, default=_json_default),
         json.dumps(normalized),
         row_count,
     )
@@ -400,23 +581,20 @@ async def get_or_execute(
 
 
 async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, tenant_id: str) -> dict:
-    """Re-executes a
-    previously-run, frozen plan against the *exact historical Iceberg
-    snapshot(s)* it originally pinned (via the stored `dataset_version_urn`
-    — both of them, for a `join`), not whatever those datasets look like
-    now — genuinely proving reproducibility rather than trivially
-    matching because nothing changed since.
+    """Re-executes a previously-run, frozen plan against the exact
+    historical Iceberg snapshot(s) it pinned, with the overlay it froze —
+    proving reproducibility rather than trivially matching because nothing
+    changed since.
     """
     row = await pool.fetchrow("SELECT plan, result, tenant_id FROM execution_run WHERE plan_hash = $1", plan_hash)
-    if row is None:
-        raise ValueError(f"no execution_run found for plan_hash {plan_hash!r}")
-    if row["tenant_id"] != tenant_id:
+    if row is None or row["tenant_id"] != tenant_id:
         raise ValueError(f"no execution_run found for plan_hash {plan_hash!r}")
     iceberg_config = {**iceberg_config, "tenant_id": tenant_id}
 
     plan = json.loads(row["plan"])
     original_result = json.loads(row["result"])
-    operation = plan.get("operation", "filter")  # plans frozen before this field existed default to "filter"
+    operation = plan.get("operation", "filter")
+    overlays = plan.get("overlays") or {}
 
     dataset_version = await catalog.get_dataset_version_by_urn(pool, plan["dataset_version_urn"])
     if dataset_version is None:
@@ -449,6 +627,10 @@ async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, te
                 source_snapshot_id=dataset_version["snapshot_id"],
                 bridge_snapshot_id=bridge_dataset_version["snapshot_id"],
                 target_snapshot_id=target_dataset_version["snapshot_id"],
+                source_overlay=overlays.get("source"),
+                bridge_overlay=overlays.get("bridge"),
+                bridge_links=overlays.get("links"),
+                target_overlay=overlays.get("target"),
             )
         else:
             raw_result = await asyncio.to_thread(
@@ -458,6 +640,8 @@ async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, te
                 iceberg_config,
                 source_snapshot_id=dataset_version["snapshot_id"],
                 target_snapshot_id=target_dataset_version["snapshot_id"],
+                source_overlay=overlays.get("source"),
+                target_overlay=overlays.get("target"),
             )
     else:
         raw_result = await asyncio.to_thread(
@@ -470,6 +654,7 @@ async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, te
             snapshot_id=dataset_version["snapshot_id"],
             aggregate_source_column=plan.get("aggregate_source_column"),
             aggregate_function=plan.get("aggregate_function") or "count",
+            overlay=overlays.get("source"),
         )
     replayed_result = json.loads(json.dumps(raw_result, default=_json_default))
 

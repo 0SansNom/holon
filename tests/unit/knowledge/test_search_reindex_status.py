@@ -53,7 +53,7 @@ def _patch_count(catalog, monkeypatch, counts: list) -> None:
             raise value
         return value
 
-    monkeypatch.setattr(catalog.search, "count_outside_policy", count_outside_policy)
+    monkeypatch.setattr(catalog.catalog_reindex.search, "count_outside_policy", count_outside_policy)
 
 
 def test_current_index_reports_ok_without_reindexing(catalog, monkeypatch) -> None:
@@ -157,20 +157,29 @@ class _IngestPool:
 
 
 def _patch_ingest(catalog, monkeypatch, invalid_ids: set[str]) -> list[dict]:
-    rows = [{"id": "1"}, {"id": "2"}, {"id": "3"}]
+    source = [{"id": "1"}, {"id": "2"}, {"id": "3"}]
+    materialized: list[dict] = []
     indexed: list[dict] = []
 
-    async def fetch_rows(dataset_name, tenant_id, iceberg_config):
-        return rows
+    def batches(dataset_name, **iceberg_config):
+        return 7, iter([list(source)])
+
+    async def materialize_batches(conn, *, batches, **kwargs):
+        async for rows in batches:
+            materialized.extend(rows)
+        return len(materialized)
+
+    async def list_instances(pool, object_type, tenant_id, **kwargs):
+        return [] if kwargs.get("after_id") else list(materialized)
 
     async def noop(*args, **kwargs):
         return None
 
     async def get_object_type_by_dataset(pool, tenant_id, dataset_urn):
-        return {"name": "Customer", "urn": "hl:acme:main:object-type:Customer", "property_mapping": {}}
+        return {"name": "Customer", "urn": "hl:acme:main:object-type:Customer", "property_mapping": {}, "primary_key": "id"}
 
     async def get_object_type(pool, urn):
-        return {"property_types": {"email": "email"}, "classification": "INTERNAL"}
+        return {"property_mapping": {}, "property_types": {"email": "email"}, "classification": "INTERNAL"}
 
     async def partition(pool, tenant_id, *, property_mapping, property_types, rows):
         valid = [row for row in rows if row["id"] not in invalid_ids]
@@ -185,21 +194,21 @@ def _patch_ingest(catalog, monkeypatch, invalid_ids: set[str]) -> list[dict]:
     async def index_rows(url, password, *, rows, **kwargs):
         indexed.extend(rows)
 
-    monkeypatch.setattr(catalog, "_fetch_dataset_rows", fetch_rows)
-    async def no_tombstones(*args, **kwargs):
-        return set()
-
-    monkeypatch.setattr(catalog.serving_store, "materialize", noop)
-    monkeypatch.setattr(catalog.serving_store, "list_tombstoned_ids", no_tombstones)
-    monkeypatch.setattr(catalog.search, "delete_object_type_documents", noop)
-    monkeypatch.setattr(catalog.search, "marking_groups_by_instance", no_markings)
+    reindex = catalog.catalog_reindex
+    monkeypatch.setattr(catalog.resolver, "current_snapshot_batches", batches)
+    monkeypatch.setattr(catalog.serving_store, "materialized_snapshot", noop)
+    monkeypatch.setattr(catalog.serving_store, "materialize_batches", materialize_batches)
+    monkeypatch.setattr(catalog.serving_store, "list_instances", list_instances)
+    monkeypatch.setattr(catalog.serving_store, "load_edits", no_markings)
+    monkeypatch.setattr(reindex.search, "delete_object_type_documents", noop)
+    monkeypatch.setattr(reindex.search, "marking_groups_by_instance", no_markings)
+    monkeypatch.setattr(reindex.search, "index_rows", index_rows)
     monkeypatch.setattr(catalog.ontology, "get_object_type_by_dataset", get_object_type_by_dataset)
     monkeypatch.setattr(catalog.ontology, "get_object_type", get_object_type)
     monkeypatch.setattr(catalog.ontology, "partition_rows_by_property_types", partition)
     monkeypatch.setattr(catalog.ontology, "list_shared_property_types", empty)
     monkeypatch.setattr(catalog.ontology, "get_instance_markings_bulk", no_markings)
     monkeypatch.setattr(catalog.ontology, "get_property_classifications", no_markings)
-    monkeypatch.setattr(catalog.search, "index_rows", index_rows)
     return indexed
 
 

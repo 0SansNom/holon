@@ -4,15 +4,13 @@ matching branching scope minus Type groups/Rule sets).
 
 Deliberately kept separate from `branching.py`, whose functions are
 tightly coupled to `propose_object_type_version`/`publish_object_type_version`
-and stay untouched. A branch here just holds a freeform
-`proposed_definition` dict until review — no structural validation at
-propose/draft time, same "define now, validate against real state at
-the point of use" posture `action_types.py`'s own docstring already
-states as this codebase's convention. Real validation happens at merge
-time, by calling straight through to the real registry's `create_*`
-(if the resource doesn't exist yet) or `update_*` (if it does) — so
-every existing structural check those functions already do still
-applies, unchanged.
+and stay untouched. A branch holds a `proposed_definition`, checked
+for shape when proposed (known keys only, the keys creation needs, a valid
+name) so a reviewer never approves something that cannot apply. Checks
+that depend on the rest of the ontology run at merge, by calling straight
+through to the real registry's `create_*` (if the resource doesn't exist
+yet) or `update_*` (if it does) — the ontology may have changed since the
+proposal.
 """
 
 from __future__ import annotations
@@ -30,6 +28,63 @@ from . import value_types as value_types_module
 from .urns import local_name
 
 ALLOWED_RESOURCE_TYPES = {"interface_type", "relation_type", "value_type", "shared_property_type", "action_type"}
+
+_KNOWN_KEYS = {
+    "interface_type": {
+        "deprecation_deadline", "deprecation_reason", "description", "lifecycle_status", "link_constraints",
+        "parent_interfaces", "property_types", "replacement_urn", "required_actions", "required_properties",
+    },
+    "relation_type": {
+        "cardinality", "clear_project_urn", "join_dataset_urn", "join_source_column", "join_target_column",
+        "lifecycle_status", "mid_object_type", "mid_object_type_urn", "mid_source_property", "mid_target_property",
+        "project_urn", "source_api_name", "source_display_name", "source_object_type", "source_object_type_urn",
+        "source_plural_display_name", "source_property", "source_visibility", "storage_kind", "target_api_name",
+        "target_display_name", "target_object_type", "target_object_type_urn", "target_plural_display_name",
+        "target_property", "target_visibility", "type_classes",
+    },
+    "value_type": {
+        "api_name", "base_type", "clear_example_value", "clear_project_urn", "constraints", "description",
+        "display_name", "example_value", "format_regex", "format_regex_match", "lifecycle_status", "project_urn",
+    },
+    "shared_property_type": {"description", "display_name", "struct_properties", "value_type"},
+    "action_type": {
+        "deprecation_deadline", "deprecation_reason", "description", "edit_function", "edits",
+        "function_side_effect", "lifecycle_status", "notify_webhook", "parameters", "replacement_urn",
+        "required_permission", "risk_level", "sections", "submission_criteria", "target_interface",
+        "target_object_type", "type_classes", "writeback_dataset",
+    },
+}
+_REQUIRED_TO_CREATE = {
+    "interface_type": set(),
+    "relation_type": {"target_property", "cardinality"},
+    "value_type": {"base_type"},
+    "shared_property_type": {"display_name"},
+    "action_type": {"required_permission", "risk_level"},
+}
+
+
+async def validate_proposal(
+    pool: asyncpg.Pool, *, resource_type: str, resource_name: str, tenant_id: str, definition: dict
+) -> None:
+    """The proposal's shape: known keys only, and the keys creating the
+    resource needs when it does not exist yet."""
+    from .urns import validate_definition_name
+
+    if resource_type not in ALLOWED_RESOURCE_TYPES:
+        raise ValueError(f"unknown resource_type: {resource_type!r} (expected one of {sorted(ALLOWED_RESOURCE_TYPES)})")
+    validate_definition_name(resource_name, kind=resource_type)
+    if not isinstance(definition, dict):
+        raise ValueError("proposed_definition must be an object")
+    unknown = sorted(set(definition) - _KNOWN_KEYS[resource_type])
+    if unknown:
+        raise ValueError(f"proposed_definition has unknown key(s) for a {resource_type}: {unknown}")
+    existing = await _get_resource(
+        pool, resource_type=resource_type, resource_name=resource_name, tenant_id=tenant_id, workspace_id=""
+    )
+    if existing is None:
+        missing = sorted(_REQUIRED_TO_CREATE[resource_type] - set(definition))
+        if missing:
+            raise ValueError(f"creating {resource_type} {resource_name!r} needs {missing}")
 
 
 async def _get_resource(
@@ -297,8 +352,10 @@ async def create_resource_branch(
     tenant_id: str,
     proposed_definition: dict,
 ) -> dict:
-    if resource_type not in ALLOWED_RESOURCE_TYPES:
-        raise ValueError(f"unknown resource_type: {resource_type!r} (expected one of {sorted(ALLOWED_RESOURCE_TYPES)})")
+    await validate_proposal(
+        pool, resource_type=resource_type, resource_name=resource_name, tenant_id=tenant_id,
+        definition=proposed_definition,
+    )
     if await get_resource_branch(pool, resource_type=resource_type, resource_name=resource_name, branch_name=branch_name, tenant_id=tenant_id) is not None:
         raise ValueError(f"branch already exists: {branch_name!r}")
     await pool.execute(
@@ -326,6 +383,10 @@ async def update_resource_branch_draft(
         raise ValueError(f"unknown branch: {branch_name!r}")
     if branch["status"] != "open":
         raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
+    await validate_proposal(
+        pool, resource_type=resource_type, resource_name=resource_name, tenant_id=tenant_id,
+        definition=proposed_definition,
+    )
 
     await pool.execute(
         "UPDATE ontology_branch SET proposed_definition = $1::jsonb WHERE id = $2",
@@ -365,11 +426,9 @@ async def review_resource_branch(
     if branch["status"] != "open":
         raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
 
-    await pool.execute(
-        "INSERT INTO ontology_review (branch_id, tenant_id, reviewer_urn, decision, note) VALUES ($1, $2, $3, $4, $5)",
-        branch["id"], tenant_id, reviewer_urn, decision, note,
-    )
     if decision == "approved":
+        # Merge first: a merge the registry rejects leaves the branch open
+        # with no approval recorded.
         definition = branch["proposed_definition"]
         if isinstance(definition, str):
             definition = json.loads(definition)
@@ -384,5 +443,11 @@ async def review_resource_branch(
                 pool, resource_type=resource_type, resource_name=resource_name, tenant_id=tenant_id,
                 workspace_id=workspace_id, definition=definition,
             )
-        await pool.execute("UPDATE ontology_branch SET status = 'merged' WHERE id = $1", branch["id"])
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "INSERT INTO ontology_review (branch_id, tenant_id, reviewer_urn, decision, note) VALUES ($1, $2, $3, $4, $5)",
+            branch["id"], tenant_id, reviewer_urn, decision, note,
+        )
+        if decision == "approved":
+            await conn.execute("UPDATE ontology_branch SET status = 'merged' WHERE id = $1", branch["id"])
     return await get_resource_branch(pool, resource_type=resource_type, resource_name=resource_name, branch_name=branch_name, tenant_id=tenant_id)

@@ -15,7 +15,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 
-from holon_common import HolonError, Principal
+from holon_common import HolonError, Principal, require_urn_tenant_match
+from holon_common.urn import InvalidURNError
 
 from .. import execution, lineage, ontology, query_log, search
 from .. import core
@@ -57,23 +58,38 @@ async def _mask_group_by_aggregate(
     aggregate_function: str,
     rows: list[dict],
 ) -> list[dict]:
-    """A `group_by` aggregate over a confidential property (`sum`/`avg`/
-    `min`/`max` — never `count`, which touches no property's actual value
-    at all) still leaks that property's content in aggregate form to an
-    ABAC-denied principal — masked the same R8.7 way a raw field is, just
-    applied to the computed `aggregate` value instead of a source column.
+    """A `group_by` aggregate over a property the caller may not read
+    (`sum`/`avg`/`min`/`max` — never `count`, which reads no value) still
+    leaks it in aggregate form: masked the same way a raw field is.
     """
     if aggregate_function == "count" or not aggregate_property:
         return rows
     source_column = property_mapping.get(aggregate_property)
-    from .. import policy
-
-    if source_column is None or await policy.confidential_visible(principal):
-        return rows
-    classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
-    if classifications.get(source_column) != "confidential":
+    if source_column is None or not await _hidden_column(principal, object_type_urn, source_column):
         return rows
     return [{**row, "aggregate": None, "_maskedFields": ["aggregate"]} for row in rows]
+
+
+async def _hidden_column(principal: Principal, object_type_urn: str, column: str) -> bool:
+    from .. import policy
+
+    hidden = await policy.hidden_levels(principal)
+    if not hidden:
+        return False
+    classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
+    return classifications.get(column) in hidden
+
+
+async def _require_readable(principal: Principal, object_type_urn: str, mapping: dict, prop: Optional[str], role: str) -> None:
+    """Filtering, grouping or joining on a property the caller may not read
+    would reveal its values through which rows come back."""
+    column = mapping.get(prop) if prop else None
+    if column and await _hidden_column(principal, object_type_urn, column):
+        raise HolonError.forbidden(
+            "PropertyNotReadable",
+            f"cannot {role} on {prop!r}: its values are masked for you",
+            property=prop,
+        )
 
 
 class ExecutionRequest(BaseModel):
@@ -89,29 +105,38 @@ class ExecutionRequest(BaseModel):
     relation_name: Optional[str] = None
 
 
+async def _readable_definition(principal: Principal, urn: str) -> dict:
+    await core._authorize_object_type(principal, urn, "read")
+    definition = await ontology.get_object_type(core.pool, urn)
+    if definition is None:
+        raise HolonError.internal("ObjectTypeNotCatalogued", f"ObjectType {urn} is not catalogued")
+    return definition
+
+
 @router.post("/execute")
 async def execute_plan(request: ExecutionRequest, principal: Principal = Depends(core.current_principal)) -> dict:
-    """ExecutionPlan/Adapter abstraction — deliberately minimal (four
-    operators, one built-in adapter; see `execution.py`'s module docstring
-    for why). Goes through the same PDP path as every other read. Repeat
-    requests for the same plan against the same DatasetVersion(s) are
-    served from cache, never re-executed — `cached` in the response makes
-    that directly observable.
+    """ExecutionPlan/Adapter abstraction — four operators, one built-in
+    adapter (see `execution.py`). Goes through the same PDP path as every
+    other read, and sees the data reads see. Repeat requests for the same
+    plan, against the same DatasetVersion(s) and the same overlay, are
+    served from cache — `cached` in the response makes that observable.
     """
     try:
         object_type_urn = await core._object_type_urn_for(request.object_type, tenant_id=principal.tenant_id)
     except KeyError as exc:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {request.object_type}") from exc
-    await core._authorize_object_type(principal, object_type_urn, "read")
-
-    object_type = await ontology.get_object_type(core.pool, object_type_urn)
-    if object_type is None:
-        raise HolonError.internal('ObjectTypeNotCatalogued', f"ObjectType {object_type_urn} is not catalogued")
+    object_type = await _readable_definition(principal, object_type_urn)
     property_mapping = object_type["property_mapping"]
+    overlays = {"source": await execution.build_overlay(core.pool, principal, object_type)}
+
+    if request.operation in ("filter", "count"):
+        await _require_readable(principal, object_type_urn, property_mapping, request.filter_property, "filter")
+    elif request.operation == "group_by":
+        await _require_readable(principal, object_type_urn, property_mapping, request.group_by_property, "group")
 
     target_object_type_name = target_property_mapping = join_source_property = target_object_type_urn = None
     storage_kind = "foreign_key"
-    bridge_dataset_name = bridge_source_column = bridge_target_column = source_id_column = None
+    bridge_dataset_urn = bridge_source_column = bridge_target_column = source_id_column = None
     if request.operation == "join":
         if not request.relation_name:
             raise HolonError.invalid_argument('InvalidJoin', "join requires relation_name")
@@ -123,51 +148,43 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
         storage_kind = relation_type.get("storage_kind") or "foreign_key"
         target_object_type_urn = relation_type["target_object_type_urn"]
         target_object_type_name = target_object_type_urn.rsplit(":", 1)[-1]
-        await core._authorize_object_type(principal, target_object_type_urn, "read")
-        target_object_type = await ontology.get_object_type(core.pool, target_object_type_urn)
-        if target_object_type is None:
-            raise HolonError.internal('ObjectTypeNotCatalogued', f"ObjectType {target_object_type_urn} is not catalogued")
+        target_object_type = await _readable_definition(principal, target_object_type_urn)
         target_property_mapping = target_object_type["property_mapping"]
+        overlays["target"] = await execution.build_overlay(core.pool, principal, target_object_type)
+        source_id_column = ontology.primary_key_column(object_type)
 
         if storage_kind == "foreign_key":
             join_source_property = relation_type["source_property"]
+            await _require_readable(principal, object_type_urn, property_mapping, join_source_property, "join")
+            source_id_column = None
         elif storage_kind == "join_dataset":
-            join_urn = relation_type.get("join_dataset_urn")
+            bridge_dataset_urn = relation_type.get("join_dataset_urn")
             bridge_source_column = relation_type.get("join_source_column")
             bridge_target_column = relation_type.get("join_target_column")
-            if not join_urn or not bridge_source_column or not bridge_target_column:
+            if not bridge_dataset_urn or not bridge_source_column or not bridge_target_column:
                 raise HolonError.invalid_argument('DatasetNotFound', "join_dataset RelationType is missing join_dataset_urn / join columns",)
-            bridge_dataset_name = join_urn.rsplit(":", 1)[-1]
-            source_pk = object_type.get("primary_key") or "id"
-            if source_pk not in property_mapping:
-                raise HolonError.invalid_argument('MissingPrimaryKey', f"{request.object_type} has no primary key {source_pk!r} to join through",)
-            source_id_column = property_mapping[source_pk]
+            overlays["links"] = await execution.build_link_overlay(
+                core.pool, principal.tenant_id, relation_type["urn"], bridge_source_column, bridge_target_column
+            )
         elif storage_kind == "object_backed":
             mid_urn = relation_type.get("mid_object_type_urn")
             mid_src_prop = relation_type.get("mid_source_property")
             mid_tgt_prop = relation_type.get("mid_target_property")
             if not mid_urn or not mid_src_prop or not mid_tgt_prop:
                 raise HolonError.invalid_argument('IncompleteObjectBackedRelation', "object_backed RelationType is missing mid ObjectType / properties")
-            await core._authorize_object_type(principal, mid_urn, "read")
-            mid_object_type = await ontology.get_object_type(core.pool, mid_urn)
-            if mid_object_type is None:
-                raise HolonError.internal('ObjectTypeNotCatalogued', f"ObjectType {mid_urn} is not catalogued")
+            mid_object_type = await _readable_definition(principal, mid_urn)
             mid_mapping = mid_object_type["property_mapping"]
             if mid_src_prop not in mid_mapping or mid_tgt_prop not in mid_mapping:
                 raise HolonError.invalid_argument('IncompleteMidObjectType', f"mid ObjectType is missing mapped properties {mid_src_prop!r}/{mid_tgt_prop!r}",)
+            if not mid_object_type.get("source_dataset_urn"):
+                raise HolonError.invalid_argument('DatasetNotFound', f"mid ObjectType {mid_urn!r} has no dataset mapping for analytics join",)
             bridge_source_column = mid_mapping[mid_src_prop]
             bridge_target_column = mid_mapping[mid_tgt_prop]
-            mid_name = mid_urn.rsplit(":", 1)[-1]
-            if mid_name in execution._OBJECT_TYPE_TO_DATASET:
-                bridge_dataset_name = execution._OBJECT_TYPE_TO_DATASET[mid_name]
-            elif mid_object_type.get("source_dataset_urn"):
-                bridge_dataset_name = mid_object_type["source_dataset_urn"].rsplit(":", 1)[-1]
-            else:
-                raise HolonError.invalid_argument('DatasetNotFound', f"mid ObjectType {mid_name!r} has no dataset mapping for analytics join",)
-            source_pk = object_type.get("primary_key") or "id"
-            if source_pk not in property_mapping:
-                raise HolonError.invalid_argument('MissingPrimaryKey', f"{request.object_type} has no primary key {source_pk!r} to join through",)
-            source_id_column = property_mapping[source_pk]
+            bridge_dataset_urn = mid_object_type["source_dataset_urn"]
+            overlays["bridge"] = await execution.build_overlay(core.pool, principal, mid_object_type)
+            overlays["links"] = await execution.build_link_overlay(
+                core.pool, principal.tenant_id, relation_type["urn"], bridge_source_column, bridge_target_column
+            )
         else:
             raise HolonError.invalid_argument('UnsupportedStorageKind', f"unsupported RelationType storage_kind: {storage_kind!r}")
 
@@ -176,10 +193,10 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
             core.pool,
             core.ICEBERG_CONFIG,
             tenant_id=principal.tenant_id,
-            workspace_id=core.WORKSPACE_ID,
             object_type_name=request.object_type,
             object_type_urn=object_type_urn,
             property_mapping=property_mapping,
+            overlays=overlays,
             operation=request.operation,
             filter_property=request.filter_property,
             filter_value=request.filter_value,
@@ -191,7 +208,7 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
             target_object_type_name=target_object_type_name,
             target_property_mapping=target_property_mapping,
             storage_kind=storage_kind,
-            bridge_dataset_name=bridge_dataset_name,
+            bridge_dataset_urn=bridge_dataset_urn,
             bridge_source_column=bridge_source_column,
             bridge_target_column=bridge_target_column,
             source_id_column=source_id_column,
@@ -211,16 +228,34 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
     return result
 
 
+async def _require_replay_visibility(principal: Principal, plan: dict) -> None:
+    """A frozen plan's result was computed for whoever ran it. Replaying it
+    is allowed only when nothing in it is hidden from this caller: every
+    instance they may not see was also left out of the plan."""
+    overlays = plan.get("overlays")
+    if overlays is None:
+        raise HolonError.forbidden("ReplayNotPermitted", "this plan predates per-caller overlays and cannot be replayed")
+    for role, overlay in overlays.items():
+        if role == "links" or not overlay:
+            continue
+        try:
+            urn = await core._object_type_urn_for(overlay["object_type"], tenant_id=principal.tenant_id)
+        except KeyError as exc:
+            raise HolonError.not_found("ObjectTypeNotFound", f"unknown ObjectType: {overlay['object_type']}") from exc
+        definition = await _readable_definition(principal, urn)
+        current = await execution.build_overlay(core.pool, principal, definition)
+        if not set(current["blocked"]) <= set(overlay["exclude"]):
+            raise HolonError.forbidden(
+                "ReplayNotPermitted", "this plan's result includes instances you are not cleared to see"
+            )
+
+
 @router.post("/execute/{plan_hash}/replay")
 async def replay_plan(plan_hash: str, principal: Principal = Depends(core.current_principal)) -> dict:
     """Replay a previously-run plan against its pinned historical snapshot and
-    report whether it reproduced bit-for-bit. Gated by the same
-    `_authorize_object_type` read-check as `/execute`, resolved from the
-    stored plan's own `object_type` field — a replay is still a read of
-    that ObjectType's data, just of an older version of it. A frozen
-    `join` plan also re-checks read on its `target_object_type` — the
-    same reasoning `/execute` itself already applies when a join plan is
-    first created, not relaxed just because this is a replay.
+    overlay, and report whether it reproduced bit-for-bit. Gated like
+    `/execute` on every ObjectType the plan reads, and on the caller being
+    cleared for everything the original result contains.
     """
     row = await core.pool.fetchrow(
         "SELECT plan, tenant_id FROM execution_run WHERE plan_hash = $1", plan_hash
@@ -241,10 +276,10 @@ async def replay_plan(plan_hash: str, principal: Principal = Depends(core.curren
             target_object_type_urn = await core._object_type_urn_for(
                 plan["target_object_type"], tenant_id=principal.tenant_id
             )
-        except KeyError:
-            target_object_type_urn = None
-        if target_object_type_urn is not None:
-            await core._authorize_object_type(principal, target_object_type_urn, "read")
+        except KeyError as exc:
+            raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {plan['target_object_type']}") from exc
+        await core._authorize_object_type(principal, target_object_type_urn, "read")
+    await _require_replay_visibility(principal, plan)
 
     try:
         result = await execution.replay(
@@ -253,10 +288,8 @@ async def replay_plan(plan_hash: str, principal: Principal = Depends(core.curren
     except ValueError as exc:
         raise HolonError.invalid_argument('ExecutionPlanInvalid', str(exc)) from exc
 
-    # Same R8.7 masking `/execute` itself applies, see `_mask_execution_rows` —
-    # a replay is still a read, and `execution.replay()`'s own
-    # `reproducible` comparison already happened against the raw,
-    # unmasked results before this runs, so masking here can't affect it.
+    # Same masking `/execute` applies; `reproducible` was already compared
+    # on the raw results, so masking here cannot affect it.
     if operation in ("filter", "join"):
         result["result"] = await _mask_execution_rows(operation, object_type_urn, target_object_type_urn, principal, result["result"])
         result["originalResult"] = await _mask_execution_rows(
@@ -378,18 +411,22 @@ async def get_lineage(
     direction: str = Query(default="both"),
 ) -> list[dict] | dict:
     """`urn` can be a dataset-version or an ObjectType, on either side of a
-    `maps_to`/`derived_from` edge — same "spans everything, no single
-    object_type_urn to check" situation `unified_search` above already
-    handles, so this reduces to the same workspace `read` permission.
+    `maps_to`/`derived_from` edge. Needs `read` on the workspace that URN
+    belongs to.
 
     `view=edges` is the one-hop list. `view=graph` walks ancestors and
     descendants, collapsed to one node per dataset, with schema, producer,
     and staleness.
     """
+    try:
+        require_urn_tenant_match(principal, urn)
+        home = ontology.workspace_of(urn)
+    except (InvalidURNError, ValueError) as exc:
+        raise HolonError.invalid_argument("InvalidUrn", f"not a Holon URN: {urn!r}") from exc
     decision = await core.authz.authorize(
         principal,
         resource_type="workspace",
-        resource_urn=ontology.workspace_urn(principal.tenant_id, core.WORKSPACE_ID),
+        resource_urn=ontology.workspace_urn(principal.tenant_id, home),
         permission="read",
     )
     if not decision.allowed:

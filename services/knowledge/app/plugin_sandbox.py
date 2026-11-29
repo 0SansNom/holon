@@ -1,0 +1,142 @@
+"""Plugin code never runs inside the Knowledge process.
+
+Each operation runs `plugin_runner` in a fresh process with:
+- an environment stripped of the service's secrets (database credentials,
+  signing keys, storage keys) — only what a plugin may use is passed: the
+  calling tenant, a short-lived token for the plugin service account, and,
+  for execution adapters, a database role that can only read that tenant's
+  materialized instances (`plugin_db`);
+- memory and CPU limits, and a wall-clock timeout after which it is killed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+PLUGIN_TIMEOUT_SECONDS = 30.0
+_MEMORY_LIMIT_BYTES = 2 * 1024 ** 3
+_SERVICE_ROOT = Path(__file__).resolve().parent.parent
+_PASSED_ENV = (
+    "PATH", "PYTHONPATH", "HOME", "LANG", "LC_ALL",
+    "HOLON_PLUGIN_ENTRY_PREFIXES", "HOLON_TOOL_PLUGIN_ENTRY_PREFIXES",
+    "HOLON_INTELLIGENCE_URL", "HOLON_IDENTITY_URL",
+)
+PLUGIN_PRINCIPAL_NAME = "knowledge-model-caller"
+
+
+class PluginError(RuntimeError):
+    pass
+
+
+def _plugin_token(tenant_id: str) -> str:
+    from holon_common import Principal, build_urn, issue_token
+
+    from . import core
+
+    principal = Principal(
+        urn=build_urn(tenant_id, "global", "service-account", PLUGIN_PRINCIPAL_NAME),
+        type="service_account",
+        tenant_id=tenant_id,
+        display_name="Knowledge Plugin",
+    )
+    return issue_token(principal, core.JWT_SECRET, ttl_seconds=120, kid=core.JWT_ACTIVE_KID, secrets=core.JWT_SECRETS)
+
+
+def _environment(tenant_id: str, *, database_url: str | None = None) -> dict[str, str]:
+    env = {key: os.environ[key] for key in _PASSED_ENV if key in os.environ}
+    paths = [str(_SERVICE_ROOT), *[p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]]
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
+    env["HOLON_TENANT_ID"] = tenant_id
+    env["HOLON_PLUGIN_TOKEN"] = _plugin_token(tenant_id)
+    if database_url:
+        env["HOLON_PLUGIN_DB_URL"] = database_url
+    return env
+
+
+def _limits(timeout: float):
+    def apply() -> None:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_LIMIT_BYTES, _MEMORY_LIMIT_BYTES))
+        cpu = int(timeout) + 5
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+
+    return apply if sys.platform.startswith("linux") else None
+
+
+async def run(
+    kind: str, entry_point: str, payload: dict, *, tenant_id: str,
+    timeout: float = PLUGIN_TIMEOUT_SECONDS, database_url: str | None = None,
+) -> Any:
+    request = json.dumps({"entry_point": entry_point, "kind": kind, "payload": payload}, default=_default).encode()
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.plugin_runner",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(_SERVICE_ROOT),
+        env=_environment(tenant_id, database_url=database_url),
+        preexec_fn=_limits(timeout),
+        start_new_session=True,
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(request), timeout)
+    except asyncio.TimeoutError as exc:
+        process.kill()
+        await process.wait()
+        raise TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s") from exc
+    if process.returncode != 0 or not out:
+        raise PluginError(
+            f"plugin {entry_point!r} exited with {process.returncode}: {err.decode(errors='replace')[-500:]}"
+        )
+    response = json.loads(out)
+    if "error" in response:
+        raise PluginError(f"plugin {entry_point!r} failed: {response['error']}")
+    return response["result"]
+
+
+def _default(value):
+    from .plugin_runner import _default as encode
+
+    return encode(value)
+
+
+async def describe(entry_point: str, *, tenant_id: str) -> dict:
+    """The plugin's manifest and source checksum, read without importing it here."""
+    return await run("describe", entry_point, {}, tenant_id=tenant_id)
+
+
+async def call_many(entry_point: str, items: list[dict], *, tenant_id: str) -> list[dict]:
+    """One Function call per item, in one process: `[{"ok": result} | {"error": msg}]`."""
+    if not items:
+        return []
+    return await run("call_many", entry_point, {"items": items}, tenant_id=tenant_id)
+
+
+async def call_one(entry_point: str, kwargs: dict, *, tenant_id: str) -> Any:
+    (outcome,) = await call_many(entry_point, [kwargs], tenant_id=tenant_id)
+    if "error" in outcome:
+        raise PluginError(outcome["error"])
+    return outcome["ok"]
+
+
+async def serialize(entry_point: str, rows: list[dict], *, tenant_id: str) -> bytes:
+    import base64
+
+    return base64.b64decode(await run("serialize", entry_point, {"rows": rows}, tenant_id=tenant_id))
+
+
+async def execute(entry_point: str, *, tenant_id: str, **operation) -> Any:
+    """An execution adapter, connected as the tenant's plugin database role
+    (`plugin_db`): it reads that tenant's materialized instances, nothing else."""
+    from . import core, plugin_db
+
+    database_url = await plugin_db.tenant_dsn(core.pool, os.environ["HOLON_DB_URL"], tenant_id)
+    return await run(
+        "execute", entry_point, {"tenant_id": tenant_id, **operation}, tenant_id=tenant_id, database_url=database_url
+    )

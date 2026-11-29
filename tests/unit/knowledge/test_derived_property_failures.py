@@ -62,12 +62,28 @@ def _patch_definition(core, monkeypatch, *, functions: dict) -> None:
             "derived_properties": {"score": "score_fn"},
         }
 
-    async def find_active_function_by_name(pool, name):
+    async def find_active_function_by_name(pool, tenant_id, name):
         return functions.get(name)
 
     monkeypatch.setattr(core.ontology, "get_object_type", get_object_type)
     monkeypatch.setattr(core.function_registry, "find_active_function_by_name", find_active_function_by_name)
-    monkeypatch.setattr(core.function_registry, "load_function_plugin", lambda manifest: _Plugin())
+    monkeypatch.setattr(core.function_registry, "call_many", _sandboxed(lambda manifest: _Plugin()))
+
+
+def _sandboxed(plugin_for):
+    """Stands in for the sandbox: same outcome shape, plugin run in-process."""
+
+    async def call_many(registration, items, *, tenant_id):
+        plugin = plugin_for(registration["manifest"])
+        outcomes = []
+        for kwargs in items:
+            try:
+                outcomes.append({"ok": await plugin.call(**kwargs)})
+            except Exception as exc:
+                outcomes.append({"error": f"{type(exc).__name__}: {exc}"})
+        return outcomes
+
+    return call_many
 
 
 def _derive(core, rows: list[dict]) -> list[dict]:
@@ -127,7 +143,7 @@ def test_one_failure_of_each_kind_leaves_the_rest_of_the_row(core, monkeypatch, 
             },
         }
 
-    async def find_active_function_by_name(pool, name):
+    async def find_active_function_by_name(pool, tenant_id, name):
         registrations = {
             "score_fn": {"manifest": {"function_name": "score_fn", "input_schema": {"required": ["revenue"]}}},
             "double_fn": {"manifest": {"function_name": "double_fn", "input_schema": {"required": ["revenue"]}}},
@@ -151,7 +167,7 @@ def test_one_failure_of_each_kind_leaves_the_rest_of_the_row(core, monkeypatch, 
     monkeypatch.setattr(core.ontology, "get_object_type", get_object_type)
     monkeypatch.setattr(core.ontology, "list_relation_types", list_relation_types)
     monkeypatch.setattr(core.function_registry, "find_active_function_by_name", find_active_function_by_name)
-    monkeypatch.setattr(core.function_registry, "load_function_plugin", load_function_plugin)
+    monkeypatch.setattr(core.function_registry, "call_many", _sandboxed(load_function_plugin))
     monkeypatch.setattr(core, "_compute_link_aggregate", link_aggregate)
     monkeypatch.setattr(core, "_compute_struct_reducer", struct_reducer)
 
@@ -182,3 +198,14 @@ def test_one_failure_of_each_kind_leaves_the_rest_of_the_row(core, monkeypatch, 
         "derived property 'itemTotal' failed, skipping it for this row",
     ]
     assert all(record.exc_info is not None and record.exc_info[0] is RuntimeError for record in errors)
+
+
+def test_a_sandbox_failure_fails_the_property_on_every_row(core, monkeypatch) -> None:
+    _patch_definition(core, monkeypatch, functions={"score_fn": _REGISTRATION})
+
+    async def broken(registration, items, *, tenant_id):
+        raise TimeoutError("plugin did not finish")
+
+    monkeypatch.setattr(core.function_registry, "call_many", broken)
+    rows = _derive(core, [{"id": 1, "revenue": 5}, {"id": 2, "revenue": 7}])
+    assert [row.get("_failedDerivedFields") for row in rows] == [["score"], ["score"]]

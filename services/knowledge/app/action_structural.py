@@ -272,12 +272,19 @@ async def apply_structural_edits(
                     raise ValueError(f"create_object missing primary_key parameter {pk.get('parameter_name')!r}")
                 new_id = str(raw)
 
-            data: dict[str, Any] = {"id": new_id}
+            from . import ontology, serving_store
+
+            created_type = await ontology.get_object_type_by_name(conn, tenant_id, object_type)
+            if created_type is None:
+                raise ValueError(f"create_object targets unknown ObjectType {object_type!r}")
+            mapping = created_type.get("property_mapping") or {}
+            data: dict[str, Any] = {
+                ontology.primary_key_column(created_type): new_id,
+                serving_store.PK_KEY: new_id,
+            }
             for prop in edit.get("properties") or []:
-                if prop["source"] == "parameter":
-                    data[prop["property"]] = parameters.get(prop["parameter_name"])
-                else:
-                    data[prop["property"]] = prop.get("value")
+                value = parameters.get(prop["parameter_name"]) if prop["source"] == "parameter" else prop.get("value")
+                data[mapping.get(prop["property"]) or prop["property"]] = value
 
             # Clear any prior tombstone so recreate works.
             await conn.execute(

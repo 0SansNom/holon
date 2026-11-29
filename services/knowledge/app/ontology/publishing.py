@@ -768,6 +768,9 @@ async def _write_publish(
         draft.get("deprecation_reason"), draft.get("deprecation_deadline"), draft.get("replacement_urn"),
         object_type_urn,
     )
+    from .object_types import sync_classifications
+
+    await sync_classifications(conn, object_type_urn)
     renames = draft.get("renamed_properties") or {}
     if current and renames:
         from . import definition_cache

@@ -367,9 +367,7 @@ async def _remove_object_type_state(conn, urn: str) -> None:
 async def _finish_object_types(conn, tenant_id: str, live: dict, written: list[str], target: dict) -> list[dict]:
     """Restored ObjectTypes get a new version number, current Value Type
     pins, a published history row and a published event."""
-    from holon_common import Classification, most_restrictive
-
-    from .object_types import snapshot_live_as_published
+    from .object_types import snapshot_live_as_published, sync_classifications
     from .publishing import enqueue_published_event
     from .value_types import pin_value_type_versions
 
@@ -382,14 +380,11 @@ async def _finish_object_types(conn, tenant_id: str, live: dict, written: list[s
             urn, previous or 0,
         )
         pinned = await pin_value_type_versions(conn, tenant_id, _decode(target[name].get("property_types")) or {})
-        declared = _decode(target[name].get("column_classification")) or {}
-        classification = (
-            most_restrictive(*(Classification(v) for v in declared.values())).value if declared else "internal"
-        )
         await conn.execute(
-            "UPDATE object_type SET version = $2, property_types = $3::jsonb, classification = $4 WHERE urn = $1",
-            urn, version, json.dumps(pinned), classification,
+            "UPDATE object_type SET version = $2, property_types = $3::jsonb WHERE urn = $1",
+            urn, version, json.dumps(pinned),
         )
+        await sync_classifications(conn, urn)
         await snapshot_live_as_published(conn, urn)
         await enqueue_published_event(
             conn, tenant_id=tenant_id, object_type_urn=urn, name=name, version=version, previous_version=previous,

@@ -579,7 +579,7 @@ def _patch_derived(monkeypatch, *, functions=None, rels=None, objects=None):
     rels = rels or []
     objects = objects or {}
 
-    async def find_active(_pool, name):
+    async def find_active(_pool, _tenant_id, name):
         return functions.get(name)
 
     async def list_relation_types(_pool, _tenant):

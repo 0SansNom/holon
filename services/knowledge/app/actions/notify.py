@@ -1,9 +1,9 @@
-"""Best-effort HTTP notification delivery for Action Types (P2c).
+"""HTTP notification delivery for Action Types.
 
 Posts a JSON payload to the Action Type's ``notify_webhook`` URL (or the
-env fallback ``HOLON_ACTION_NOTIFY_WEBHOOK``). Never raises into the
-Action apply path — delivery failures are logged only, same posture as
-``function_side_effect``.
+env fallback ``HOLON_ACTION_NOTIFY_WEBHOOK``). Applied Actions deliver
+through the durable effect queue (``effects.py``), which calls
+``post_notification`` and retries on failure.
 """
 
 from __future__ import annotations
@@ -34,3 +34,10 @@ async def deliver_action_notification(
             response.raise_for_status()
     except Exception:
         logger.exception("action notification webhook failed for event=%s url=%s", event, url)
+
+
+async def post_notification(url: str, body: dict[str, Any], *, timeout_seconds: float = 5.0) -> None:
+    """One delivery attempt; raises on failure so the caller can retry."""
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        response = await client.post(url, json=body)
+        response.raise_for_status()

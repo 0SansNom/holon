@@ -44,14 +44,27 @@ async def _latest_snapshot_id(pool: asyncpg.Pool, dataset_urn: str) -> int:
         return 0
     return int(row["snapshot_id"])
 
+def _read_all(dataset_name: str, columns: list[str] | None, iceberg_config: dict) -> list[dict]:
+    _snapshot, batches = resolver.current_snapshot_batches(dataset_name, columns=columns, **iceberg_config)
+    return [row for batch in batches for row in batch]
+
+
+def _join_columns(relations: list[dict]) -> list[str]:
+    return sorted({
+        col for r in relations for col in (r.get("join_source_column"), r.get("join_target_column")) if col
+    })
+
+
 async def _fetch_dataset_rows(
     dataset_name: str,
     tenant_id: str,
     iceberg_config: dict,
     *,
     retries: int = _JOIN_LOAD_RETRIES,
+    columns: list[str] | None = None,
 ) -> list[dict]:
-    """Load an Iceberg table, retrying catalog lag after `sync.completed`."""
+    """Load an Iceberg table's current snapshot — only `columns` when given —
+    retrying catalog lag after `sync.completed`."""
     from pyiceberg.exceptions import NoSuchTableError
 
     attempts = max(1, retries)
@@ -59,9 +72,7 @@ async def _fetch_dataset_rows(
     for attempt in range(1, attempts + 1):
         try:
             return await asyncio.to_thread(
-                resolver.fetch_generic,
-                dataset_name,
-                **{**iceberg_config, "tenant_id": tenant_id},
+                _read_all, dataset_name, columns, {**iceberg_config, "tenant_id": tenant_id}
             )
         except NoSuchTableError as exc:
             last_missing = exc
@@ -137,7 +148,7 @@ async def _materialize_join_links(
         return
     dataset_name = payload["dataset_name"]
     try:
-        rows = await _fetch_dataset_rows(dataset_name, tenant_id, iceberg_config)
+        rows = await _fetch_dataset_rows(dataset_name, tenant_id, iceberg_config, columns=_join_columns(stale))
     except NoSuchTableError as exc:
         raise TransientCatalogError(
             f"join dataset {dataset_name!r} missing in Iceberg after sync"
@@ -173,7 +184,7 @@ async def refresh_join_links_for_relation(
         return
     try:
         rows = await _fetch_dataset_rows(
-            dataset_name, tenant_id, iceberg_config, retries=1
+            dataset_name, tenant_id, iceberg_config, retries=1, columns=_join_columns([relation])
         )
     except NoSuchTableError:
         logger.warning(

@@ -43,6 +43,7 @@ from holon_common.service_runtime import (
 from . import (
     actions,
     catalog,
+    catalog_reindex,
     core,
     ontology,
     policy,
@@ -134,6 +135,10 @@ async def lifespan(app: FastAPI):
     )
 
     expiry_task = asyncio.create_task(actions.sweep_expired_approvals_forever(app.state.pool, WORKSPACE_ID))
+    effects_task = asyncio.create_task(actions.run_effects_forever(app.state.pool))
+    instance_index_task = asyncio.create_task(
+        catalog_reindex.drain_instance_reindex_queue_forever(app.state.pool, OPENSEARCH_URL, OPENSEARCH_PASSWORD)
+    )
     backfill_task = asyncio.create_task(catalog.backfill_join_links(app.state.pool, ICEBERG_CONFIG))
     version_task = asyncio.create_task(ontology.reconcile_forever(app.state.pool))
 
@@ -144,6 +149,8 @@ async def lifespan(app: FastAPI):
     backfill_task.cancel()
     version_task.cancel()
     expiry_task.cancel()
+    effects_task.cancel()
+    instance_index_task.cancel()
     ingest_task.cancel()
     await consumer.stop()
     await stop_outbox(outbox_handle)

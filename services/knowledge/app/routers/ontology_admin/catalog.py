@@ -13,7 +13,7 @@ from pyiceberg.exceptions import NoSuchTableError
 from holon_common import EventActor, EventEnvelope, HolonError, Principal, build_urn
 from holon_common.correlation import current_correlation_id
 
-from ... import catalog, resolver
+from ... import catalog, ontology, resolver
 from ... import core
 from ._auth import (
     _authorize_ontology_governance,
@@ -80,7 +80,13 @@ async def get_dataset_versions(name: str, principal: Principal = Depends(core.cu
     always been recorded (`catalog._catalogue_sync` inserts one
     immutable `dataset_version` row per snapshot); this just exposes it.
     """
-    dataset_urn = build_urn(principal.tenant_id, core.WORKSPACE_ID, "dataset", name)
+    dataset_urn = await core.pool.fetchval(
+        "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn LIMIT 1",
+        principal.tenant_id, name,
+    )
+    if dataset_urn is None:
+        return []
+    await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
     return await catalog.list_dataset_versions(core.pool, principal.tenant_id, dataset_urn)
 
 

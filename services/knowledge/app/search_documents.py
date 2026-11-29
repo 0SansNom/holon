@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .search_constants import POLICY_VERSION
+from .serving_store import instance_key
 from .struct_values import assemble_struct_value
 
 
@@ -136,9 +137,37 @@ def _keyword_prop_values(row: dict, property_mapping: dict, property_types: dict
 _sortable_prop_values = _keyword_prop_values
 
 
-def _is_confidential_property(prop_name: str, column: str, classifications: dict[str, str]) -> bool:
+PROTECTED_LEVELS = ("confidential", "restricted")
+
+
+def _protected_level(prop_name: str, column: str, classifications: dict[str, str]) -> str | None:
     """Classifications are keyed by source column (catalog) or API name."""
-    return classifications.get(column) == "confidential" or classifications.get(prop_name) == "confidential"
+    for level in ("restricted", "confidential"):
+        if classifications.get(column) == level or classifications.get(prop_name) == level:
+            return level
+    return None
+
+
+def protected_property_levels(
+    property_mapping: dict,
+    classifications: dict[str, str] | None,
+    *,
+    object_classification: str | None = None,
+) -> dict[str, str]:
+    """`{property name: level}` for every property whose stored value is
+    protected. A property with no classification row inherits a protected
+    object rollup; an explicit public or internal one stays public."""
+    classified = classifications or {}
+    levels: dict[str, str] = {}
+    for prop, column in property_mapping.items():
+        level = _protected_level(prop, column, classified)
+        if level is None and object_classification in PROTECTED_LEVELS:
+            if prop not in classified and column not in classified:
+                level = object_classification
+        if level is not None:
+            levels[prop] = level
+    return levels
+
 
 def confidential_property_names(
     property_mapping: dict,
@@ -146,22 +175,9 @@ def confidential_property_names(
     *,
     object_classification: str | None = None,
 ) -> set[str]:
-    """Ontology property names whose stored value is confidential.
+    """Ontology property names whose stored value is protected (any level)."""
+    return set(protected_property_levels(property_mapping, classifications, object_classification=object_classification))
 
-    A property with no classification row inherits a confidential object
-    rollup. An explicit public or internal classification stays public.
-    """
-    classified = classifications or {}
-    names = {
-        prop
-        for prop, column in property_mapping.items()
-        if _is_confidential_property(prop, column, classified)
-    }
-    if object_classification == "confidential":
-        for prop, column in property_mapping.items():
-            if prop not in classified and column not in classified:
-                names.add(prop)
-    return names
 
 def _struct_fragments_for_property(
     row: dict,
@@ -201,33 +217,29 @@ def build_search_document(
     instance_markings: list[str] | None = None,
     marking_groups: list[dict] | None = None,
 ) -> dict[str, Any]:
-    """One OpenSearch document. Confidential values never enter ``text`` or ``props``."""
+    """One OpenSearch document. Protected values never enter ``text`` or
+    ``props``: each level has its own ``{level}_text`` / ``{level}_props``."""
     classifications = property_classifications or {}
-    secret_names = confidential_property_names(
+    levels = protected_property_levels(
         property_mapping, classifications, object_classification=classification
     )
     public_parts: list[str] = []
-    secret_parts: list[str] = []
+    secret_parts: dict[str, list[str]] = {level: [] for level in PROTECTED_LEVELS}
     for prop_name, column in property_mapping.items():
+        bucket = secret_parts[levels[prop_name]] if prop_name in levels else public_parts
         if _is_property_searchable(prop_name, property_types, shared_property_types):
             raw = row.get(column, "")
             if raw not in (None, ""):
-                bucket = secret_parts if prop_name in secret_names else public_parts
                 bucket.append(str(raw))
-        fragments = _struct_fragments_for_property(
+        bucket.extend(_struct_fragments_for_property(
             row, prop_name, column, property_types, shared_property_types
-        )
-        if prop_name in secret_names:
-            secret_parts.extend(fragments)
-        else:
-            public_parts.extend(fragments)
+        ))
 
     alias_terms = _ontology_alias_terms(property_mapping, property_types, shared_property_types)
     alias_suffix = (" " + " ".join(alias_terms)) if alias_terms else ""
     text = " ".join(part for part in public_parts if part) + alias_suffix
-    confidential_text = " ".join(part for part in secret_parts if part)
 
-    instance_id = row["id"]
+    instance_id = instance_key(row)
     document: dict[str, Any] = {
         "urn": f"{object_type_name}:{tenant_id}:{instance_id}",
         "object_type": object_type_name,
@@ -236,8 +248,10 @@ def build_search_document(
         "policy_version": POLICY_VERSION,
         "text": text,
     }
-    if confidential_text:
-        document["confidential_text"] = confidential_text
+    for level, parts in secret_parts.items():
+        joined = " ".join(part for part in parts if part)
+        if joined:
+            document[f"{level}_text"] = joined
     required = _required_marking_tokens(instance_markings)
     if required:
         document["required_markings"] = required
@@ -253,12 +267,13 @@ def build_search_document(
         document["conj_markings"] = [f"mark:{name}" for name in conjunctive]
         document["conj_count"] = len(conjunctive)
     props = _keyword_prop_values(row, property_mapping, property_types)
-    public_props = {key: value for key, value in props.items() if key not in secret_names}
-    secret_props = {key: value for key, value in props.items() if key in secret_names}
+    public_props = {key: value for key, value in props.items() if key not in levels}
     if public_props:
         document["props"] = public_props
-    if secret_props:
-        document["confidential_props"] = secret_props
+    for level in PROTECTED_LEVELS:
+        secret_props = {key: value for key, value in props.items() if levels.get(key) == level}
+        if secret_props:
+            document[f"{level}_props"] = secret_props
     return document
 
 def groups_from_meta(names: list[str], meta: list[dict]) -> list[dict]:

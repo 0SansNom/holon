@@ -66,14 +66,14 @@ _OT_META_KEYS: tuple[str, ...] = (
 
 
 def title_of(instance: dict, object_type: dict | None = None) -> str:
-    """Display title for an object instance — title_key, else primary_key, else id/name."""
+    """Display title for an object instance — title_key, else primary_key, else name."""
     keys: list[str] = []
     if object_type:
         if object_type.get("title_key"):
             keys.append(object_type["title_key"])
         if object_type.get("primary_key"):
             keys.append(object_type["primary_key"])
-    keys.extend(["name", "id"])
+    keys.append("name")
     mapping = (object_type or {}).get("property_mapping") or {}
     for key in keys:
         if key in instance and instance[key] is not None and instance[key] != "":
@@ -81,7 +81,7 @@ def title_of(instance: dict, object_type: dict | None = None) -> str:
         col = mapping.get(key)
         if col and col in instance and instance[col] is not None and instance[col] != "":
             return str(instance[col])
-    return str(instance.get("id") or "")
+    return str(instance.get("__primaryKey") or instance.get("id") or "")
 
 
 def validate_ot_metadata(
@@ -237,6 +237,7 @@ async def create_object_type(
         )
         if inserted is None:
             raise ValueError(f"an ObjectType named {name!r} already exists")
+        await sync_classifications(conn, urn)
         await snapshot_initial_version(conn, urn)
     definition_cache.invalidate_object_type(urn=urn, tenant_id=tenant_id)
     return await get_object_type(pool, urn)
@@ -318,6 +319,31 @@ async def upsert_property_classification(
         object_type_urn, property_name, classification,
     )
     definition_cache.invalidate(definition_cache.property_classifications_key(object_type_urn))
+
+
+async def sync_classifications(conn, urn: str) -> None:
+    """Per-column classifications and the ObjectType rollup, derived from the
+    definition (`column_classification`, `internal` by default) for every
+    mapped column. Written with the definition — at create, publish and
+    restore — never by ingest."""
+    from holon_common import Classification, most_restrictive
+
+    row = await conn.fetchrow("SELECT property_mapping, column_classification FROM object_type WHERE urn = $1", urn)
+    if row is None:
+        return
+    mapping = row["property_mapping"]
+    mapping = json.loads(mapping) if isinstance(mapping, str) else (mapping or {})
+    declared = row["column_classification"]
+    declared = json.loads(declared) if isinstance(declared, str) else (declared or {})
+    per_column = {col: declared.get(col, INITIAL_CLASSIFICATION) for col in mapping.values()}
+    await conn.execute(
+        "DELETE FROM object_type_property WHERE object_type_urn = $1 AND NOT (property_name = ANY($2::text[]))",
+        urn, list(per_column),
+    )
+    for column, level in per_column.items():
+        await upsert_property_classification(conn, urn, column, level)
+    rollup = most_restrictive(*(Classification(v) for v in per_column.values())).value if per_column else INITIAL_CLASSIFICATION
+    await conn.execute("UPDATE object_type SET classification = $2 WHERE urn = $1", urn, rollup)
 
 
 async def get_property_classifications(pool: asyncpg.Pool, object_type_urn: str) -> dict[str, str]:

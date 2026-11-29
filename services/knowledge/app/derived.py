@@ -36,7 +36,7 @@ async def _compute_link_aggregate(
     or aggregated property can't be resolved.
     """
     path = _link_aggregate_path(rule)
-    if not path or len(path) > _MAX_LINK_AGGREGATE_HOPS or "id" not in row:
+    if not path or len(path) > _MAX_LINK_AGGREGATE_HOPS or serving_store.PK_KEY not in row:
         return None
 
     frontier: list[tuple[str, dict]] = [(object_type_name, row)]
@@ -44,10 +44,10 @@ async def _compute_link_aggregate(
         next_frontier: list[tuple[str, dict]] = []
         for current_type, current_row in frontier:
             relation = core._find_relation_by_link_name(relation_types, current_type, link_name)
-            if relation is None or "id" not in current_row:
+            if relation is None or serving_store.PK_KEY not in current_row:
                 continue
             result = await core._resolve_relation_neighbors(
-                relation, current_type, current_row["id"], current_row, principal,
+                relation, current_type, serving_store.instance_key(current_row), current_row, principal,
                 authorized_types=authorized_types, property_mapping_cache=property_mapping_cache,
             )
             if result is None:
@@ -240,12 +240,20 @@ def _combine_fk_aggregate(aggregate: str, parent_ids: list[str], grouped: list, 
     return result
 
 
+async def _masked_for(principal: Principal, object_type_urn: str, column: str) -> bool:
+    from . import policy
+
+    classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
+    level = classifications.get(column)
+    return level in policy.PROTECTED_LEVELS and not await policy.level_visible(principal, level)
+
+
 async def _precompute_fk_aggregates(
     entries: dict, object_type_name: str, rows: list[dict], principal: Principal, *,
     relation_types: list[dict], property_mapping_cache: dict[str, dict],
 ) -> dict[str, dict]:
     """Single-hop foreign-key aggregates for the whole page, one query per property."""
-    parent_ids = [str(row["id"]) for row in rows if row.get("id") is not None]
+    parent_ids = [str(row[serving_store.PK_KEY]) for row in rows if row.get(serving_store.PK_KEY) is not None]
     if not parent_ids:
         return {}
     out: dict[str, dict] = {}
@@ -274,19 +282,27 @@ async def _precompute_fk_aggregates(
         fk_column = mapping.get(relation.get("source_property"))
         if not fk_column:
             continue
+        # Unreadable children, or a value the caller would see masked, go
+        # through the per-row path, which applies both.
+        if not await core._is_authorized_read(principal, source_urn):
+            continue
         value_column = None
         if aggregate != "count":
             value_column = mapping.get(rule.get("property"))
             if not value_column:
                 continue
+            if await _masked_for(principal, source_urn, value_column):
+                continue
         grouped, marked = await serving_store.aggregate_fk_children(
             core.pool,
             child_object_type=source_name,
             tenant_id=principal.tenant_id,
-            child_object_type_urn=await core._object_type_urn_for(source_name, principal.tenant_id),
+            child_object_type_urn=source_urn,
             fk_column=fk_column,
+            fk_property=relation["source_property"],
             parent_ids=parent_ids,
             value_column=value_column,
+            value_property=rule.get("property") if value_column else None,
         )
         allowed: set[str] = set()
         for row in marked:
@@ -296,6 +312,27 @@ async def _precompute_fk_aggregates(
             if markings and await core._authorize_markings(principal, markings):
                 allowed.add(str(row["instance_id"]))
         out[property_name] = _combine_fk_aggregate(aggregate, parent_ids, grouped, marked, allowed)
+    return out
+
+
+async def _call_functions(
+    resolved: dict[str, dict], rows: list[dict], property_mapping: dict, *, tenant_id: str
+) -> dict[str, dict[int, dict]]:
+    """`{property: {row index: {"ok": output} | {"error": msg}}}` — one sandboxed
+    call per Function for the whole page. A row missing a required input is
+    left out (not computed, not a failure)."""
+    translated = [{prop: row.get(col) for prop, col in property_mapping.items()} for row in rows]
+    out: dict[str, dict[int, dict]] = {}
+    for property_name, registration in resolved.items():
+        required = (registration["manifest"].get("input_schema") or {}).get("required", [])
+        indexes = [i for i, inputs in enumerate(translated) if all(inputs.get(f) is not None for f in required)]
+        try:
+            outcomes = await function_registry.call_many(
+                registration, [translated[i] for i in indexes], tenant_id=tenant_id
+            )
+        except Exception as exc:
+            outcomes = [{"error": f"{type(exc).__name__}: {exc}"} for _ in indexes]
+        out[property_name] = dict(zip(indexes, outcomes))
     return out
 
 
@@ -340,12 +377,14 @@ async def _apply_derived_properties(object_type_urn: str, rows: list[dict], prin
         name: value for name, value in derived.items() if isinstance(value, dict) and value.get("kind") == "struct_reducer"
     }
 
-    resolved: dict[str, tuple[dict, Any]] = {}
+    resolved: dict[str, dict] = {}
     unresolved: list[str] = []
     for property_name, function_name in function_entries.items():
-        registration = await function_registry.find_active_function_by_name(core.pool, function_name)
+        registration = await function_registry.find_active_function_by_name(
+            core.pool, ontology.tenant_of(object_type_urn), function_name
+        )
         if registration is not None:
-            resolved[property_name] = (registration, function_registry.load_function_plugin(registration["manifest"]))
+            resolved[property_name] = registration
         else:
             logger.warning(
                 "derived property %r: no active function %r for %s, skipping it",
@@ -362,28 +401,30 @@ async def _apply_derived_properties(object_type_urn: str, rows: list[dict], prin
         property_mapping_cache=property_mapping_cache,
     )
 
+    function_outcomes = await _call_functions(
+        resolved, rows, property_mapping, tenant_id=ontology.tenant_of(object_type_urn)
+    )
+
     result_rows = []
-    for row in rows:
+    for index, row in enumerate(rows):
         row = dict(row)
         failed = list(unresolved)
-        translated = {camel: row.get(source_col) for camel, source_col in property_mapping.items()}
-        for property_name, (registration, plugin) in resolved.items():
-            required = (registration["manifest"].get("input_schema") or {}).get("required", [])
-            if any(translated.get(field) is None for field in required):
+        for property_name, outcomes in function_outcomes.items():
+            outcome = outcomes.get(index)
+            if outcome is None:
                 continue
-            try:
-                output = await plugin.call(**translated)
-            except Exception as exc:
-                _skip_derived_property(property_name, exc)
+            if "error" in outcome:
+                _skip_derived_property(property_name, RuntimeError(outcome["error"]))
                 failed.append(property_name)
                 continue
+            output = outcome["ok"]
             if isinstance(output, dict) and property_name in output:
                 row[property_name] = output[property_name]
         # Through core: replacing core._compute_link_aggregate or
         # core._compute_struct_reducer replaces what runs for the row.
         for property_name, rule in link_aggregate_entries.items():
             if property_name in precomputed:
-                value = precomputed[property_name].get(str(row.get("id")))
+                value = precomputed[property_name].get(str(row.get(serving_store.PK_KEY)))
                 if value is _AGGREGATE_FAILED:
                     failed.append(property_name)
                 elif value is not None:

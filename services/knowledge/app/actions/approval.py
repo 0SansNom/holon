@@ -111,8 +111,9 @@ async def sweep_expired_approvals(pool: asyncpg.Pool, workspace_id: str) -> int:
 
 
 async def sweep_expired_approvals_forever(pool: asyncpg.Pool, workspace_id: str, poll_interval: float = 5.0) -> None:
-    """Same shape as `holon_common.outbox.relay_forever` — a lone background
-    task per process is enough while only one Knowledge replica writes here.
+    """Same shape as `holon_common.outbox.relay_forever`. Runs on every
+    replica: the expiring `UPDATE ... RETURNING` is atomic, so each overdue
+    approval expires (and is announced) exactly once.
     """
     while True:
         try:

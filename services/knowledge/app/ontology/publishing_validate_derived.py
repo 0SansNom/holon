@@ -55,7 +55,7 @@ async def _validate_derived_properties(
     relation_types: Optional[list[dict]] = None
     for property_name, value in derived_properties.items():
         if isinstance(value, str):
-            plugin = await function_registry.find_active_function_by_name(pool, value)
+            plugin = await function_registry.find_active_function_by_name(pool, tenant_id, value)
             if plugin is None:
                 raise ValueError(
                     f"derived property {property_name!r} names {value!r}, "

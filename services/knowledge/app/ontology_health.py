@@ -82,11 +82,12 @@ async def _check_god_object(object_types: list[dict], principal: Principal) -> l
         property_mapping = object_type["property_mapping"]
         if len(property_mapping) <= _GOD_OBJECT_PROPERTY_THRESHOLD:
             continue
-        handle = await core._type_handle(name)
+        handle = await core._type_handle(name, principal.tenant_id)
         if handle is None:
             continue
-        rows = await core._resolve_many(name, principal.tenant_id, handle["fetch_fn"], principal=principal)
-        rows = rows[:_GOD_OBJECT_SAMPLE_SIZE]
+        rows = await core._resolve_many(
+            name, principal.tenant_id, handle["fetch_fn"], principal=principal, limit=_GOD_OBJECT_SAMPLE_SIZE
+        )
         if not rows:
             continue
         columns = list(property_mapping.values())
@@ -113,11 +114,12 @@ async def _check_value_type_violations(object_types: list[dict], principal: Prin
             continue
         name = object_type["name"]
         property_mapping = object_type.get("property_mapping") or {}
-        handle = await core._type_handle(name)
+        handle = await core._type_handle(name, principal.tenant_id)
         if handle is None:
             continue
-        rows = await core._resolve_many(name, principal.tenant_id, handle["fetch_fn"], principal=principal)
-        rows = rows[:_VALUE_TYPE_SAMPLE_SIZE]
+        rows = await core._resolve_many(
+            name, principal.tenant_id, handle["fetch_fn"], principal=principal, limit=_VALUE_TYPE_SAMPLE_SIZE
+        )
         if not rows:
             continue
 
