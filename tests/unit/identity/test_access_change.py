@@ -250,6 +250,49 @@ def test_provisioned_group_is_a_direct_tenant_member(monkeypatch) -> None:
     assert written["optional_subject_relation"] is None
 
 
+def test_partial_tenant_grant_records_the_admin_rollback(monkeypatch) -> None:
+    from holon_common.spicedb_id import spicedb_object_id
+
+    authz = _install_runtime()
+    enqueued: list = []
+    audits: list[dict] = []
+    founder = _principal("hl:acme:global:user:ada")
+
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: audits.append(kwargs))
+
+    async def capture_enqueue(_conn, event) -> None:
+        enqueued.append(event)
+
+    monkeypatch.setattr(access_ops.outbox, "enqueue", capture_enqueue)
+
+    async def write(**kwargs):
+        if kwargs["relation"] == "member":
+            raise RuntimeError("spice")
+
+    async def read(**kwargs):
+        if kwargs["relation"] != "admin":
+            return []
+        return [{
+            "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(founder.urn)}},
+        }]
+
+    authz.write_relationship = AsyncMock(side_effect=write)
+    authz.read_relationships = read
+
+    with pytest.raises(RuntimeError, match="spice"):
+        asyncio.run(directory._grant_new_tenant("acme", "hl:acme:global:tenant:acme", founder))
+
+    authz.delete_relationship.assert_awaited()
+    assert [event.event_type for event in enqueued] == [
+        "identity.permission.granted",
+        "identity.permission.revoked",
+    ]
+    assert [item["action"] for item in audits] == [
+        "identity.permission.granted",
+        "identity.permission.revoked",
+    ]
+
+
 def test_provision_deletes_the_row_when_the_grant_fails(monkeypatch) -> None:
     authz = _install_runtime()
     deps.pool.execute = AsyncMock()

@@ -202,7 +202,9 @@ async def workspaces_set_status(
 async def _grant_new_tenant(tenant_id: str, tenant_urn_value: str, principal: Principal) -> None:
     """Grant tenant admin and membership, with the permission event and audit.
 
-    A failure removes the relationships this call managed to write.
+    A failure revokes the relationships this call managed to write, with the
+    matching permission event and audit. If that revoke cannot be recorded,
+    the relationship is still removed.
     """
     granted: list[str] = []
     try:
@@ -220,12 +222,24 @@ async def _grant_new_tenant(tenant_id: str, tenant_urn_value: str, principal: Pr
             granted.append(relation)
     except Exception:
         for relation in granted:
-            await _delete_relationship_or_reraise(
-                resource_type="tenant",
-                resource_urn=tenant_urn_value,
-                relation=relation,
-                subject_urn=principal.urn,
-            )
+            try:
+                await _apply_access_change(
+                    granted=False,
+                    target=principal,
+                    resource_type="tenant",
+                    resource_urn=tenant_urn_value,
+                    relation=relation,
+                    actor=principal,
+                    tenant_id=tenant_id,
+                    optional_subject_relation=None,
+                )
+            except Exception:
+                await _delete_relationship_or_reraise(
+                    resource_type="tenant",
+                    resource_urn=tenant_urn_value,
+                    relation=relation,
+                    subject_urn=principal.urn,
+                )
         raise
 
 
