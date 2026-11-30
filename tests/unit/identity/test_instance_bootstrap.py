@@ -63,6 +63,7 @@ def test_empty_db_creates_tenant_workspace_admin_and_grants():
     relations = {(c.kwargs["resource_type"], c.kwargs["relation"]) for c in authz.write_relationship.await_args_list}
     assert ("workspace", "parent_tenant") in relations
     assert ("tenant", "member") in relations
+    assert ("tenant", "admin") in relations
     assert ("workspace", "admin") in relations
 
 
@@ -77,7 +78,14 @@ def test_usable_admin_skips_principal_create_but_touches_parent_tenant():
             return {"workspace_id": "main", "tenant_id": "acme", "status": "active"}
         return None
 
-    pool = _pool(fetchrow=fetchrow, fetch=[{"urn": admin_urn, "status": "active"}])
+    def fetch(query, *_args):
+        if "FROM tenant" in query:
+            return [{"tenant_id": "acme"}]
+        if "FROM principal" in query:
+            return [{"urn": admin_urn, "status": "active"}]
+        return []
+
+    pool = _pool(fetchrow=fetchrow, fetch=fetch)
     authz = _authz(
         admin_rels=[
             {"relation": "admin", "subject": {"object": {"objectType": "principal", "objectId": oid}}},
@@ -148,12 +156,12 @@ def test_stale_spicedb_admin_without_principal_row_triggers_repair():
     assert any("INSERT INTO principal" in (c.args[0] if c.args else "") for c in pool.execute.await_args_list)
 
 
-def test_workspace_tenant_mismatch_fails_closed():
+def test_same_workspace_id_on_another_tenant_is_created_here():
     async def fetchrow(query, *args):
         if "FROM tenant" in query:
             return {"tenant_id": "acme"}
-        if "FROM workspace" in query:
-            return {"workspace_id": "main", "tenant_id": "other"}
+        if "FROM workspace" in query and tuple(args[:2]) == ("acme", "main"):
+            return None
         return None
 
     pool = _pool(fetchrow=fetchrow, fetch=[])
@@ -162,8 +170,9 @@ def test_workspace_tenant_mismatch_fails_closed():
     async def _body() -> None:
         await ensure_instance_bootstrap(pool, authz, tenant_id="acme", workspace_id="main")
 
-    with pytest.raises(RuntimeError, match="belongs to tenant"):
-        asyncio.run(_body())
+    asyncio.run(_body())
+    insert_sqls = [c.args[0] for c in pool.execute.await_args_list if c.args]
+    assert any("INSERT INTO workspace" in sql for sql in insert_sqls)
 
 
 def test_empty_instance_requires_bootstrap_secret_in_every_env(monkeypatch):
@@ -194,7 +203,14 @@ def test_reset_secret_updates_existing_bootstrap_admin(monkeypatch):
             return {"urn": admin_urn, "status": "active", "client_secret": "old"}
         return None
 
-    pool = _pool(fetchrow=fetchrow, fetch=[{"urn": admin_urn, "status": "active"}])
+    def fetch(query, *_args):
+        if "FROM tenant" in query:
+            return [{"tenant_id": "acme"}]
+        if "FROM principal" in query:
+            return [{"urn": admin_urn, "status": "active"}]
+        return []
+
+    pool = _pool(fetchrow=fetchrow, fetch=fetch)
     authz = _authz(
         admin_rels=[
             {"relation": "admin", "subject": {"object": {"objectType": "principal", "objectId": oid}}},

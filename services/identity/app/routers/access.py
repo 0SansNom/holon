@@ -6,20 +6,14 @@ from fastapi import APIRouter, Depends
 from holon_common import HolonError, Principal
 
 from .. import deps
+from ..access_ops import _apply_access_change, _require_grant_target
 from ..deps import (
     AccessRequest,
     CreateProjectRequest,
-    _access_listing,
-    _apply_access_change,
-    _authorize_project_governance,
     _fetch_principal,
-    _require_grant_target,
-    _resolve_workspace_governance,
-    _validate_project_relation,
-    _validate_relation,
     current_principal,
 )
-from ..seed import (
+from ..directory import (
     VALID_PROJECT_RELATIONS,
     VALID_WORKSPACE_RELATIONS,
     create_project,
@@ -27,6 +21,13 @@ from ..seed import (
     list_projects,
     project_urn,
     workspace_urn,
+)
+from ..governance import (
+    _access_listing,
+    _authorize_project_governance,
+    _resolve_workspace_governance,
+    _validate_project_relation,
+    _validate_relation,
 )
 
 

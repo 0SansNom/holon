@@ -7,6 +7,9 @@ definition principal {
 
 definition tenant {
     relation member: principal
+    relation admin: principal
+
+    permission approve = admin
 }
 
 definition workspace {

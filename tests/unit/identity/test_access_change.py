@@ -81,7 +81,7 @@ def test_project_grant_writes_relationship_event_and_audit(monkeypatch) -> None:
     target = _principal("hl:acme:global:user:alice")
 
     asyncio.run(
-        deps._apply_access_change(
+        access_ops._apply_access_change(
             granted=True,
             target=target,
             resource_type="project",
@@ -112,7 +112,7 @@ def test_group_revoke_fans_out_members(monkeypatch) -> None:
     group = _principal("hl:acme:global:group:finance", type_="group")
 
     asyncio.run(
-        deps._apply_access_change(
+        access_ops._apply_access_change(
             granted=False,
             target=group,
             resource_type="workspace",
@@ -127,6 +127,35 @@ def test_group_revoke_fans_out_members(monkeypatch) -> None:
     authz.delete_relationship.assert_awaited_once()
     authz.write_relationship.assert_not_awaited()
     authz.read_relationships.assert_awaited_once()
+
+
+def test_grant_is_removed_when_the_event_cannot_be_stored(monkeypatch) -> None:
+    authz = _install_runtime()
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: None)
+
+    async def fail(_conn, _event) -> None:
+        raise RuntimeError("outbox down")
+
+    monkeypatch.setattr(access_ops.outbox, "enqueue", fail)
+    actor = _principal("hl:acme:global:user:admin")
+    target = _principal("hl:acme:global:user:alice")
+
+    with pytest.raises(RuntimeError, match="outbox down"):
+        asyncio.run(
+            access_ops._apply_access_change(
+                granted=True,
+                target=target,
+                resource_type="workspace",
+                resource_urn="hl:acme:global:workspace:ops",
+                relation="viewer",
+                actor=actor,
+                tenant_id="acme",
+                workspace_id="ops",
+            )
+        )
+
+    authz.write_relationship.assert_awaited_once()
+    authz.delete_relationship.assert_awaited_once()
 
 
 def test_workspaces_list_falls_back_to_caller_tenant_on_403(monkeypatch) -> None:
