@@ -30,7 +30,9 @@ sys.path.insert(0, str(KNOWLEDGE_APP.parent))
 try:
     from app.ontology_health import (  # noqa: E402
         _ACTION_SPRAWL_THRESHOLD,
+        _check_action_functions,
         _check_action_sprawl,
+        _check_derived_properties,
         _check_metadata_gaps,
     )
 finally:
@@ -129,3 +131,68 @@ def test_action_sprawl_ot_targeted_unchanged() -> None:
     findings = _run(_check_action_sprawl(object_types, action_types))
     assert len(findings) == 1
     assert findings[0]["object_type"] == "Supplier"
+
+
+def _stub_function_registry() -> None:
+    async def find_active_function_by_name(_pool, _tenant, name):
+        return {"name": name} if name == "known" else None
+
+    function_registry = types.ModuleType("app.function_registry")
+    function_registry.find_active_function_by_name = find_active_function_by_name
+    sys.modules["app.function_registry"] = function_registry
+    sys.modules["app"].function_registry = function_registry
+    sys.modules["app.core"].pool = object()
+
+
+def test_derived_properties_flag_a_broken_path_and_a_missing_function() -> None:
+    relations = [{
+        "name": "Order.customer",
+        "source_object_type_urn": "hl:acme:main:object-type:Order",
+        "target_object_type_urn": "hl:acme:main:object-type:Customer",
+        "target_property": "orders",
+    }]
+
+    def find(relation_types, object_type, link_name):
+        for relation in relation_types:
+            if object_type == "Order" and link_name == "customer":
+                return relation
+            if object_type == "Customer" and link_name == "orders":
+                return relation
+        return None
+
+    _stub_function_registry()
+    sys.modules["app.core"]._find_relation_by_link_name = find
+
+    findings = _run(_check_derived_properties(
+        [
+            {"name": "Customer", "derived_properties": {
+                "order_count": {"kind": "link_aggregate", "path": ["orders"], "aggregate": "count"},
+                "peer_count": {"kind": "link_aggregate", "path": ["orders", "customer"], "aggregate": "count"},
+                "gone": {"kind": "link_aggregate", "path": ["orders", "lines"], "aggregate": "count"},
+                "score": "known",
+                "value": "removed",
+                "tiers": {"kind": "struct_reducer", "property": "tiers", "reducer": "first"},
+            }},
+        ],
+        relations,
+        tenant_id="acme",
+    ))
+    details = sorted(f["detail"] for f in findings)
+    assert len(details) == 2, details
+    assert "'gone': link 'lines' no longer exists on 'Order'" in details[0]
+    assert "'removed'" in details[1]
+
+
+def test_action_functions_that_do_not_resolve_are_reported() -> None:
+    _stub_function_registry()
+    findings = _run(_check_action_functions(
+        [
+            {"name": "Customer.a", "target_object_type": "Customer", "edit_function": "known"},
+            {"name": "Customer.b", "target_object_type": "Customer", "function_side_effect": "removed"},
+            {"name": "Thing.c", "target_interface": "Thing"},
+        ],
+        tenant_id="acme",
+    ))
+    assert [f["detail"] for f in findings] == [
+        "action 'Customer.b': function_side_effect 'removed' is not a registered, active Function plugin."
+    ]

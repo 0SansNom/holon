@@ -287,7 +287,7 @@ def test_catalog_and_search_constants_import():
     assert catalog_state.join_link_backfill_status == "idle"
     assert catalog_state.search_reindex_status["state"] == "idle"
     assert search_constants.INDEX_NAME == "holon-search"
-    assert search_constants.POLICY_VERSION == 3
+    assert search_constants.POLICY_VERSION == 4
     from prometheus_client import REGISTRY
 
     assert "holon_search_reindex_failed_object_types" in REGISTRY._names_to_collectors

@@ -279,6 +279,61 @@ async def _check_metadata_gaps(
     return findings
 
 
+def _derived_path_break(relation_types: list[dict], object_type: str, path: list) -> str | None:
+    current = object_type
+    for hop in path:
+        relation = core._find_relation_by_link_name(relation_types, current, hop)
+        if relation is None:
+            return f"link {hop!r} no longer exists on {current!r}"
+        source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
+        target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
+        current = target if source == current else source
+    return None
+
+
+async def _check_derived_properties(
+    object_types: list[dict], relation_types: list[dict], *, tenant_id: str
+) -> list[dict]:
+    """A derived property whose path or Function no longer resolves reads as
+    missing on every instance. Reads cannot tell it from an empty value."""
+    from . import function_registry
+
+    findings: list[dict] = []
+    for object_type in object_types:
+        for name, rule in (object_type.get("derived_properties") or {}).items():
+            if isinstance(rule, str):
+                if await function_registry.find_active_function_by_name(core.pool, tenant_id, rule) is None:
+                    findings.append(_finding(
+                        "derived_property_unresolved", object_type["name"],
+                        f"derived property {name!r} names Function {rule!r}, which is not registered and active.",
+                    ))
+                continue
+            if not isinstance(rule, dict) or rule.get("kind") != "link_aggregate":
+                continue
+            broken = _derived_path_break(relation_types, object_type["name"], rule.get("path") or [])
+            if broken:
+                findings.append(_finding(
+                    "derived_property_unresolved", object_type["name"],
+                    f"derived property {name!r}: {broken}; it reads as missing on every instance.",
+                ))
+    return findings
+
+
+async def _check_action_functions(action_types: list[dict], *, tenant_id: str) -> list[dict]:
+    from . import function_registry
+
+    findings: list[dict] = []
+    for action in action_types:
+        for field in ("edit_function", "function_side_effect"):
+            name = action.get(field)
+            if name and await function_registry.find_active_function_by_name(core.pool, tenant_id, name) is None:
+                findings.append(_finding(
+                    "action_function_unresolved", action.get("target_object_type") or action["name"],
+                    f"action {action['name']!r}: {field} {name!r} is not a registered, active Function plugin.",
+                ))
+    return findings
+
+
 async def run_health_check(principal: Principal) -> list[dict]:
     """Orchestrates every check. Metadata-only checks (Action Sprawl,
     Misnomer, DRY duplication, Time Machine) run over the already-fetched
@@ -297,4 +352,6 @@ async def run_health_check(principal: Principal) -> list[dict]:
     findings += await _check_dry_duplication(object_types)
     findings += await _check_time_machine(object_types)
     findings += await _check_metadata_gaps(object_types, relation_types, tenant_id=principal.tenant_id)
+    findings += await _check_derived_properties(object_types, relation_types, tenant_id=principal.tenant_id)
+    findings += await _check_action_functions(action_types, tenant_id=principal.tenant_id)
     return findings

@@ -311,9 +311,16 @@ class _FakeConn:
         self.spts = spts
 
     async def fetchval(self, sql, tenant_id, name):
-        if "FROM value_type " in sql:
-            return self.value_types.get(name)
-        return self.spts.get(name)
+        return self.value_types.get(name)
+
+    async def fetchrow(self, sql, tenant_id, name):
+        if name not in self.spts:
+            return None
+        return {
+            "api_name": name, "display_name": name.title(), "value_type": self.spts[name],
+            "struct_properties": None, "render_hints": '["searchable"]', "aliases": [],
+            "property_format": None, "visibility": "normal",
+        }
 
 
 def test_publish_pins_every_leaf_to_the_current_value_type_revision():
@@ -328,6 +335,8 @@ def test_publish_pins_every_leaf_to_the_current_value_type_revision():
     pinned = _run(value_types.pin_value_type_versions(conn, T, property_types))
     assert pinned["email"]["value_type_version"] == 3
     assert pinned["alt"]["value_type_version"] == 3
+    assert pinned["alt"]["shared_property_pin"]["value_type"] == "Email"
+    assert pinned["alt"]["shared_property_pin"]["render_hints"] == ["searchable"]
     assert pinned["address"]["properties"]["zip"]["value_type_version"] == 1
     assert "value_type_version" not in pinned["tags"]["element"]
     assert pinned["flag"] == {"visibility": "hidden"}

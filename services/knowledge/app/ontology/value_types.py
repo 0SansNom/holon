@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import asyncpg
 from holon_common import build_urn
@@ -378,7 +378,15 @@ def _iter_leaves(rule):
 
 async def pin_value_type_versions(conn, tenant_id: str, property_types: dict) -> dict:
     """Copy of `property_types` with every leaf pinned (`value_type_version`)
-    to the current revision of the Value Type it resolves to."""
+    to the current revision of the Value Type it resolves to.
+
+    A shared-property leaf also stores `shared_property_pin`, the body of
+    that Shared Property Type at publish. Later edits of the shared
+    property reach this ObjectType only through its next publish.
+    """
+    def _field(value: Any) -> Any:
+        return json.loads(value) if isinstance(value, str) else value
+
     pinned = json.loads(json.dumps(property_types or {}, default=str))
     versions: dict[str, Optional[int]] = {}
 
@@ -396,10 +404,24 @@ async def pin_value_type_versions(conn, tenant_id: str, property_types: dict) ->
             if leaf["kind"] == "value_type":
                 value_type_name = leaf.get("value_type")
             else:
-                value_type_name = await conn.fetchval(
-                    "SELECT value_type FROM shared_property_type WHERE tenant_id = $1 AND api_name = $2",
+                row = await conn.fetchrow(
+                    "SELECT api_name, display_name, value_type, struct_properties, render_hints, "
+                    "aliases, property_format, visibility FROM shared_property_type "
+                    "WHERE tenant_id = $1 AND api_name = $2",
                     tenant_id, leaf.get("shared_property_type"),
                 )
+                value_type_name = None if row is None else row["value_type"]
+                if row is not None:
+                    leaf["shared_property_pin"] = {
+                        "api_name": row["api_name"],
+                        "display_name": row["display_name"],
+                        "value_type": row["value_type"],
+                        "struct_properties": _field(row["struct_properties"]),
+                        "render_hints": _field(row["render_hints"]),
+                        "aliases": _field(row["aliases"]),
+                        "property_format": _field(row["property_format"]),
+                        "visibility": row["visibility"],
+                    }
             version = await _version_of(value_type_name)
             if version is None:
                 leaf.pop("value_type_version", None)

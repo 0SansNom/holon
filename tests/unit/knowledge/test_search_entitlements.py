@@ -17,7 +17,7 @@ from app.search import (  # noqa: E402
     build_search_document,
     build_search_query,
     groups_from_meta,
-    hit_passes_marking_groups,
+    disjunctive_holdings,
     present_search_hit,
     _marking_filter,
     _principal_marking_tokens,
@@ -175,11 +175,29 @@ def test_disjunctive_group_is_visible_when_one_marking_is_held() -> None:
         marking_groups=groups_from_meta(["eu", "us"], meta),
     )
     assert document["conj_count"] == 0
-    assert hit_passes_marking_groups(document, ["eu"]) is True
-    assert hit_passes_marking_groups(document, []) is False
+    assert document["disj_categories"] == ["region"]
+    assert document["disj_count"] == 1
+    assert sorted(document["disj_tokens"]) == ["region|eu", "region|us"]
+    held = disjunctive_holdings([meta[0]])
+    assert held == {"region": ["eu"]}
+    encoded = str(_marking_filter(["mark:eu"], held))
+    assert "region|eu" in encoded and "disj_categories" in encoded
     shown = present_search_hit(document, visible_levels=())
-    assert "marking_groups" not in shown
-    assert "conj_count" not in shown
+    assert not {"marking_groups", "conj_count", "disj_categories", "disj_count", "disj_tokens"} & set(shown)
+
+
+def test_markings_without_registry_groups_stay_conjunctive() -> None:
+    document = build_search_document(
+        object_type_name="Customer",
+        tenant_id="acme",
+        classification="internal",
+        property_mapping=_MAPPING,
+        row={"__primaryKey": "1", "name": "Ada", "email": "a@b.c", "lifetime_value": 1},
+        property_classifications=_CLASSIFICATIONS,
+        instance_markings=["pii"],
+    )
+    assert document["conj_markings"] == ["mark:pii"]
+    assert document["disj_count"] == 0
 
 
 def test_denied_query_does_not_search_confidential_fields() -> None:

@@ -13,6 +13,7 @@ import asyncpg
 
 from .lifecycle import REGISTRY_LIFECYCLE_STATUSES
 from .object_types import get_object_type, resolve_object_type_urn
+from .properties import resolve_property_value
 from .urns import validate_definition_name
 from .governance import governed
 
@@ -50,20 +51,25 @@ def _resolve_predicate_value(instance: dict, prop: str, property_mapping: dict) 
     path = _split_struct_path(prop) if "." in prop else None
     if path is not None:
         top, field = path
-        container = instance.get(top)
-        if container is None:
-            col = property_mapping.get(top)
-            if col:
-                container = instance.get(col)
+        container = resolve_property_value(instance, top, property_mapping)
         if isinstance(container, dict):
             return container.get(field)
         return None
-    actual = instance.get(prop)
-    if actual is None:
-        col = property_mapping.get(prop)
-        if col:
-            actual = instance.get(col)
-    return actual
+    return resolve_property_value(instance, prop, property_mapping)
+
+
+def _predicate_group(definition: dict) -> tuple[str, list]:
+    if not isinstance(definition, dict):
+        raise ValueError("definition must be an object")
+    has_all = "all" in definition
+    has_any = "any" in definition
+    if has_all == has_any:
+        raise ValueError("definition must have exactly one of 'all' or 'any'")
+    key = "all" if has_all else "any"
+    predicates = definition[key]
+    if not isinstance(predicates, list):
+        raise ValueError(f"definition.{key} must be a list")
+    return key, predicates
 
 
 def validate_definition(
@@ -71,13 +77,7 @@ def validate_definition(
     property_mapping: dict,
     property_types: dict | None = None,
 ) -> None:
-    if not isinstance(definition, dict):
-        raise ValueError("definition must be an object")
-    predicates = definition.get("all")
-    if predicates is None:
-        raise ValueError("definition.all is required (list of predicates)")
-    if not isinstance(predicates, list):
-        raise ValueError("definition.all must be a list")
+    _key, predicates = _predicate_group(definition)
     for pred in predicates:
         if not isinstance(pred, dict):
             raise ValueError("each predicate must be an object")
@@ -107,35 +107,41 @@ def validate_definition(
             raise ValueError("op 'in' requires value to be a list")
 
 
+def _predicate_matches(instance: dict, pred: dict, property_mapping: dict) -> bool:
+    prop = pred["property"]
+    op = pred["op"]
+    expected = pred["value"]
+    actual = _resolve_predicate_value(instance, prop, property_mapping)
+    if op == "eq":
+        return actual == expected
+    if op == "neq":
+        return actual != expected
+    if op == "in":
+        return actual in expected
+    if op == "gt":
+        return actual is not None and actual > expected
+    if op == "gte":
+        return actual is not None and actual >= expected
+    if op == "lt":
+        return actual is not None and actual < expected
+    if op == "lte":
+        return actual is not None and actual <= expected
+    if op == "contains":
+        return actual is not None and expected in str(actual)
+    return False
+
+
 def matches_predicates(instance: dict, definition: dict, property_mapping: dict) -> bool:
-    """Evaluate definition.all against a resolved instance (api-name keys preferred).
+    """Evaluate ``all`` (every predicate) or ``any`` (one predicate).
 
     Predicate properties may be top-level (``status``) or one-level struct
-    paths (``address.city``) — Object Explorer struct field search.
+    paths (``address.city``).
     """
-    for pred in definition.get("all") or []:
-        prop = pred["property"]
-        op = pred["op"]
-        expected = pred["value"]
-        actual = _resolve_predicate_value(instance, prop, property_mapping)
-        if op == "eq" and not (actual == expected):
-            return False
-        if op == "neq" and not (actual != expected):
-            return False
-        if op == "in" and actual not in expected:
-            return False
-        if op == "gt" and not (actual is not None and actual > expected):
-            return False
-        if op == "gte" and not (actual is not None and actual >= expected):
-            return False
-        if op == "lt" and not (actual is not None and actual < expected):
-            return False
-        if op == "lte" and not (actual is not None and actual <= expected):
-            return False
-        if op == "contains":
-            if actual is None or expected not in str(actual):
-                return False
-    return True
+    key = "any" if "any" in definition and "all" not in definition else "all"
+    predicates = definition.get(key) or []
+    if key == "any":
+        return any(_predicate_matches(instance, pred, property_mapping) for pred in predicates)
+    return all(_predicate_matches(instance, pred, property_mapping) for pred in predicates)
 
 
 @governed

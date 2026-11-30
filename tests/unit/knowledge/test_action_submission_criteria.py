@@ -32,6 +32,7 @@ def _setup():
         "deprecation_deadline": None,
         "replacement_urn": None,
     }
+    life.effective_lifecycle = lambda own, *parents: own or "experimental"
     sys.modules["app.ontology.lifecycle"] = life
     structural = types.ModuleType("app.action_structural")
     structural.validate_edit_declaration = lambda *a, **k: None

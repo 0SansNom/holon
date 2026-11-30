@@ -119,7 +119,9 @@ def _evaluate_one_criterion(
     property_name = criterion["property"]
     operator = criterion["operator"]
     expected = criterion["value"]
-    actual = instance_row.get(context["mapping"].get(property_name) or property_name)
+    from ..ontology.properties import resolve_property_value
+
+    actual = resolve_property_value(instance_row, property_name, context["mapping"])
     try:
         passed = _OPERATORS[operator](actual, expected)
     except TypeError:

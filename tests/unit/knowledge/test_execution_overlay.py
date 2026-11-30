@@ -120,3 +120,10 @@ def test_adapter_rows_go_through_the_same_overlay(execution, monkeypatch) -> Non
     )
     assert sorted(r["customer_number"] for r in rows) == [1, 3, 4, 9]
     assert all("materializedAt" not in r for r in rows)
+
+
+def test_replay_compares_rows_regardless_of_order(execution) -> None:
+    rows = [{"id": 1, "v": "a"}, {"id": 2, "v": "b"}]
+    assert execution._same_result(rows, list(reversed(rows)))
+    assert not execution._same_result(rows, rows[:1])
+    assert execution._same_result({"count": 2}, {"count": 2})

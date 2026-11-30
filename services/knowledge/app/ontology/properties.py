@@ -53,6 +53,21 @@ def _decoded(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
+def resolve_property_value(instance: dict, name: str, property_mapping: Optional[dict] = None) -> Any:
+    """The value of an ontology property on a serving-store row.
+
+    Rows are stored under source columns, so the mapped column wins. The
+    API name is the fallback, for derived properties and unmapped names.
+    One place for titles, object-set predicates and action criteria.
+    """
+    if not isinstance(instance, dict):
+        return None
+    column = (property_mapping or {}).get(name)
+    if column and column in instance:
+        return instance[column]
+    return instance.get(name)
+
+
 def primary_key_column(definition: dict) -> str:
     """The source column instance ids come from."""
     pk = definition.get("primary_key") or "id"

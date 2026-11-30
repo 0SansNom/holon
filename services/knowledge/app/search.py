@@ -21,7 +21,7 @@ from .search_documents import (  # noqa: F401
     _rebac_object_type_filter,
     _required_marking_tokens,
     groups_from_meta,
-    hit_passes_marking_groups,
+    disjunctive_holdings,
     _searchable_columns,
     _sortable_prop_values,
     _struct_field_text_fragments,
@@ -133,6 +133,9 @@ _MAPPING_ADDITIONS = {
         "conj_markings": {"type": "keyword"},
         "conj_count": {"type": "integer"},
         "marking_groups": {"type": "object", "enabled": False},
+        "disj_categories": {"type": "keyword"},
+        "disj_count": {"type": "integer"},
+        "disj_tokens": {"type": "keyword"},
     },
 }
 
@@ -230,6 +233,7 @@ async def search(
     allow_regex: bool = False,
     allowed_object_types: Optional[list[str]] = None,
     held_markings: Optional[list[str]] = None,
+    disjunctive_held: Optional[dict[str, list[str]]] = None,
 ) -> dict[str, Any]:
     """Unified search with stable facet aggregations via ``post_filter``.
 
@@ -241,7 +245,6 @@ async def search(
 
     hidden = await policy.hidden_levels(principal)
     visible_levels = tuple(level for level in policy.PROTECTED_LEVELS if level not in hidden)
-    fetch_size = min(max(size, 1) * 3, 200)
     query = build_search_query(
         principal=principal,
         query_text=query_text,
@@ -249,30 +252,26 @@ async def search(
         object_type=object_type,
         object_types=object_types,
         from_=from_,
-        size=fetch_size,
+        size=size,
         selectable_props=selectable_props,
         property_filters=property_filters,
         allow_leading_wildcards=allow_leading_wildcards,
         allow_regex=allow_regex,
         allowed_object_types=allowed_object_types,
         held_markings=held_markings,
+        disjunctive_held=disjunctive_held,
     )
     async with httpx.AsyncClient(auth=("admin", password), timeout=10.0) as client:
         response = await client.post(f"{base_url}/{INDEX_NAME}/_search", json=query)
         response.raise_for_status()
         body = response.json()
 
-    hits = body["hits"]["hits"]
-    visible = [hit for hit in hits if hit_passes_marking_groups(hit["_source"], held_markings)]
-    dropped = len(hits) - len(visible)
-    visible = visible[:size]
     aggregations = body.get("aggregations") or {}
     facet_buckets = aggregations.get("object_types", {}).get("buckets", [])
     return {
         "total": body["hits"]["total"]["value"],
-        "markingPageShort": dropped > 0 and len(visible) < size and len(hits) == fetch_size,
         "results": [
-            present_search_hit(hit["_source"], visible_levels=visible_levels) for hit in visible
+            present_search_hit(hit["_source"], visible_levels=visible_levels) for hit in body["hits"]["hits"]
         ],
         "facets": {bucket["key"]: bucket["doc_count"] for bucket in facet_buckets},
         "property_facets": _merge_property_facets(

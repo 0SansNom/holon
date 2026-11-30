@@ -46,6 +46,20 @@ def effective_lifecycle(own: Optional[str], *parents: Optional[str]) -> str:
     return status
 
 
+def deprecation_blocks_use(lifecycle_status: Optional[str], deprecation_deadline: Any) -> bool:
+    """A deprecated definition stays readable. The day after its deadline,
+    new use (an Action invocation, a new dependency) is refused."""
+    if lifecycle_status != "deprecated":
+        return False
+    try:
+        deadline = _parse_deadline(deprecation_deadline)
+    except ValueError:
+        return False
+    if deadline is None:
+        return False
+    return date.today() > deadline
+
+
 def _parse_deadline(raw: Any) -> Optional[date]:
     if raw is None or raw == "":
         return None

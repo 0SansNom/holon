@@ -95,7 +95,11 @@ async def _validate_leaf(
             return f"{property_name!r} references unknown value_type {rule.get('value_type')!r}"
         return value_types_module.validate_value(value, value_type)
     if kind == "shared_property_type":
-        spt = await _cached_get_shared_property_type(pool, tenant_id, rule.get("shared_property_type"), cache)
+        pin = rule.get("shared_property_pin")
+        if isinstance(pin, dict):
+            spt = pin
+        else:
+            spt = await _cached_get_shared_property_type(pool, tenant_id, rule.get("shared_property_type"), cache)
         if spt is None:
             return f"{property_name!r} references unknown shared_property_type {rule.get('shared_property_type')!r}"
         struct_properties = spt.get("struct_properties")

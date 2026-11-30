@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 INDEX_NAME = "holon-search"
-POLICY_VERSION = 3
+POLICY_VERSION = 4
 
 _INDEX_MAPPING = {
     "mappings": {
@@ -46,6 +46,9 @@ _INDEX_MAPPING = {
             "conj_markings": {"type": "keyword"},
             "conj_count": {"type": "integer"},
             "marking_groups": {"type": "object", "enabled": False},
+            "disj_categories": {"type": "keyword"},
+            "disj_count": {"type": "integer"},
+            "disj_tokens": {"type": "keyword"},
         },
     }
 }

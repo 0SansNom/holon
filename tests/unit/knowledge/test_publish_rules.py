@@ -15,6 +15,8 @@ import pytest
 
 from app.ontology import (
     lifecycle,
+    object_sets,
+    properties,
     publishing_validate,
     publishing_validate_derived as derived,
     publishing_validate_formats as formats,
@@ -116,6 +118,30 @@ def test_render_hints_validation_and_facets():
     ) == {"allow_leading_wildcards": True, "allow_regex_queries": True}
 
 
+def test_property_value_follows_the_source_column_then_the_api_name():
+    row = {"amount": 12, "status": "legacy", "record_status": "open", "score": 3}
+    mapping = {"total": "amount", "status": "record_status", "legacy": "status"}
+    assert properties.resolve_property_value(row, "total", mapping) == 12
+    assert properties.resolve_property_value(row, "status", mapping) == "open"
+    assert properties.resolve_property_value(row, "legacy", mapping) == "legacy"
+    assert properties.resolve_property_value(row, "score", mapping) == 3
+    assert properties.resolve_property_value(row, "missing", mapping) is None
+    assert properties.resolve_property_value(None, "total", mapping) is None
+
+
+def test_object_set_any_matches_one_predicate():
+    mapping = {"status": "status", "tier": "tier"}
+    definition = {"any": [
+        {"property": "status", "op": "eq", "value": "shipped"},
+        {"property": "tier", "op": "eq", "value": "gold"},
+    ]}
+    object_sets.validate_definition(definition, mapping)
+    assert object_sets.matches_predicates({"status": "open", "tier": "gold"}, definition, mapping) is True
+    assert object_sets.matches_predicates({"status": "open", "tier": "silver"}, definition, mapping) is False
+    with pytest.raises(ValueError, match="exactly one"):
+        object_sets.validate_definition({"all": [], "any": []}, mapping)
+
+
 # --- lifecycle ---
 
 
@@ -129,6 +155,11 @@ def test_lifecycle_status_and_deprecation():
     assert lifecycle.effective_lifecycle("active", "experimental") == "experimental"
     assert lifecycle.effective_lifecycle("active", "deprecated") == "deprecated"
     assert lifecycle.effective_lifecycle("experimental", "active") == "experimental"
+    assert lifecycle.deprecation_blocks_use("active", date(2020, 1, 1)) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", date(2020, 1, 1)) is True
+    assert lifecycle.deprecation_blocks_use("deprecated", date(2099, 1, 1)) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", None) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", "not-a-date") is False
 
     cleared = lifecycle.normalize_deprecation_metadata("active", deprecation_reason="stale", target="property")
     assert cleared["deprecation_reason"] is None

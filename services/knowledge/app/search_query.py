@@ -105,6 +105,7 @@ def build_search_query(
     allow_regex: bool = False,
     allowed_object_types: Optional[list[str]] = None,
     held_markings: Optional[list[str]] = None,
+    disjunctive_held: Optional[dict[str, list[str]]] = None,
 ) -> dict[str, Any]:
     """OpenSearch body. Documents on an older ``policy_version`` do not match.
 
@@ -127,7 +128,7 @@ def build_search_query(
     security_filters: list[dict[str, Any]] = [
         {"term": {"tenant_id": principal.tenant_id}},
         {"term": {"policy_version": POLICY_VERSION}},
-        _marking_filter(_principal_marking_tokens(held_markings)),
+        _marking_filter(_principal_marking_tokens(held_markings), disjunctive_held),
     ]
     if allowed_object_types is not None:
         security_filters.append(_rebac_object_type_filter(allowed_object_types))
@@ -158,7 +159,7 @@ def present_search_hit(source: dict[str, Any], *, visible_levels: tuple[str, ...
     ``text`` and ``props`` for the existing search UI.
     """
     document = dict(source)
-    for internal in ("marking_groups", "conj_markings", "conj_count"):
+    for internal in ("marking_groups", "conj_markings", "conj_count", "disj_categories", "disj_count", "disj_tokens"):
         document.pop(internal, None)
     for level in PROTECTED_LEVELS:
         extra = document.pop(f"{level}_text", None) or ""

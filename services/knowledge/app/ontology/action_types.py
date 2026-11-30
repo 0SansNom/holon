@@ -163,16 +163,13 @@ async def create_action_type(
     replacement_urn: Optional[str] = None,
     notify_webhook: Optional[str] = None,
 ) -> dict:
-    """Structural validation only — real references (a parameter's
-    `value_type`, an edit's target property, `writeback_dataset` naming
-    a real Connectivity `write_target`) are checked against live state
-    at invocation time (`actions.request_generic_action`), not here. The
-    target ObjectType or interface itself must exist (a foreign key holds
-    it too), so deleting a type an action still targets is refused.
-    `edit_function` follows the same posture as `function_side_effect` (also unchecked here, resolved
-    only at invocation via `function_registry`) rather than being
-    validated eagerly — kept consistent rather than introducing a
-    second, stricter tier for one function-name field but not the other.
+    """Ontology references are checked here, under the ontology lock: the
+    target, a parameter's Value Type, ObjectType and object set, and an
+    edit of a property declared non-editable. An edit may write a property
+    the source does not have. Functions (`edit_function`,
+    `function_side_effect`) may be registered after the Action: they are
+    resolved at invocation and reported by the ontology health check. `writeback_dataset` names
+    a Connectivity `write_target` and is resolved when the saga runs.
 
     `writeback_dataset` requires `risk_level == "high"` — the saga that
     actually performs a writeback (Automation's `consume_events`) only
@@ -304,6 +301,8 @@ async def create_action_type(
         "name": name, "target_object_type": target_object_type, "target_interface": target_interface,
     }
     async with ontology_write_lock(pool, tenant_id):
+        await _assert_parameter_references(pool, tenant_id, parameters)
+        await _assert_edit_references(pool, tenant_id, target_object_type, edits)
         if await get_action_type(pool, tenant_id, name) is not None:
             from .publishing_validate_implements import assert_action_change_compatible
 
@@ -316,6 +315,63 @@ async def create_action_type(
             edit_function, sections, classes, dep, notify_webhook,
         )
     return await get_action_type(pool, tenant_id, name)
+
+
+async def _assert_parameter_references(pool: asyncpg.Pool, tenant_id: str, parameters: list[dict]) -> None:
+    """Ontology names a parameter points at have to exist when the Action
+    is registered. Invocation still checks them, because a later delete
+    can remove the target."""
+    for parameter in parameters:
+        name = parameter["name"]
+        kind = parameter.get("kind", "value_type")
+        if kind == "value_type":
+            exists = await pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM value_type WHERE tenant_id = $1 AND name = $2)",
+                tenant_id, parameter["value_type"],
+            )
+            if not exists:
+                raise ValueError(
+                    f"parameter {name!r} references unknown value_type {parameter['value_type']!r}"
+                )
+        if kind != "object_reference":
+            continue
+        object_type = parameter["object_type"]
+        exists = await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id = $1 AND name = $2)",
+            tenant_id, object_type,
+        )
+        if not exists:
+            raise ValueError(f"parameter {name!r} references unknown object_type {object_type!r}")
+        object_set = parameter.get("object_set")
+        if not object_set:
+            continue
+        urn = await pool.fetchval(
+            "SELECT object_type_urn FROM object_set WHERE tenant_id = $1 AND name = $2",
+            tenant_id, object_set,
+        )
+        if urn is None:
+            raise ValueError(f"parameter {name!r} references unknown object_set {object_set!r}")
+        if str(urn).rsplit(":", 1)[-1] != object_type:
+            raise ValueError(
+                f"parameter {name!r}: object_set {object_set!r} is not a set of {object_type!r}"
+            )
+
+
+async def _assert_edit_references(
+    pool: asyncpg.Pool, tenant_id: str, target_object_type: Optional[str], edits: list[dict]
+) -> None:
+    if target_object_type is None:
+        return
+    from .object_types import get_object_type_by_name
+
+    definition = await get_object_type_by_name(pool, tenant_id, target_object_type) or {}
+    property_types = definition.get("property_types") or {}
+    for edit in edits:
+        if not is_property_edit(edit):
+            continue
+        top_property = edit["property"].split(".", 1)[0]
+        if (property_types.get(top_property) or {}).get("editable") is False:
+            raise ValueError(f"edit targets {top_property!r}, which is not editable on {target_object_type!r}")
 
 
 async def _write_action_type(

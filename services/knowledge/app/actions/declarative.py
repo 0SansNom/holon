@@ -210,6 +210,15 @@ async def validate_generic_action(
         messages.append(criteria_error)
         submission_result = "INVALID"
 
+    from ..ontology.lifecycle import deprecation_blocks_use
+
+    if deprecation_blocks_use(action_type.get("lifecycle_status"), action_type.get("deprecation_deadline")):
+        messages.append(f"action type {action_name!r} is past its deprecation deadline")
+    if definition is not None and deprecation_blocks_use(
+        definition.get("lifecycle_status"), definition.get("deprecation_deadline")
+    ):
+        messages.append(f"object type {object_type!r} is past its deprecation deadline")
+
     any_param_invalid = any(p.get("result") == "INVALID" for p in param_results.values())
     result = "INVALID" if messages or any_param_invalid else "VALID"
     return {

@@ -217,7 +217,7 @@ def _execute_duckdb_operation(
         query = f"SELECT {src} AS group_value, {agg_expr} AS aggregate_value FROM t GROUP BY {src} ORDER BY {src}"
         rows = con.execute(query).fetch_arrow_table().to_pylist()
         return [{"group": row["group_value"], "aggregate": row["aggregate_value"]} for row in rows]
-    return con.execute(f"SELECT * FROM t WHERE {src} = ?", [filter_value]).fetch_arrow_table().to_pylist()
+    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL", [filter_value]).fetch_arrow_table().to_pylist()
 
 
 def _execute_duckdb_join(
@@ -245,7 +245,8 @@ def _execute_duckdb_join(
     target_select = ", ".join(f't.{quote_identifier(col)} AS "t_{col}"' for col in target_columns)
     query = (
         f"SELECT {source_select}, {target_select} FROM s "
-        f"JOIN t ON s.{quote_identifier(source_join_column)} = t.{quote_identifier(target_id_column)}"
+        f"JOIN t ON s.{quote_identifier(source_join_column)} = t.{quote_identifier(target_id_column)} "
+        "ORDER BY ALL"
     )
     return con.execute(query).fetch_arrow_table().to_pylist()
 
@@ -287,7 +288,8 @@ def _execute_duckdb_bridged_join(
     query = (
         f"SELECT {source_select}, {target_select} FROM s "
         f"JOIN j ON s.{quote_identifier(source_id_column)} = j.{quote_identifier(bridge_source_column)} "
-        f"JOIN t ON j.{quote_identifier(bridge_target_column)} = t.{quote_identifier(target_id_column)}"
+        f"JOIN t ON j.{quote_identifier(bridge_target_column)} = t.{quote_identifier(target_id_column)} "
+        "ORDER BY ALL"
     )
     return con.execute(query).fetch_arrow_table().to_pylist()
 
@@ -580,6 +582,17 @@ async def get_or_execute(
     return {"planId": plan_id, "planHash": plan_hash, "cached": False, "rowCount": len(normalized), "results": normalized}
 
 
+def _same_result(left, right) -> bool:
+    """Row order is not part of a result: plans stored before results were
+    ordered must still replay as reproducible."""
+    if isinstance(left, list) and isinstance(right, list):
+        def key(row):
+            return json.dumps(row, sort_keys=True, default=str)
+
+        return sorted(map(key, left)) == sorted(map(key, right))
+    return left == right
+
+
 async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, tenant_id: str) -> dict:
     """Re-executes a previously-run, frozen plan against the exact
     historical Iceberg snapshot(s) it pinned, with the overlay it froze —
@@ -660,7 +673,7 @@ async def replay(pool: asyncpg.Pool, iceberg_config: dict, *, plan_hash: str, te
 
     return {
         "planHash": plan_hash,
-        "reproducible": replayed_result == original_result,
+        "reproducible": _same_result(replayed_result, original_result),
         "result": replayed_result,
         "originalResult": original_result,
     }

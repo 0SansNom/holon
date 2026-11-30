@@ -8,6 +8,18 @@ from .serving_store import instance_key
 from .struct_values import assemble_struct_value
 
 
+def _shared_property_view(rule: dict, shared_property_types: dict | None) -> dict | None:
+    """The shared property as pinned at publish, filled out with the live
+    row only for fields the pin does not carry."""
+    live = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+    pin = rule.get("shared_property_pin")
+    if not isinstance(pin, dict):
+        return live if isinstance(live, dict) else None
+    merged = dict(live) if isinstance(live, dict) else {}
+    merged.update({key: value for key, value in pin.items() if value is not None})
+    return merged
+
+
 def _is_property_searchable(
     prop_name: str,
     property_types: dict | None,
@@ -16,7 +28,7 @@ def _is_property_searchable(
     rule = (property_types or {}).get(prop_name) or {}
     hints = rule.get("render_hints")
     if hints is None and rule.get("kind") == "shared_property_type":
-        spt = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+        spt = _shared_property_view(rule, shared_property_types)
         if isinstance(spt, dict):
             hints = spt.get("render_hints")
     return hints is None or "searchable" in hints
@@ -83,7 +95,7 @@ def _ontology_alias_terms(
             continue
         if not isinstance(rule, dict) or rule.get("kind") != "shared_property_type":
             continue
-        spt = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+        spt = _shared_property_view(rule, shared_property_types)
         if not isinstance(spt, dict):
             continue
         candidates = [prop_name, spt.get("api_name"), spt.get("display_name"), *(spt.get("aliases") or [])]
@@ -256,16 +268,25 @@ def build_search_document(
     if required:
         document["required_markings"] = required
         document["required_marking_count"] = len(required)
+    if required and not marking_groups:
+        marking_groups = groups_from_meta(list(instance_markings or []), [])
     if marking_groups:
-        document["marking_groups"] = marking_groups
         conjunctive = [
             name
             for group in marking_groups
             if group.get("category_type") != "DISJUNCTIVE"
             for name in group.get("names") or []
         ]
+        disjunctive = [group for group in marking_groups if group.get("category_type") == "DISJUNCTIVE"]
         document["conj_markings"] = [f"mark:{name}" for name in conjunctive]
         document["conj_count"] = len(conjunctive)
+        document["disj_categories"] = [group["category_id"] for group in disjunctive]
+        document["disj_count"] = len(disjunctive)
+        document["disj_tokens"] = [
+            _disjunctive_token(group["category_id"], name)
+            for group in disjunctive
+            for name in group.get("names") or []
+        ]
     props = _keyword_prop_values(row, property_mapping, property_types)
     public_props = {key: value for key, value in props.items() if key not in levels}
     if public_props:
@@ -299,23 +320,17 @@ def groups_from_meta(names: list[str], meta: list[dict]) -> list[dict]:
     return list(grouped.values())
 
 
-def hit_passes_marking_groups(source: dict[str, Any], held_markings: list[str] | None) -> bool:
-    """Same category rules as object reads. Documents without groups keep the index clause."""
-    from .ontology.markings import category_groups_satisfied
+def _disjunctive_token(category_id: str, name: str) -> str:
+    return f"{category_id}|{name}"
 
-    if "marking_groups" not in source and "conj_count" not in source:
-        return True
-    groups = source.get("marking_groups") or []
-    if not groups:
-        return not source.get("required_markings")
-    meta = [
-        {"name": name, "category_id": group["category_id"], "category_type": group["category_type"]}
-        for group in groups
-        for name in group.get("names") or []
-    ]
-    held = set(held_markings or [])
-    flags = {item["name"]: item["name"] in held for item in meta}
-    return category_groups_satisfied(meta, flags)
+
+def disjunctive_holdings(meta: list[dict]) -> dict[str, list[str]]:
+    """Held markings of disjunctive categories, by category id."""
+    held: dict[str, list[str]] = {}
+    for item in meta:
+        if item["category_type"] == "DISJUNCTIVE":
+            held.setdefault(item["category_id"], []).append(item["name"])
+    return held
 
 
 def _required_marking_tokens(markings: list[str] | None) -> list[str]:
@@ -328,57 +343,70 @@ def _principal_marking_tokens(held_markings: list[str] | None) -> list[str]:
 def _rebac_object_type_filter(allowed_object_types: list[str]) -> dict[str, Any]:
     return {"terms": {"object_type": list(allowed_object_types)}}
 
-def _marking_filter(held_marking_tokens: list[str]) -> dict[str, Any]:
-    """Unmarked documents stay visible.
+def _marking_filter(held_marking_tokens: list[str], disjunctive_held: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """Same category rules as object reads, evaluated by OpenSearch.
 
-    Documents indexed with category groups (`conj_count` present) match
-    when every conjunctive marking is held. Disjunctive groups are checked
-    afterwards with the same evaluator as object reads. Older documents,
-    which have no `conj_count`, still require every marking token.
+    Unmarked documents stay visible. A marked document needs every
+    conjunctive marking, and for each disjunctive category it carries, one
+    held marking of that category: its categories must all be ones the
+    principal holds something in, and none of them may be one where the
+    document's markings and the principal's are disjoint.
     """
-    terms_set = {
-        "terms_set": {
-            "required_markings": {
-                "terms": held_marking_tokens,
-                "minimum_should_match_field": "required_marking_count",
-            }
+    held = disjunctive_held or {}
+    conjunctive = {
+        "bool": {
+            "should": [
+                {"term": {"conj_count": 0}},
+                {
+                    "terms_set": {
+                        "conj_markings": {
+                            "terms": held_marking_tokens,
+                            "minimum_should_match_field": "conj_count",
+                        }
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+    disjunctive = {
+        "bool": {
+            "should": [
+                {"term": {"disj_count": 0}},
+                {
+                    "bool": {
+                        "must": [
+                            {
+                                "terms_set": {
+                                    "disj_categories": {
+                                        "terms": sorted(held) or ["__none__"],
+                                        "minimum_should_match_field": "disj_count",
+                                    }
+                                }
+                            }
+                        ],
+                        "must_not": [
+                            {
+                                "bool": {
+                                    "must": [{"term": {"disj_categories": category}}],
+                                    "must_not": [
+                                        {"terms": {"disj_tokens": [_disjunctive_token(category, name) for name in names]}}
+                                    ],
+                                }
+                            }
+                            for category, names in sorted(held.items())
+                        ],
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
         }
     }
     return {
         "bool": {
             "should": [
                 {"bool": {"must_not": {"exists": {"field": "required_markings"}}}},
-                {
-                    "bool": {
-                        "must": [
-                            {"bool": {"must_not": {"exists": {"field": "conj_count"}}}},
-                            terms_set,
-                        ]
-                    }
-                },
-                {
-                    "bool": {
-                        "must": [
-                            {"exists": {"field": "conj_count"}},
-                            {
-                                "bool": {
-                                    "should": [
-                                        {"term": {"conj_count": 0}},
-                                        {
-                                            "terms_set": {
-                                                "conj_markings": {
-                                                    "terms": held_marking_tokens,
-                                                    "minimum_should_match_field": "conj_count",
-                                                }
-                                            }
-                                        },
-                                    ],
-                                    "minimum_should_match": 1,
-                                }
-                            },
-                        ]
-                    }
-                },
+                {"bool": {"must": [{"exists": {"field": "disj_count"}}, conjunctive, disjunctive]}},
             ],
             "minimum_should_match": 1,
         }

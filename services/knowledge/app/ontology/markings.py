@@ -21,6 +21,8 @@ from typing import Optional
 
 import asyncpg
 
+from .governance import ontology_write_lock
+
 DEFAULT_CATEGORY_NAME = "Default"
 
 
@@ -57,6 +59,14 @@ async def create_marking_category(
     if marking_type != "MANDATORY":
         raise ValueError(f"marking_type must be MANDATORY, got {marking_type!r}")
     cat_id = uuid.uuid4()
+    async with ontology_write_lock(pool, tenant_id):
+        await _insert_marking_category(
+            pool, cat_id, tenant_id, name, description, category_type, marking_type
+        )
+    return await get_marking_category(pool, tenant_id, str(cat_id))
+
+
+async def _insert_marking_category(pool, cat_id, tenant_id, name, description, category_type, marking_type) -> None:
     await pool.execute(
         """
         INSERT INTO marking_category (id, tenant_id, name, description, category_type, marking_type)
@@ -69,7 +79,6 @@ async def create_marking_category(
         category_type,
         marking_type,
     )
-    return await get_marking_category(pool, tenant_id, str(cat_id))
 
 
 async def get_marking_category(pool: asyncpg.Pool, tenant_id: str, category_ref: str) -> Optional[dict]:
@@ -130,6 +139,12 @@ async def create_marking(
         category_id = category["id"]
 
     marking_id = uuid.uuid4()
+    async with ontology_write_lock(pool, tenant_id):
+        await _insert_marking(pool, marking_id, tenant_id, name, description, category_id)
+    return await get_marking(pool, tenant_id, name)
+
+
+async def _insert_marking(pool, marking_id, tenant_id, name, description, category_id) -> None:
     await pool.execute(
         """
         INSERT INTO marking (id, tenant_id, name, description, category_id)
@@ -141,7 +156,6 @@ async def create_marking(
         description,
         category_id,
     )
-    return await get_marking(pool, tenant_id, name)
 
 
 async def get_marking(pool: asyncpg.Pool, tenant_id: str, marking_ref: str) -> Optional[dict]:

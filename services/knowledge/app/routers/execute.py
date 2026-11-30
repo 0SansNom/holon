@@ -339,6 +339,9 @@ async def unified_search(
             f"rebac_denied: {principal.urn} has no 'read' on any object_type",
         )
     held_markings = await core.held_marking_names(principal)
+    disjunctive_held = search.disjunctive_holdings(
+        await ontology.marking_authz_meta(core.pool, principal.tenant_id, held_markings)
+    )
 
     selectable_props: list[str] = []
     search_caps = {"allow_leading_wildcards": False, "allow_regex_queries": False}
@@ -395,6 +398,7 @@ async def unified_search(
         allow_regex=search_caps["allow_regex_queries"],
         allowed_object_types=allowed_object_types,
         held_markings=held_markings,
+        disjunctive_held=disjunctive_held,
     )
     # Anonymized query log: tenant + query text + result count only,
     # never the principal who asked. See query_log.py's module docstring.

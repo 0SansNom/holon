@@ -13,6 +13,7 @@ from holon_common import Classification, most_restrictive
 from . import definition_cache
 from .urns import local_name, object_type_urn, tenant_of, validate_definition_name
 from .governance import governed, ontology_write_lock
+from .properties import resolve_property_value
 from .lifecycle import (
     NON_DELETABLE_OBJECT_TYPE_STATUSES,
     normalize_deprecation_metadata,
@@ -76,11 +77,9 @@ def title_of(instance: dict, object_type: dict | None = None) -> str:
     keys.append("name")
     mapping = (object_type or {}).get("property_mapping") or {}
     for key in keys:
-        if key in instance and instance[key] is not None and instance[key] != "":
-            return str(instance[key])
-        col = mapping.get(key)
-        if col and col in instance and instance[col] is not None and instance[col] != "":
-            return str(instance[col])
+        value = resolve_property_value(instance, key, mapping)
+        if value not in (None, ""):
+            return str(value)
     return str(instance.get("__primaryKey") or instance.get("id") or "")
 
 

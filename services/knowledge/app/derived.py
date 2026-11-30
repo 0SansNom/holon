@@ -44,7 +44,11 @@ async def _compute_link_aggregate(
         next_frontier: list[tuple[str, dict]] = []
         for current_type, current_row in frontier:
             relation = core._find_relation_by_link_name(relation_types, current_type, link_name)
-            if relation is None or serving_store.PK_KEY not in current_row:
+            if relation is None:
+                # A declared hop that no longer exists is a missing value,
+                # not a count of zero.
+                return None
+            if serving_store.PK_KEY not in current_row:
                 continue
             result = await core._resolve_relation_neighbors(
                 relation, current_type, serving_store.instance_key(current_row), current_row, principal,
