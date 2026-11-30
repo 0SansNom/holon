@@ -52,8 +52,8 @@ async def list_projects(pool: asyncpg.Pool, tenant_id: str) -> list[dict]:
 async def create_tenant(pool: asyncpg.Pool, *, tenant_id: str, display_name: str) -> dict:
     await pool.execute(
         """
-        INSERT INTO tenant (tenant_id, display_name, status)
-        VALUES ($1, $2, 'active')
+        INSERT INTO tenant (tenant_id, display_name, status, admin_backfill_done)
+        VALUES ($1, $2, 'active', true)
         """,
         tenant_id,
         display_name,

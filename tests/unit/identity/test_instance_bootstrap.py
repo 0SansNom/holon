@@ -255,6 +255,45 @@ def test_backfill_skips_tenants_and_admins_it_cannot_copy():
     assert writes[0]["optional_subject_relation"] is None
 
 
+def test_backfill_does_not_restore_tenant_admin_on_the_next_boot():
+    from app.seed import _backfill_tenant_admins
+
+    ada = "hl:acme:global:user:ada"
+    writes: list[str] = []
+    done: set[str] = set()
+
+    def fetch(query, *_args):
+        if "admin_backfill_done = false" in query:
+            return [] if "acme" in done else [{"tenant_id": "acme"}]
+        if "FROM workspace" in query:
+            return [{"workspace_id": "main", "tenant_id": "acme"}]
+        return []
+
+    async def execute(sql, *args):
+        if "admin_backfill_done" in sql:
+            done.add(args[0])
+        return "UPDATE 1"
+
+    async def read(**kwargs):
+        if kwargs["resource_type"] == "tenant":
+            return []
+        return [{
+            "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(ada)}},
+        }]
+
+    pool = _pool(fetchrow=AsyncMock(return_value=None), fetch=fetch)
+    pool.execute = AsyncMock(side_effect=execute)
+    authz = _authz()
+    authz.read_relationships = read
+    authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs["subject_urn"]))
+
+    asyncio.run(_backfill_tenant_admins(pool, authz))
+    asyncio.run(_backfill_tenant_admins(pool, authz))
+
+    assert writes == [ada]
+    assert done == {"acme"}
+
+
 def test_empty_instance_requires_bootstrap_secret_in_every_env(monkeypatch):
     monkeypatch.delenv("HOLON_BOOTSTRAP_ADMIN_SECRET", raising=False)
 

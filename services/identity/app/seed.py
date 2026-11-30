@@ -189,7 +189,7 @@ async def _ensure_bootstrap_tenant_row(pool: asyncpg.Pool, tenant_id: str) -> No
     if existing is not None:
         return
     await pool.execute(
-        "INSERT INTO tenant (tenant_id, display_name, status) VALUES ($1, $2, 'active')",
+        "INSERT INTO tenant (tenant_id, display_name, status, admin_backfill_done) VALUES ($1, $2, 'active', true)",
         tenant_id,
         os.environ.get("HOLON_BOOTSTRAP_TENANT_DISPLAY_NAME", tenant_id),
     )
@@ -268,58 +268,66 @@ async def _grant_tenant_admin(authz, *, tenant_urn_value: str, subject_urn: str)
 
 
 async def _backfill_tenant_admins(pool: asyncpg.Pool, authz) -> None:
-    """Give tenant#admin to the admins of a tenant that has none yet.
+    """Copy first-workspace admins once, for tenants that predate tenant admin.
 
-    A group admin is stored as principal#member, so leaving the group
-    drops the right. A direct workspace admin is copied once; after that,
-    tenant admin is its own grant.
+    The marker is set after the tenant has been considered, including when it
+    already has an admin or has nothing to copy. Removing every tenant admin
+    afterwards stays removed. A group admin is stored as principal#member, so
+    leaving the group drops the right. A direct workspace admin is copied once.
     """
-    for tenant in await list_tenants(pool):
+    pending = await pool.fetch("SELECT tenant_id FROM tenant WHERE admin_backfill_done = false")
+    for tenant in pending:
         t_urn = tenant_urn(tenant["tenant_id"])
         existing = await authz.read_relationships(
             resource_type="tenant", resource_urn=t_urn, relation="admin",
         )
-        if existing:
-            continue
-        workspaces = await list_workspaces(pool, tenant["tenant_id"])
-        if not workspaces:
-            continue
-        w_urn = workspace_urn(tenant["tenant_id"], workspaces[0]["workspace_id"])
-        admins = await authz.read_relationships(
-            resource_type="workspace", resource_urn=w_urn, relation="admin",
+        if not existing:
+            workspaces = await list_workspaces(pool, tenant["tenant_id"])
+            if workspaces:
+                await _copy_workspace_admins(authz, tenant["tenant_id"], t_urn, workspaces[0]["workspace_id"])
+        await pool.execute(
+            "UPDATE tenant SET admin_backfill_done = true WHERE tenant_id = $1",
+            tenant["tenant_id"],
         )
-        for rel in admins:
-            subject = rel.get("subject") or {}
-            obj = subject.get("object") or {}
-            if obj.get("objectType") != "principal":
-                continue
-            object_id = obj.get("objectId") or ""
-            if not object_id:
-                continue
-            subject_urn = urn_from_spicedb_object_id(object_id)
-            # A group admin stays a userset. Removing a member drops tenant
-            # approve immediately. A direct workspace admin is copied once:
-            # tenant admin is then its own right, not the first workspace.
-            optional = subject.get("optionalRelation")
-            if optional not in (None, "member"):
-                continue
-            await authz.write_relationship(
-                resource_type="tenant",
-                resource_urn=t_urn,
-                relation="admin",
-                subject_urn=subject_urn,
-                optional_subject_relation=optional,
-            )
-            emit_audit(
-                category="identity",
-                action="identity.permission.granted",
-                outcome="success",
-                tenant_id=tenant["tenant_id"],
-                actor_urn="system:bootstrap",
-                actor_type="service_account",
-                resource_type="tenant",
-                resource_urn=t_urn,
-                permission="admin",
-                reason="backfill tenant admin from the first workspace",
-                extra={"subjectUrn": subject_urn, "subjectRelation": optional},
-            )
+
+
+async def _copy_workspace_admins(authz, tenant_id: str, t_urn: str, workspace_id: str) -> None:
+    w_urn = workspace_urn(tenant_id, workspace_id)
+    admins = await authz.read_relationships(
+        resource_type="workspace", resource_urn=w_urn, relation="admin",
+    )
+    for rel in admins:
+        subject = rel.get("subject") or {}
+        obj = subject.get("object") or {}
+        if obj.get("objectType") != "principal":
+            continue
+        object_id = obj.get("objectId") or ""
+        if not object_id:
+            continue
+        subject_urn = urn_from_spicedb_object_id(object_id)
+        # A group admin stays a userset. Removing a member drops tenant
+        # approve immediately. A direct workspace admin is copied once:
+        # tenant admin is then its own right, not the first workspace.
+        optional = subject.get("optionalRelation")
+        if optional not in (None, "member"):
+            continue
+        await authz.write_relationship(
+            resource_type="tenant",
+            resource_urn=t_urn,
+            relation="admin",
+            subject_urn=subject_urn,
+            optional_subject_relation=optional,
+        )
+        emit_audit(
+            category="identity",
+            action="identity.permission.granted",
+            outcome="success",
+            tenant_id=tenant_id,
+            actor_urn="system:bootstrap",
+            actor_type="service_account",
+            resource_type="tenant",
+            resource_urn=t_urn,
+            permission="admin",
+            reason="backfill tenant admin from the first workspace",
+            extra={"subjectUrn": subject_urn, "subjectRelation": optional},
+        )

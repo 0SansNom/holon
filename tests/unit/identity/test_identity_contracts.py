@@ -333,6 +333,9 @@ class _Db:
         compact = " ".join(sql.split())
         if compact.startswith("INSERT INTO tenant"):
             self.tenants[args[0]] = {"tenant_id": args[0], "display_name": args[1], "status": "active"}
+        elif "admin_backfill_done" in compact:
+            if args[0] in self.tenants:
+                self.tenants[args[0]]["admin_backfill_done"] = True
         elif compact.startswith("UPDATE tenant"):
             self.tenants[args[0]]["status"] = args[1]
         elif compact.startswith("INSERT INTO workspace"):
