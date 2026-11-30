@@ -42,6 +42,7 @@ from ..governance import (
     _authorize_bootstrap_governance,
     _authorize_principal_governance,
     _authorize_workspace_governance,
+    _delete_relationship_or_reraise,
 )
 
 
@@ -77,11 +78,11 @@ async def tenants_create(request: CreateTenantRequest, principal: Principal = De
         )
         if admins:
             raise HolonError.conflict('TenantAlreadyExists', f"tenant already exists: {request.tenant_id}")
-        await _grant_new_tenant(t_urn, principal.urn)
+        await _grant_new_tenant(request.tenant_id, t_urn, principal)
         return existing
     created = await create_tenant(deps.pool, tenant_id=request.tenant_id, display_name=request.display_name)
     try:
-        await _grant_new_tenant(t_urn, principal.urn)
+        await _grant_new_tenant(request.tenant_id, t_urn, principal)
     except Exception:
         await deps.pool.execute("DELETE FROM tenant WHERE tenant_id = $1", request.tenant_id)
         raise
@@ -198,13 +199,34 @@ async def workspaces_set_status(
     return updated  # type: ignore[return-value]
 
 
-async def _grant_new_tenant(tenant_urn_value: str, admin_urn: str) -> None:
-    await deps.authz.write_relationship(
-        resource_type="tenant", resource_urn=tenant_urn_value, relation="admin", subject_urn=admin_urn,
-    )
-    await deps.authz.write_relationship(
-        resource_type="tenant", resource_urn=tenant_urn_value, relation="member", subject_urn=admin_urn,
-    )
+async def _grant_new_tenant(tenant_id: str, tenant_urn_value: str, principal: Principal) -> None:
+    """Grant tenant admin and membership, with the permission event and audit.
+
+    A failure removes the relationships this call managed to write.
+    """
+    granted: list[str] = []
+    try:
+        for relation in ("admin", "member"):
+            await _apply_access_change(
+                granted=True,
+                target=principal,
+                resource_type="tenant",
+                resource_urn=tenant_urn_value,
+                relation=relation,
+                actor=principal,
+                tenant_id=tenant_id,
+                optional_subject_relation=None,
+            )
+            granted.append(relation)
+    except Exception:
+        for relation in granted:
+            await _delete_relationship_or_reraise(
+                resource_type="tenant",
+                resource_urn=tenant_urn_value,
+                relation=relation,
+                subject_urn=principal.urn,
+            )
+        raise
 
 
 

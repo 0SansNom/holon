@@ -175,11 +175,10 @@ def test_same_workspace_id_on_another_tenant_is_created_here():
     assert any("INSERT INTO workspace" in sql for sql in insert_sqls)
 
 
-def test_group_workspace_admin_expands_to_direct_tenant_admins():
+def test_group_workspace_admin_stays_a_tenant_admin_userset():
     from app.seed import _backfill_tenant_admins
 
     group = "hl:acme:global:group:finance"
-    member = "hl:acme:global:user:ada"
     writes: list[dict] = []
 
     def fetch(query, *_args):
@@ -199,9 +198,7 @@ def test_group_workspace_admin_expands_to_direct_tenant_admins():
                     "object": {"objectType": "principal", "objectId": spicedb_object_id(group)},
                 },
             }]
-        return [{
-            "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(member)}},
-        }]
+        return []
 
     pool = _pool(fetchrow=AsyncMock(return_value=None), fetch=fetch)
     authz = _authz()
@@ -214,7 +211,8 @@ def test_group_workspace_admin_expands_to_direct_tenant_admins():
         "resource_type": "tenant",
         "resource_urn": "hl:acme:global:tenant:acme",
         "relation": "admin",
-        "subject_urn": member,
+        "subject_urn": group,
+        "optional_subject_relation": "member",
     }]
 
 

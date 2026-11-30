@@ -13,6 +13,7 @@ import secrets
 import asyncpg
 
 from holon_common import build_urn
+from holon_common.audit import emit_audit
 from holon_common.spicedb_id import index_by_spicedb_object_id, urn_from_spicedb_object_id
 
 from .directory import (
@@ -269,8 +270,9 @@ async def _grant_tenant_admin(authz, *, tenant_urn_value: str, subject_urn: str)
 async def _backfill_tenant_admins(pool: asyncpg.Pool, authz) -> None:
     """Give tenant#admin to the admins of a tenant that has none yet.
 
-    Principal governance used to mean "approve on the first workspace".
-    Tenants created before that right existed keep the same people.
+    A group admin is stored as principal#member, so leaving the group
+    drops the right. A direct workspace admin is copied once; after that,
+    tenant admin is its own grant.
     """
     for tenant in await list_tenants(pool):
         t_urn = tenant_urn(tenant["tenant_id"])
@@ -295,25 +297,29 @@ async def _backfill_tenant_admins(pool: asyncpg.Pool, authz) -> None:
             if not object_id:
                 continue
             subject_urn = urn_from_spicedb_object_id(object_id)
-            if subject.get("optionalRelation") == "member":
-                # tenant#admin is a direct principal. A group admin expands to its members.
-                members = await authz.read_relationships(
-                    resource_type="principal", resource_urn=subject_urn, relation="member",
-                )
-                for member in members:
-                    member_subject = member.get("subject") or {}
-                    if member_subject.get("optionalRelation"):
-                        continue
-                    member_obj = member_subject.get("object") or {}
-                    if member_obj.get("objectType") != "principal":
-                        continue
-                    member_id = member_obj.get("objectId") or ""
-                    if not member_id:
-                        continue
-                    await _grant_tenant_admin(
-                        authz,
-                        tenant_urn_value=t_urn,
-                        subject_urn=urn_from_spicedb_object_id(member_id),
-                    )
+            # A group admin stays a userset. Removing a member drops tenant
+            # approve immediately. A direct workspace admin is copied once:
+            # tenant admin is then its own right, not the first workspace.
+            optional = subject.get("optionalRelation")
+            if optional not in (None, "member"):
                 continue
-            await _grant_tenant_admin(authz, tenant_urn_value=t_urn, subject_urn=subject_urn)
+            await authz.write_relationship(
+                resource_type="tenant",
+                resource_urn=t_urn,
+                relation="admin",
+                subject_urn=subject_urn,
+                optional_subject_relation=optional,
+            )
+            emit_audit(
+                category="identity",
+                action="identity.permission.granted",
+                outcome="success",
+                tenant_id=tenant["tenant_id"],
+                actor_urn="system:bootstrap",
+                actor_type="service_account",
+                resource_type="tenant",
+                resource_urn=t_urn,
+                permission="admin",
+                reason="backfill tenant admin from the first workspace",
+                extra={"subjectUrn": subject_urn, "subjectRelation": optional},
+            )

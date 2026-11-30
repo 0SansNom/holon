@@ -7,7 +7,7 @@ definition principal {
 
 definition tenant {
     relation member: principal
-    relation admin: principal
+    relation admin: principal | principal#member
 
     permission approve = admin
 }
