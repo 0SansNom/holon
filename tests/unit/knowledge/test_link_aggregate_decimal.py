@@ -69,3 +69,61 @@ def test_aggregate_fk_children_groups_once() -> None:
         assert "ANY" in sql
 
     asyncio.run(scenario())
+
+
+def test_a_two_hop_aggregate_resolves_each_hop_once_for_the_page(monkeypatch) -> None:
+    from app import core, derived
+
+    relations = [
+        {"name": "Order.customer", "source_object_type_urn": "hl:acme:main:object-type:Order",
+         "target_object_type_urn": "hl:acme:main:object-type:Customer", "target_property": "orders"},
+        {"name": "Line.order", "source_object_type_urn": "hl:acme:main:object-type:Line",
+         "target_object_type_urn": "hl:acme:main:object-type:Order", "target_property": "lines"},
+    ]
+    graph = {
+        ("Customer", "c1"): [{"__primaryKey": "o1"}, {"__primaryKey": "o2"}],
+        ("Customer", "c2"): [{"__primaryKey": "o3"}],
+        ("Order", "o1"): [{"__primaryKey": "l1", "amount": "1.5"}, {"__primaryKey": "l2", "amount": "2"}],
+        ("Order", "o2"): [{"__primaryKey": "l3", "amount": "0.5"}],
+        ("Order", "o3"): [],
+    }
+    calls: list[tuple[str, list[str]]] = []
+
+    async def many(relation, current_type, rows, principal, **_kwargs):
+        ids = [row["__primaryKey"] for row in rows]
+        calls.append((current_type, ids))
+        neighbor = "Order" if current_type == "Customer" else "Line"
+        return neighbor, {i: graph.get((current_type, i), []) for i in ids}
+
+    async def type_handle(name, tenant_id):
+        return {"urn": f"hl:acme:main:object-type:{name}"}
+
+    async def get_object_type(pool, urn):
+        return {"property_mapping": {"amount": "amount"}}
+
+    monkeypatch.setattr(core, "_resolve_relation_neighbors_many", many)
+    monkeypatch.setattr(core, "_type_handle", type_handle)
+    monkeypatch.setattr(core.ontology, "get_object_type", get_object_type)
+    rule = {"kind": "link_aggregate", "path": ["orders", "lines"], "aggregate": "sum", "property": "amount"}
+    rows = [{"__primaryKey": "c1"}, {"__primaryKey": "c2"}, {"id": "no-key"}]
+    result = asyncio.run(derived._compute_link_aggregate(
+        rule, "Customer", rows, types.SimpleNamespace(tenant_id="acme"),
+        relation_types=relations, authorized_types={"Customer"}, property_mapping_cache={},
+        neighbor_property_mapping_cache={},
+    ))
+    assert result == {"c1": Decimal("4.0")}
+    assert calls == [("Customer", ["c1", "c2"]), ("Order", ["o1", "o2", "o3"])]
+
+    count = asyncio.run(derived._compute_link_aggregate(
+        {**rule, "aggregate": "count"}, "Customer", rows, types.SimpleNamespace(tenant_id="acme"),
+        relation_types=relations, authorized_types={"Customer"}, property_mapping_cache={},
+        neighbor_property_mapping_cache={},
+    ))
+    assert count == {"c1": 3, "c2": 0}
+
+    broken = asyncio.run(derived._compute_link_aggregate(
+        {**rule, "path": ["orders", "gone"]}, "Customer", rows, types.SimpleNamespace(tenant_id="acme"),
+        relation_types=relations, authorized_types={"Customer"}, property_mapping_cache={},
+        neighbor_property_mapping_cache={},
+    ))
+    assert broken == {}

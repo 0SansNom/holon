@@ -157,3 +157,28 @@ async def list_neighbor_ids(
         current,
     )
     return [row["source_id"] for row in rows]
+
+
+async def list_neighbor_pairs(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    relation_urn: str,
+    current_ids: list,
+    as_source: bool,
+) -> list[tuple[str, str]]:
+    """`(source_id, target_id)` pairs touching any of `current_ids` on one side."""
+    wanted = sorted({str(i) for i in current_ids})
+    if not wanted:
+        return []
+    side = "source_id" if as_source else "target_id"
+    rows = await pool.fetch(
+        f"""
+        SELECT source_id, target_id FROM relation_link
+        WHERE tenant_id = $1 AND relation_urn = $2 AND {side} = ANY($3::text[])
+        """,
+        tenant_id,
+        relation_urn,
+        wanted,
+    )
+    return [(row["source_id"], row["target_id"]) for row in rows]

@@ -5,18 +5,29 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel
 
 from holon_common import HolonError, Principal
 
 from ... import ontology
-from ... import core
+from ... import core, writeback_targets
 from ._auth import (
     _authorize_ontology_governance,
 )
 
 router = APIRouter()
+
+
+async def _check_writeback(request: "ActionTypeRequest", authorization: Optional[str]) -> None:
+    try:
+        await writeback_targets.check_writeback_target(
+            request.writeback_dataset, request.edits, writeback_targets.bearer_token(authorization)
+        )
+    except ValueError as exc:
+        raise HolonError.invalid_argument('ActionTypeValidationFailed', str(exc)) from exc
+    except ConnectionError as exc:
+        raise HolonError.unavailable('ConnectivityUnavailable', str(exc)) from exc
 logger = logging.getLogger("knowledge.ontology_admin")
 
 
@@ -43,7 +54,10 @@ class ActionTypeRequest(BaseModel):
 
 
 @router.post("/action-types", status_code=201)
-async def create_action_type(request: ActionTypeRequest, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
+async def create_action_type(
+    request: ActionTypeRequest, principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace), authorization: Optional[str] = Header(None),
+) -> dict:
     """Registering an Action Type is ontology governance, same tier as
     an Interface or a Value Type — the workspace's own `approve`
     permission. The no-code counterpart to writing a Python
@@ -56,6 +70,7 @@ async def create_action_type(request: ActionTypeRequest, principal: Principal = 
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_action_type(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('ActionTypeAlreadyExists', f"action type already exists: {request.name}")
+    await _check_writeback(request, authorization)
     try:
         return await ontology.create_action_type(
             core.pool,
@@ -176,7 +191,8 @@ async def get_action_type_observability(
 
 @router.put("/action-types/{name}")
 async def update_action_type(
-    name: str, request: ActionTypeRequest, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
+    name: str, request: ActionTypeRequest, principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace), authorization: Optional[str] = Header(None),
 ) -> dict:
     """`create_action_type`'s SQL is already `ON CONFLICT (tenant_id,
     name) DO UPDATE` — this endpoint is a full-replace edit (matches the
@@ -187,6 +203,7 @@ async def update_action_type(
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_action_type(core.pool, principal.tenant_id, name) is None:
         raise HolonError.not_found('ActionTypeNotFound', f"unknown action type: {name}")
+    await _check_writeback(request, authorization)
     try:
         return await ontology.create_action_type(
             core.pool,

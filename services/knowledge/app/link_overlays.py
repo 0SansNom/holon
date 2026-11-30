@@ -96,6 +96,31 @@ async def list_overlays_for_instance(
     return [dict(r) for r in rows]
 
 
+async def list_overlays_for_instances(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    relation_urn: str,
+    current_ids: list,
+    as_source: bool,
+) -> list[dict]:
+    wanted = sorted({str(i) for i in current_ids})
+    if not wanted:
+        return []
+    side = "source_id" if as_source else "target_id"
+    rows = await pool.fetch(
+        f"""
+        SELECT source_id, target_id, op, mid_id
+        FROM relation_link_overlay
+        WHERE tenant_id = $1 AND relation_urn = $2 AND {side} = ANY($3::text[])
+        """,
+        tenant_id,
+        relation_urn,
+        wanted,
+    )
+    return [dict(r) for r in rows]
+
+
 def overlays_absorbed_by_pairs(
     overlays: list[dict], iceberg_pairs: set[tuple[str, str]]
 ) -> list[tuple[str, str]]:

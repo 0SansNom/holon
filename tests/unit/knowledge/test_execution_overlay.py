@@ -127,3 +127,39 @@ def test_replay_compares_rows_regardless_of_order(execution) -> None:
     assert execution._same_result(rows, list(reversed(rows)))
     assert not execution._same_result(rows, rows[:1])
     assert execution._same_result({"count": 2}, {"count": 2})
+
+
+def test_the_engine_version_follows_the_result_code_not_its_comments(execution, monkeypatch, tmp_path) -> None:
+    import shutil
+
+    for name in ("execution.py", "resolver.py"):
+        shutil.copy(Path(execution.__file__).parent / name, tmp_path / name)
+    monkeypatch.setattr(execution, "__file__", str(tmp_path / "execution.py"))
+
+    def version() -> str:
+        execution.engine_version.cache_clear()
+        return execution.engine_version()
+
+    original = version()
+    source = (tmp_path / "execution.py").read_text()
+    commented = source.replace(
+        '    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL"',
+        '    # a comment does not change a result\n    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL"',
+    )
+    assert commented != source
+    (tmp_path / "execution.py").write_text(commented)
+    assert version() == original
+
+    (tmp_path / "execution.py").write_text(source.replace("? ORDER BY ALL", "?"))
+    changed = version()
+    assert changed != original
+
+    hashed = execution._compute_plan_hash(object_type_urn="u", operation="filter")
+    (tmp_path / "execution.py").write_text(source)
+    version()
+    assert execution._compute_plan_hash(object_type_urn="u", operation="filter") != hashed
+
+    (tmp_path / "execution.py").write_text(source.replace("def _scan(", "def _scan_renamed("))
+    with pytest.raises(RuntimeError, match="_scan"):
+        version()
+    execution.engine_version.cache_clear()

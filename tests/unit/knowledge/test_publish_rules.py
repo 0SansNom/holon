@@ -712,3 +712,24 @@ def test_publishing_validate_reexports_the_checkers():
     assert publishing_validate._validate_property_formats is formats._validate_property_formats
     assert publishing_validate._validate_derived_properties is derived._validate_derived_properties
     assert callable(publishing_validate._validate_implements)
+
+
+def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
+    from app.ontology import publishing
+
+    calls = []
+
+    async def validate_project_scope(**kwargs):
+        calls.append(kwargs["project_urn"])
+
+    monkeypatch.setattr(publishing, "_validate_project_scope", validate_project_scope)
+    project = "hl:acme:global:project:analytics"
+    common = dict(
+        draft={"property_mapping": {"id": "id"}, "primary_key": "id"}, current=None, object_type_name="Thing",
+        implements=[], derived_properties={}, project_urn=project, markings=[], property_formats={},
+        conditional_formats={}, property_types={}, identity_url="http://identity", identity_token="t",
+    )
+    asyncio.run(publishing._run_publish_validations(None, checked_project_urn=project, **common))
+    assert calls == []
+    asyncio.run(publishing._run_publish_validations(None, checked_project_urn=None, **common))
+    assert calls == [project]

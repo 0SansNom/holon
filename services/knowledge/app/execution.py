@@ -14,9 +14,12 @@ the same one.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
 import hashlib
 import json
+from pathlib import Path
 from typing import Optional
 
 import asyncpg
@@ -32,9 +35,50 @@ _VALID_OPERATIONS = ("filter", "count", "group_by", "join")
 _VALID_AGGREGATE_FUNCTIONS = ("count", "sum", "avg", "min", "max")
 
 
+# The functions whose code decides what a plan returns. Their syntax tree
+# (not comments, docstrings or layout) and the DuckDB/pyarrow versions make
+# up the engine version in every plan hash, so a change to how a result is
+# computed never serves a result cached by the previous engine.
+_RESULT_FUNCTIONS = {
+    "execution.py": (
+        "build_overlay", "build_link_overlay", "_with_rows", "_apply_overlay", "_cast_like",
+        "_apply_link_overlay", "_scan", "_execute_duckdb_operation", "_execute_duckdb_join",
+        "_execute_duckdb_bridged_join", "_overlay_adapter_rows",
+    ),
+    "resolver.py": ("scan_at",),
+}
+
+
+def _without_docstring(node: ast.AST) -> ast.AST:
+    body = getattr(node, "body", None)
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        node.body = body[1:] or [ast.Pass()]
+    return node
+
+
+@functools.lru_cache(maxsize=1)
+def engine_version() -> str:
+    digest = hashlib.sha256(f"duckdb={duckdb.__version__};pyarrow={pa.__version__}".encode())
+    here = Path(__file__).resolve().parent
+    for filename, names in sorted(_RESULT_FUNCTIONS.items()):
+        tree = ast.parse((here / filename).read_text())
+        found = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names
+        }
+        missing = set(names) - set(found)
+        if missing:
+            raise RuntimeError(f"engine version: {filename} no longer defines {sorted(missing)}")
+        for name in names:
+            digest.update(ast.dump(_without_docstring(found[name])).encode())
+    return digest.hexdigest()[:16]
+
+
 def _compute_plan_hash(*, object_type_urn: str, operation: str, **operation_fields) -> str:
     canonical = json.dumps(
-        {"object_type_urn": object_type_urn, "operation": operation, **operation_fields}, sort_keys=True, default=str
+        {"engine": engine_version(), "object_type_urn": object_type_urn, "operation": operation, **operation_fields},
+        sort_keys=True, default=str,
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
 

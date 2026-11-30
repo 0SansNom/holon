@@ -60,24 +60,11 @@ def _struct_field_text_fragments(
     shared_property_types: dict | None = None,
 ) -> list[str]:
     """Leaf values from searchable struct properties (search by struct values)."""
-    fragments: list[str] = []
-    for prop_name, column in property_mapping.items():
-        rule = (property_types or {}).get(prop_name) or {}
-        if rule.get("kind") != "struct":
-            continue
-        if not _is_property_searchable(prop_name, property_types, shared_property_types):
-            continue
-        container = _struct_container_from_row(row, column, rule)
-        if not container:
-            continue
-        for field_name, field_rule in (rule.get("properties") or {}).items():
-            if not isinstance(field_rule, dict):
-                continue
-            value = container.get(field_name)
-            if value is None:
-                continue
-            fragments.append(str(value))
-    return fragments
+    return [
+        fragment
+        for prop_name, column in property_mapping.items()
+        for fragment in _struct_fragments_for_property(row, prop_name, column, property_types, shared_property_types)
+    ]
 
 def _ontology_alias_terms(
     property_mapping: dict,

@@ -25,44 +25,72 @@ def _link_aggregate_path(rule: dict) -> list[str]:
 
 
 async def _compute_link_aggregate(
-    rule: dict, object_type_name: str, row: dict, principal: Principal,
+    rule: dict, object_type_name: str, rows: list[dict], principal: Principal,
     *, relation_types: list[dict], authorized_types: set[str], property_mapping_cache: dict[str, dict],
     neighbor_property_mapping_cache: dict[str, dict],
-) -> Optional[Any]:
-    """A reducer over a 1–3 hop RelationType path:
-    `count`/`sum`/`avg`/`min`/`max`/`collect_list`/`collect_set`.
-    Reuses `_resolve_relation_neighbors` per hop — no separate fetch
-    path. Returns `None` (property skipped) if the path, neighbor type,
-    or aggregated property can't be resolved.
+) -> dict[str, Any]:
+    """A reducer over a 1–3 hop RelationType path for a whole page:
+    `count`/`sum`/`avg`/`min`/`max`/`collect_list`/`collect_set`, by row id.
+
+    Each hop resolves the neighbors of every instance on the frontier in one
+    read (`_resolve_relation_neighbors_many`). A row is left out (property
+    skipped) when the path, neighbor type, or aggregated property can't be
+    resolved.
     """
     path = _link_aggregate_path(rule)
-    if not path or len(path) > _MAX_LINK_AGGREGATE_HOPS or serving_store.PK_KEY not in row:
-        return None
+    roots = [row for row in rows if serving_store.PK_KEY in row]
+    if not path or len(path) > _MAX_LINK_AGGREGATE_HOPS or not roots:
+        return {}
 
-    frontier: list[tuple[str, dict]] = [(object_type_name, row)]
+    frontier: list[tuple[str, str, dict]] = [
+        (serving_store.instance_key(row), object_type_name, row) for row in roots
+    ]
     for link_name in path:
-        next_frontier: list[tuple[str, dict]] = []
-        for current_type, current_row in frontier:
+        by_type: dict[str, list[tuple[str, dict]]] = {}
+        for root, current_type, current_row in frontier:
+            if serving_store.PK_KEY in current_row:
+                by_type.setdefault(current_type, []).append((root, current_row))
+        next_frontier: list[tuple[str, str, dict]] = []
+        for current_type, entries in by_type.items():
             relation = core._find_relation_by_link_name(relation_types, current_type, link_name)
             if relation is None:
                 # A declared hop that no longer exists is a missing value,
                 # not a count of zero.
-                return None
-            if serving_store.PK_KEY not in current_row:
-                continue
-            result = await core._resolve_relation_neighbors(
-                relation, current_type, serving_store.instance_key(current_row), current_row, principal,
+                return {}
+            distinct = {serving_store.instance_key(row): row for _root, row in entries}
+            result = await core._resolve_relation_neighbors_many(
+                relation, current_type, list(distinct.values()), principal,
                 authorized_types=authorized_types, property_mapping_cache=property_mapping_cache,
             )
             if result is None:
                 continue
-            neighbor_type, neighbor_rows, _direction = result
-            for neighbor_row in neighbor_rows:
-                next_frontier.append((neighbor_type, neighbor_row))
+            neighbor_type, neighbors = result
+            for root, current_row in entries:
+                for neighbor_row in neighbors.get(serving_store.instance_key(current_row), []):
+                    next_frontier.append((root, neighbor_type, neighbor_row))
         frontier = next_frontier
-        if not frontier:
-            break
 
+    reached: dict[str, list[tuple[str, dict]]] = {serving_store.instance_key(row): [] for row in roots}
+    for root, neighbor_type, neighbor_row in frontier:
+        reached[root].append((neighbor_type, neighbor_row))
+    out: dict[str, Any] = {}
+    for root, neighbors in reached.items():
+        try:
+            value = await _aggregate_neighbors(
+                rule, neighbors, principal, neighbor_property_mapping_cache=neighbor_property_mapping_cache,
+            )
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            _skip_derived_property(rule.get("property") or "link_aggregate", exc)
+            value = _AGGREGATE_FAILED
+        if value is not None:
+            out[root] = value
+    return out
+
+
+async def _aggregate_neighbors(
+    rule: dict, frontier: list[tuple[str, dict]], principal: Principal,
+    *, neighbor_property_mapping_cache: dict[str, dict],
+) -> Optional[Any]:
     neighbor_rows = [neighbor_row for _type, neighbor_row in frontier]
     aggregate = rule.get("aggregate")
     if aggregate == "count":
@@ -405,6 +433,24 @@ async def _apply_derived_properties(object_type_urn: str, rows: list[dict], prin
         property_mapping_cache=property_mapping_cache,
     )
 
+    # Through core: replacing core._compute_link_aggregate replaces what
+    # runs for the page.
+    link_values: dict[str, Any] = {}
+    for property_name, rule in link_aggregate_entries.items():
+        if property_name in precomputed:
+            link_values[property_name] = precomputed[property_name]
+            continue
+        try:
+            link_values[property_name] = await core._compute_link_aggregate(
+                rule, object_type_name, rows, principal,
+                relation_types=relation_types, authorized_types=authorized_types,
+                property_mapping_cache=property_mapping_cache,
+                neighbor_property_mapping_cache=neighbor_property_mapping_cache,
+            )
+        except Exception as exc:
+            _skip_derived_property(property_name, exc)
+            link_values[property_name] = _AGGREGATE_FAILED
+
     function_outcomes = await _call_functions(
         resolved, rows, property_mapping, tenant_id=ontology.tenant_of(object_type_urn)
     )
@@ -424,28 +470,15 @@ async def _apply_derived_properties(object_type_urn: str, rows: list[dict], prin
             output = outcome["ok"]
             if isinstance(output, dict) and property_name in output:
                 row[property_name] = output[property_name]
-        # Through core: replacing core._compute_link_aggregate or
-        # core._compute_struct_reducer replaces what runs for the row.
-        for property_name, rule in link_aggregate_entries.items():
-            if property_name in precomputed:
-                value = precomputed[property_name].get(str(row.get(serving_store.PK_KEY)))
-                if value is _AGGREGATE_FAILED:
-                    failed.append(property_name)
-                elif value is not None:
-                    row[property_name] = value
-                continue
-            try:
-                value = await core._compute_link_aggregate(
-                    rule, object_type_name, row, principal,
-                    relation_types=relation_types, authorized_types=authorized_types,
-                    property_mapping_cache=property_mapping_cache,
-                    neighbor_property_mapping_cache=neighbor_property_mapping_cache,
-                )
-            except Exception as exc:
-                _skip_derived_property(property_name, exc)
+        for property_name in link_aggregate_entries:
+            values = link_values.get(property_name)
+            if values is _AGGREGATE_FAILED:
                 failed.append(property_name)
                 continue
-            if value is not None:
+            value = values.get(str(row.get(serving_store.PK_KEY)))
+            if value is _AGGREGATE_FAILED:
+                failed.append(property_name)
+            elif value is not None:
                 row[property_name] = value
         for property_name, rule in struct_reducer_entries.items():
             try:

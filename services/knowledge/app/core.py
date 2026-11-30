@@ -50,6 +50,7 @@ from .reads import (
     _resolve_object_backed_neighbors as _resolve_object_backed_neighbors,
     _resolve_one as _resolve_one,
     _resolve_relation_neighbors as _resolve_relation_neighbors,
+    _resolve_relation_neighbors_many as _resolve_relation_neighbors_many,
     instance_not_found as instance_not_found,
 )
 

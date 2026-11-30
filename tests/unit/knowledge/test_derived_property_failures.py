@@ -192,10 +192,10 @@ def test_one_failure_of_each_kind_leaves_the_rest_of_the_row(core, monkeypatch, 
     assert "itemTotal" not in row
     assert row["_failedDerivedFields"] == ["score", "reviewCount", "itemTotal"]
     errors = [record for record in caplog.records if record.name == "knowledge"]
-    assert [record.message for record in errors] == [
-        "derived property 'score' failed, skipping it for this row",
-        "derived property 'reviewCount' failed, skipping it for this row",
+    assert sorted(record.message for record in errors) == [
         "derived property 'itemTotal' failed, skipping it for this row",
+        "derived property 'reviewCount' failed, skipping it for this row",
+        "derived property 'score' failed, skipping it for this row",
     ]
     assert all(record.exc_info is not None and record.exc_info[0] is RuntimeError for record in errors)
 

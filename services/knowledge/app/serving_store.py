@@ -417,6 +417,40 @@ async def list_instances(
     return [_with_freshness(json.loads(row["data"]), row["materialized_at"]) for row in rows]
 
 
+async def list_instances_by_values(
+    pool: asyncpg.Pool,
+    object_type: str,
+    tenant_id: str,
+    *,
+    column: str,
+    values: list,
+    edit_property: Optional[str] = None,
+) -> list[dict]:
+    """Instances whose `column` is one of `values`, compared as text, with an
+    Action edit of `edit_property` taking the stored value's place: one query
+    for the children of a whole page of parents."""
+    wanted = sorted({str(v) for v in values if v is not None})
+    if not wanted:
+        return []
+    rows = await pool.fetch(
+        """
+        SELECT oi.data, oi.materialized_at FROM object_instance oi
+        LEFT JOIN object_instance_edit fe
+          ON fe.tenant_id = oi.tenant_id AND fe.object_type = oi.object_type
+         AND fe.instance_id = oi.instance_id AND fe.property_name = $5
+        WHERE oi.object_type = $1 AND oi.tenant_id = $2
+          AND CASE WHEN fe.instance_id IS NOT NULL THEN fe.property_value #>> '{}' ELSE oi.data->>$3 END = ANY($4::text[])
+          AND NOT EXISTS (
+            SELECT 1 FROM object_instance_tombstone t
+            WHERE t.tenant_id = oi.tenant_id AND t.object_type = oi.object_type AND t.instance_id = oi.instance_id
+          )
+        ORDER BY oi.sort_key
+        """,
+        object_type, tenant_id, column, wanted, edit_property,
+    )
+    return [_with_freshness(json.loads(row["data"]), row["materialized_at"]) for row in rows]
+
+
 _NUMERIC_TEXT = r"^-?[0-9]+(\.[0-9]+)?$"
 
 

@@ -247,6 +247,174 @@ async def _resolve_object_backed_neighbors(
     return neighbor_type, attached, "toward_many"
 
 
+async def _grouped_visible(
+    object_type: str, object_type_urn: str, tenant_id: str, rows: list[dict], principal: Principal,
+    group_of,
+) -> dict[str, list[dict]]:
+    """Edits, markings and masking applied to `rows`, grouped by `group_of`
+    taken before masking: a masked link column still links."""
+    rows = await _with_edits(object_type, tenant_id, rows)
+    rows = await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, rows)
+    if not rows:
+        return {}
+    groups = {instance_key(row): group_of(row) for row in rows}
+    masked = await core._mask_and_derive(object_type_urn, principal, rows)
+    out: dict[str, list[dict]] = {}
+    for row in masked:
+        for group in groups.get(instance_key(row)) or []:
+            out.setdefault(group, []).append(row)
+    return out
+
+
+async def _readable_handle(neighbor_type: str, principal: Principal, authorized_types: set[str]) -> Optional[dict]:
+    handle = await core._type_handle(neighbor_type, principal.tenant_id)
+    if handle is None:
+        return None
+    if neighbor_type not in authorized_types:
+        if not await core._is_authorized_read(principal, handle["urn"]):
+            return None
+        authorized_types.add(neighbor_type)
+    return handle
+
+
+async def _neighbors_by_ids(
+    neighbor_type: str, handle: dict, wanted: dict[str, list[str]], principal: Principal,
+) -> dict[str, list[dict]]:
+    """`wanted` maps each current id to neighbor ids; one read for all of them."""
+    ids = sorted({nid for nids in wanted.values() for nid in nids})
+    rows = await _resolve_many_by_ids(
+        neighbor_type, principal.tenant_id, ids, principal=principal, object_type_urn=handle["urn"]
+    )
+    by_id = {instance_key(row): row for row in rows}
+    return {
+        current: [by_id[nid] for nid in nids if nid in by_id]
+        for current, nids in wanted.items()
+    }
+
+
+async def _resolve_relation_neighbors_many(
+    relation: dict, current_type: str, current_rows: list[dict], principal: Principal,
+    *, authorized_types: set[str], property_mapping_cache: dict[str, dict],
+) -> Optional[tuple[str, dict[str, list[dict]]]]:
+    """`_resolve_relation_neighbors` for a whole page: one read per hop
+    instead of one per instance. Returns the neighbor type and each current
+    instance's neighbors, by its instance id."""
+    from . import link_overlays, relation_links
+
+    source_name = relation["source_object_type_urn"].rsplit(":", 1)[-1]
+    target_name = relation["target_object_type_urn"].rsplit(":", 1)[-1]
+    if current_type not in (source_name, target_name):
+        return None
+    current_ids = [instance_key(row) for row in current_rows]
+    storage = relation.get("storage_kind") or "foreign_key"
+    tenant_id = principal.tenant_id
+
+    if storage == "join_dataset":
+        if not relation.get("join_dataset_urn") or not relation.get("join_source_column") or not relation.get("join_target_column"):
+            return None
+        as_source = current_type == source_name
+        neighbor_type = target_name if as_source else source_name
+        from . import catalog
+
+        await catalog.ensure_join_links_materialized(core.pool, relation, core.iceberg_kwargs(tenant_id))
+        base_pairs, overlays = await asyncio.gather(
+            relation_links.list_neighbor_pairs(
+                core.pool, tenant_id=tenant_id, relation_urn=relation["urn"], current_ids=current_ids, as_source=as_source,
+            ),
+            link_overlays.list_overlays_for_instances(
+                core.pool, tenant_id=tenant_id, relation_urn=relation["urn"], current_ids=current_ids, as_source=as_source,
+            ),
+        )
+        wanted: dict[str, list[str]] = {current: [] for current in current_ids}
+        for s, t in link_overlays.merge_pair_set(base_pairs, overlays):
+            current, neighbor = (s, t) if as_source else (t, s)
+            if current in wanted:
+                wanted[current].append(neighbor)
+        handle = await _readable_handle(neighbor_type, principal, authorized_types)
+        if handle is None:
+            return None
+        return neighbor_type, await _neighbors_by_ids(neighbor_type, handle, wanted, principal)
+
+    if storage == "object_backed":
+        mid_urn = relation.get("mid_object_type_urn")
+        mid_src_prop = relation.get("mid_source_property")
+        mid_tgt_prop = relation.get("mid_target_property")
+        if not mid_urn or not mid_src_prop or not mid_tgt_prop:
+            return None
+        mid_name = mid_urn.rsplit(":", 1)[-1]
+        mid_def = await ontology.get_object_type(core.pool, mid_urn)
+        if mid_def is None:
+            return None
+        mid_mapping = mid_def["property_mapping"]
+        property_mapping_cache[mid_urn] = mid_mapping
+        src_col = mid_mapping.get(mid_src_prop)
+        tgt_col = mid_mapping.get(mid_tgt_prop)
+        if not src_col or not tgt_col:
+            return None
+        mid_handle = await _readable_handle(mid_name, principal, authorized_types)
+        if mid_handle is None:
+            return None
+        filter_is_source = current_type == source_name
+        filter_col, filter_prop, project_col = (
+            (src_col, mid_src_prop, tgt_col) if filter_is_source else (tgt_col, mid_tgt_prop, src_col)
+        )
+        neighbor_type = target_name if filter_is_source else source_name
+        stored = await serving_store.list_instances_by_values(
+            core.pool, mid_name, tenant_id, column=filter_col, values=current_ids, edit_property=filter_prop,
+        )
+        mids = await _grouped_visible(
+            mid_name, mid_handle["urn"], tenant_id, stored, principal,
+            lambda row: [str(row.get(filter_col))],
+        )
+        overlays = await link_overlays.list_overlays_for_instances(
+            core.pool, tenant_id=tenant_id, relation_urn=relation["urn"], current_ids=current_ids,
+            as_source=filter_is_source,
+        )
+        wanted = {}
+        for current in current_ids:
+            rows = link_overlays.filter_deleted_mids(mids.get(current, []), overlays, src_col=src_col, tgt_col=tgt_col)
+            rows = rows + link_overlays.overlay_mid_rows(
+                overlays, src_col=src_col, tgt_col=tgt_col, current_id=current, filter_is_source=filter_is_source,
+            )
+            wanted[current] = [str(r.get(project_col)) for r in rows if r.get(project_col) is not None]
+        handle = await _readable_handle(neighbor_type, principal, authorized_types)
+        if handle is None:
+            return None
+        return neighbor_type, await _neighbors_by_ids(neighbor_type, handle, wanted, principal)
+
+    mapping = property_mapping_cache.get(relation["source_object_type_urn"])
+    if mapping is None:
+        source_definition = await ontology.get_object_type(core.pool, relation["source_object_type_urn"])
+        if source_definition is None:
+            return None
+        mapping = source_definition["property_mapping"]
+        property_mapping_cache[relation["source_object_type_urn"]] = mapping
+    col = mapping.get(relation["source_property"])
+    if col is None:
+        return None
+
+    if current_type == source_name:
+        handle = await _readable_handle(target_name, principal, authorized_types)
+        if handle is None:
+            return None
+        wanted = {
+            instance_key(row): ([str(row[col])] if row.get(col) is not None else [])
+            for row in current_rows
+        }
+        return target_name, await _neighbors_by_ids(target_name, handle, wanted, principal)
+
+    handle = await _readable_handle(source_name, principal, authorized_types)
+    if handle is None:
+        return None
+    stored = await serving_store.list_instances_by_values(
+        core.pool, source_name, tenant_id, column=col, values=current_ids, edit_property=relation["source_property"],
+    )
+    children = await _grouped_visible(
+        source_name, handle["urn"], tenant_id, stored, principal, lambda row: [str(row.get(col))],
+    )
+    return source_name, {current: children.get(current, []) for current in current_ids}
+
+
 def _find_relation_by_link_name(relation_types: list[dict], object_type: str, link_name: str) -> Optional[dict]:
     """`link_name` matches a relation's forward or reverse accessor.
 

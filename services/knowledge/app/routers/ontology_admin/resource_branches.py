@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel
 
 from holon_common import HolonError, Principal
@@ -122,6 +123,28 @@ async def update_resource_branch_draft(
         raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
 
 
+async def _check_proposed_writeback(
+    tenant_id: str, resource_name: str, branch_name: str, authorization: Optional[str]
+) -> None:
+    from ... import writeback_targets
+
+    branch = await ontology.get_resource_branch(
+        core.pool, resource_type="action_type", resource_name=resource_name, branch_name=branch_name, tenant_id=tenant_id,
+    )
+    definition = (branch or {}).get("proposed_definition") or {}
+    if isinstance(definition, str):
+        definition = json.loads(definition)
+    try:
+        await writeback_targets.check_writeback_target(
+            definition.get("writeback_dataset"), definition.get("edits") or [],
+            writeback_targets.bearer_token(authorization),
+        )
+    except ValueError as exc:
+        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+    except ConnectionError as exc:
+        raise HolonError.unavailable('ConnectivityUnavailable', str(exc)) from exc
+
+
 @router.post("/ontology-resources/{resource_type}/{resource_name}/branches/{branch_name}/review")
 async def review_resource_branch(
     resource_type: str,
@@ -129,6 +152,7 @@ async def review_resource_branch(
     branch_name: str,
     request: ReviewBranchRequest,
     principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace),
+    authorization: Optional[str] = Header(None),
 ) -> dict:
     """The merge gate — workspace `approve` (admin-only), same tier as
     `review_branch` (ObjectType's own version). `decision == "approved"`
@@ -139,6 +163,8 @@ async def review_resource_branch(
     _validate_resource_type(resource_type)
     workspace_id = await _governing_workspace(principal, resource_type, resource_name, workspace_id)
     await _authorize_ontology_governance(principal, workspace_id)
+    if resource_type == "action_type" and request.decision == "approved":
+        await _check_proposed_writeback(principal.tenant_id, resource_name, branch_name, authorization)
     try:
         return await ontology.review_resource_branch(
             core.pool,
