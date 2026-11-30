@@ -11,8 +11,10 @@ import asyncpg
 from holon_common import EventActor, EventEnvelope, build_urn, outbox
 from holon_common.correlation import current_correlation_id
 
+from .errors import InvalidDefinition, StateConflict, UnknownReference
 from . import markings as markings_module
-from .governance import ontology_write_lock
+from .events import emits
+from .governance import governed
 from .object_types import get_object_type, get_object_type_version, validate_ot_metadata
 from .properties import (
     assert_unique_property_names,
@@ -20,7 +22,7 @@ from .properties import (
     primary_key_column,
     rename_property_fields,
 )
-from .urns import local_name, tenant_of
+from .urns import local_name
 
 
 from .publishing_validate import (
@@ -71,13 +73,13 @@ async def propose_object_type_version(
     """
     live = await get_object_type(pool, object_type_urn)
     if live is None:
-        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+        raise UnknownReference(f"unknown ObjectType: {object_type_urn}")
     current = live
     base_version = live["version"]
     if carry_from_version is not None:
         carried = await get_object_type_version(pool, object_type_urn, carry_from_version)
         if carried is None:
-            raise ValueError(f"no version {carry_from_version} found for {object_type_urn}")
+            raise UnknownReference(f"no version {carry_from_version} found for {object_type_urn}")
         current = {**carried, "version": live["version"], "name": live["name"]}
         base_version = carried.get("base_version") or live["version"]
 
@@ -269,12 +271,12 @@ def _comparable(field: str, value):
 def _assert_draft_is_current(object_type_urn: str, draft: dict, live_version: Optional[int]) -> None:
     base = draft.get("base_version")
     if base is None and live_version is not None:
-        raise ValueError(
+        raise UnknownReference(
             f"version {draft['version']} of {object_type_urn} predates base tracking, so what it "
             f"would overwrite is unknown — propose a fresh draft"
         )
     if base is not None and live_version is not None and base != live_version:
-        raise ValueError(
+        raise InvalidDefinition(
             f"version {draft['version']} of {object_type_urn} was proposed against v{base}, "
             f"but live is now v{live_version} — rebase it first so v{live_version}'s changes aren't lost"
         )
@@ -285,23 +287,23 @@ async def rebase_object_type_version(pool: asyncpg.Pool, *, object_type_urn: str
     when the same field was changed on both sides."""
     draft = await get_object_type_version(pool, object_type_urn, version)
     if draft is None:
-        raise ValueError(f"no version {version} found for {object_type_urn}")
+        raise UnknownReference(f"no version {version} found for {object_type_urn}")
     if draft["status"] == "published":
-        raise ValueError(f"version {version} of {object_type_urn} is already published")
+        raise StateConflict(f"version {version} of {object_type_urn} is already published")
     live = await get_object_type(pool, object_type_urn)
     if live is None:
-        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+        raise UnknownReference(f"unknown ObjectType: {object_type_urn}")
     base_version = draft.get("base_version")
     if base_version is None:
-        raise ValueError(f"version {version} predates base tracking — propose a fresh draft instead")
+        raise InvalidDefinition(f"version {version} predates base tracking — propose a fresh draft instead")
     if base_version == live["version"]:
         return draft
     base = await get_object_type_version(pool, object_type_urn, base_version)
     if base is None:
-        raise ValueError(f"base v{base_version} of {object_type_urn} has no history row — propose a fresh draft")
+        raise InvalidDefinition(f"base v{base_version} of {object_type_urn} has no history row — propose a fresh draft")
     merged, conflicts = three_way_merge(base, draft, live)
     if conflicts:
-        raise ValueError(
+        raise StateConflict(
             f"cannot rebase version {version} onto v{live['version']}: "
             f"both sides changed {conflicts} — propose a fresh draft"
         )
@@ -338,14 +340,14 @@ async def propose_property_rename(
     edits and other ObjectTypes' link aggregates."""
     live = await get_object_type(pool, object_type_urn)
     if live is None:
-        raise ValueError(f"unknown ObjectType: {object_type_urn}")
+        raise UnknownReference(f"unknown ObjectType: {object_type_urn}")
     source, base_version = live, live["version"]
     if from_version is not None:
         source = await get_object_type_version(pool, object_type_urn, from_version)
         if source is None:
-            raise ValueError(f"no version {from_version} found for {object_type_urn}")
+            raise UnknownReference(f"no version {from_version} found for {object_type_urn}")
         if source["status"] != "draft":
-            raise ValueError(f"version {from_version} of {object_type_urn} is not a draft")
+            raise InvalidDefinition(f"version {from_version} of {object_type_urn} is not a draft")
         base_version = source.get("base_version") or live["version"]
     fields = {field: source.get(field) for field in _DRAFT_FIELDS}
     renamed = rename_property_fields(fields, old, new)
@@ -367,7 +369,7 @@ def _validated_renames(current: dict, draft: dict, derived_properties: Optional[
     draft_props = set(draft["property_mapping"]) | set(derived_properties or {})
     for old, new in renames.items():
         if old not in live_props or new not in draft_props or old in draft_props:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"rename {old!r} -> {new!r} no longer matches the draft (the old name must be live and gone "
                 f"from the draft, the new one present) — propose the rename again"
             )
@@ -465,7 +467,7 @@ async def _cascade_property_renames(conn, current: dict, renames: dict) -> list[
     return republished
 
 
-async def _instance_state_keyed_by_primary_key(pool: asyncpg.Pool, current: dict) -> list[str]:
+async def instance_state_keyed_by_primary_key(pool: asyncpg.Pool, current: dict) -> list[str]:
     urn, tenant_id, name = current["urn"], current["tenant_id"], current["name"]
     checks = (
         ("instance markings", "SELECT EXISTS (SELECT 1 FROM instance_marking WHERE object_type_urn = $1)", (urn,)),
@@ -496,19 +498,10 @@ async def _instance_state_keyed_by_primary_key(pool: asyncpg.Pool, current: dict
 
 def _link_aggregate_end(relations: list[dict], start_name: str, rule: dict) -> Optional[str]:
     """URN of the ObjectType a `link_aggregate` path ends on, or None."""
-    from .publishing_validate_derived import _find_relation_by_link_name, _link_aggregate_path
+    from .links import walk_link_path
+    from .publishing_validate_derived import link_aggregate_path
 
-    current, end = start_name, None
-    for hop in _link_aggregate_path(rule) or []:
-        relation = _find_relation_by_link_name(relations, current, hop)
-        if relation is None:
-            return None
-        if local_name(relation["source_object_type_urn"]) == current:
-            end = relation["target_object_type_urn"]
-        else:
-            end = relation["source_object_type_urn"]
-        current = local_name(end)
-    return end
+    return walk_link_path(relations, start_name, link_aggregate_path(rule) or []).end_urn
 
 
 async def _assert_removed_properties_unreferenced(pool: asyncpg.Pool, current: dict, removed: set[str]) -> None:
@@ -572,10 +565,10 @@ async def _assert_removed_properties_unreferenced(pool: asyncpg.Pool, current: d
         for prop in sorted(used & removed):
             refs.append(f"ObjectSet {row['name']} (filters on {prop!r})")
     if refs:
-        raise ValueError(f"cannot remove propert{'y' if len(removed) == 1 else 'ies'} {sorted(removed)}: still used by {'; '.join(refs)}")
+        raise StateConflict(f"cannot remove propert{'y' if len(removed) == 1 else 'ies'} {sorted(removed)}: still used by {'; '.join(refs)}")
 
 
-async def _run_publish_validations(
+async def run_publish_validations(
     pool: asyncpg.Pool,
     *,
     draft: dict,
@@ -623,13 +616,13 @@ async def _run_publish_validations(
         # that exposes it does not change any instance id.
         if primary_key_column(current) != primary_key_column({**draft, "primary_key": primary_key}):
             if (current.get("lifecycle_status") or "experimental") == "active":
-                raise ValueError(
+                raise StateConflict(
                     f"cannot change primary_key from {live_pk!r} to {primary_key!r} while "
                     f"lifecycle_status is active — deprecate or keep the existing key"
                 )
-            held = await _instance_state_keyed_by_primary_key(pool, current)
+            held = await instance_state_keyed_by_primary_key(pool, current)
             if held:
-                raise ValueError(
+                raise StateConflict(
                     f"cannot change primary_key from {live_pk!r} to {primary_key!r}: "
                     f"{', '.join(held)} are keyed by the current instance ids"
                 )
@@ -664,7 +657,7 @@ async def _run_publish_validations(
         )
     if project_urn and project_urn != checked_project_urn:
         if identity_url is None or identity_token is None:
-            raise ValueError("project_urn is set but no identity_url/identity_token was provided to validate it against")
+            raise InvalidDefinition("project_urn is set but no identity_url/identity_token was provided to validate it against")
         await _validate_project_scope(identity_url=identity_url, project_urn=project_urn, identity_token=identity_token)
     if markings:
         await markings_module._validate_markings(pool, tenant_id=draft["tenant_id"], markings=markings)
@@ -724,7 +717,7 @@ async def _write_publish(
     locked = await conn.fetchrow("SELECT version FROM object_type WHERE urn = $1 FOR UPDATE", object_type_urn)
     live_version = locked["version"] if locked is not None else None
     if live_version is not None and version <= live_version:
-        raise ValueError(
+        raise StateConflict(
             f"cannot publish version {version} of {object_type_urn}: "
             f"live is already at version {live_version}"
         )
@@ -833,15 +826,14 @@ async def publish_object_type_version(
         pool, object_type_urn=object_type_urn, version=version,
         identity_url=identity_url, identity_token=identity_token,
     )
-    async with ontology_write_lock(pool, tenant_of(object_type_urn)):
-        return await _publish_object_type_version_unlocked(
-            pool,
-            object_type_urn=object_type_urn,
-            version=version,
-            identity_url=identity_url,
-            identity_token=identity_token,
-            checked_project_urn=checked,
-        )
+    return await publish_checked_version(
+        pool,
+        object_type_urn=object_type_urn,
+        version=version,
+        identity_url=identity_url,
+        identity_token=identity_token,
+        checked_project_urn=checked,
+    )
 
 
 async def precheck_project_scope(
@@ -860,12 +852,18 @@ async def precheck_project_scope(
     if not project_urn:
         return None
     if identity_url is None or identity_token is None:
-        raise ValueError("project_urn is set but no identity_url/identity_token was provided to validate it against")
+        raise InvalidDefinition("project_urn is set but no identity_url/identity_token was provided to validate it against")
     await _validate_project_scope(identity_url=identity_url, project_urn=project_urn, identity_token=identity_token)
     return project_urn
 
 
-async def _publish_object_type_version_unlocked(
+async def _previous_object_type(arguments: dict) -> Optional[dict]:
+    return await get_object_type(arguments["pool"], arguments["object_type_urn"])
+
+
+@governed
+@emits("object_types", "published", previous=_previous_object_type)
+async def publish_checked_version(
     pool: asyncpg.Pool,
     *,
     object_type_urn: str,
@@ -874,11 +872,10 @@ async def _publish_object_type_version_unlocked(
     identity_token: Optional[str] = None,
     checked_project_urn: Optional[str] = None,
 ) -> dict:
-    """The only thing that ever updates the live `object_type` row past
-    its bootstrap state — every other reader in this build
-    (`resolver.py`, `serving_store.py`, `search.py`, every `/objects/...`
-    endpoint) keeps working unchanged, since they all read `object_type`
-    as before. Publishes `knowledge.objecttype.published` (transactional outbox).
+    """Publishes a draft whose project was already checked against Identity
+    (`checked_project_urn`, from `precheck_project_scope`). The writer of
+    the live `object_type` row for publication and branch merges alike.
+    Publishes `knowledge.objecttype.published` (transactional outbox).
 
     `identity_url`/`identity_token` are only required when the draft
     actually declares a `project_urn` — kept optional rather than forcing
@@ -886,9 +883,9 @@ async def _publish_object_type_version_unlocked(
     """
     draft = await get_object_type_version(pool, object_type_urn, version)
     if draft is None:
-        raise ValueError(f"no version {version} found for {object_type_urn}")
+        raise UnknownReference(f"no version {version} found for {object_type_urn}")
     if draft["status"] == "published":
-        raise ValueError(f"version {version} of {object_type_urn} is already published")
+        raise StateConflict(f"version {version} of {object_type_urn} is already published")
 
     current = await get_object_type(pool, object_type_urn)
     previous_version = current["version"] if current else None
@@ -896,7 +893,7 @@ async def _publish_object_type_version_unlocked(
     # in `_write_publish`) so publishing an older draft cannot silently
     # regress the live definition.
     if previous_version is not None and version <= previous_version:
-        raise ValueError(
+        raise StateConflict(
             f"cannot publish version {version} of {object_type_urn}: "
             f"live is already at version {previous_version}"
         )
@@ -912,7 +909,7 @@ async def _publish_object_type_version_unlocked(
     link_constraint_bindings = draft.get("link_constraint_bindings") or {}
     interface_property_bindings = draft.get("interface_property_bindings") or {}
 
-    await _run_publish_validations(
+    await run_publish_validations(
         pool,
         draft=draft,
         current=current,

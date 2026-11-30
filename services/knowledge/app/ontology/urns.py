@@ -6,6 +6,8 @@ itself equally dependency-free.
 
 from __future__ import annotations
 
+from .errors import InvalidDefinition
+
 import re
 
 from holon_common import build_urn, parse_urn
@@ -17,7 +19,7 @@ def validate_definition_name(name: str, *, kind: str) -> str:
     """Names are the tenant-wide key and the URN's last segment, so they
     must survive `parse_urn` unchanged."""
     if not isinstance(name, str) or not _DEFINITION_NAME.fullmatch(name):
-        raise ValueError(
+        raise InvalidDefinition(
             f"invalid {kind} name {name!r}: use letters, digits, '_', '-' or '.', "
             f"starting with a letter or digit (max 128)"
         )

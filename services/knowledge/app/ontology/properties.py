@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Optional
 
+from .errors import AlreadyExists, InvalidDefinition, UnknownReference
 from .lifecycle import effective_lifecycle
 from .urns import validate_definition_name
 
@@ -89,7 +90,7 @@ def compose_renames(existing: dict, old: str, new: str) -> dict:
 def assert_unique_property_names(property_mapping: dict, derived_properties: dict) -> None:
     clash = sorted(set(property_mapping) & set(derived_properties))
     if clash:
-        raise ValueError(f"properties {clash} are both mapped and derived — a name must have one definition")
+        raise InvalidDefinition(f"properties {clash} are both mapped and derived — a name must have one definition")
 
 
 def _rename_key(d: Optional[dict], old: str, new: str) -> Optional[dict]:
@@ -124,9 +125,9 @@ def rename_property_fields(fields: dict, old: str, new: str) -> dict:
     mapping = fields.get("property_mapping") or {}
     derived = fields.get("derived_properties") or {}
     if old not in mapping and old not in derived:
-        raise ValueError(f"unknown property {old!r}")
+        raise UnknownReference(f"unknown property {old!r}")
     if new in mapping or new in derived:
-        raise ValueError(f"property {new!r} already exists")
+        raise AlreadyExists(f"property {new!r} already exists")
     out = copy.deepcopy(fields)
     for key in ("property_mapping", "derived_properties", "property_types", "property_formats", "conditional_formats"):
         out[key] = _rename_key(out.get(key), old, new)

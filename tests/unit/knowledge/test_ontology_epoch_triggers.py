@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.ontology import versions
+from app.ontology.registry import REGISTRIES
 
 pytestmark = pytest.mark.unit
 
@@ -27,6 +27,6 @@ def _epoch_tables() -> set[str]:
 
 
 def test_every_registry_and_property_table_bumps_the_epoch() -> None:
-    registry_tables = {table for _key, table, _column, _excluded in versions._REGISTRIES}
+    registry_tables = {registry.table for registry in REGISTRIES}
     missing = (registry_tables | {"object_type_property"}) - _epoch_tables()
     assert not missing, f"add an ontology_epoch trigger for {sorted(missing)}"

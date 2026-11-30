@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal
 
 from ... import actions, glossary, ontology, query_log
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
 )
@@ -55,7 +56,7 @@ async def list_audit_events(
     try:
         page_size = clamp_page_size(pageSize)
     except PagingError as exc:
-        raise HolonError.invalid_argument("InvalidPageSize", str(exc)) from exc
+        raise ontology_http_error(exc, 'InvalidPageSize') from exc
     after_id = None
     if pageToken:
         try:

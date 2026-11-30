@@ -6,8 +6,9 @@ from typing import Optional
 
 import asyncpg
 
+from .errors import NotFound, StateConflict
 from .urns import validate_definition_name
-from .governance import governed, ontology_write_lock
+from .governance import governed
 from .lifecycle import normalize_deprecation_metadata
 from .interface_contract import (  # noqa: F401
     _INTERFACE_PROPERTY_TYPE_KINDS,
@@ -113,6 +114,7 @@ async def create_interface_type(
     )
     return await get_interface_type(pool, tenant_id, name)
 
+@governed
 async def update_interface_type(
     pool: asyncpg.Pool,
     *,
@@ -133,29 +135,9 @@ async def update_interface_type(
     the key referenced from every ObjectType's `implements` list.
     `None` means "leave unchanged".
     """
-    async with ontology_write_lock(pool, tenant_id):
-        return await _update_interface_type_unlocked(pool, **{k: v for k, v in locals().items() if k != "pool"})
-
-
-async def _update_interface_type_unlocked(
-    pool: asyncpg.Pool,
-    *,
-    tenant_id: str,
-    name: str,
-    required_properties: Optional[list[str]] = None,
-    required_actions: Optional[list[str]] = None,
-    description: Optional[str] = None,
-    lifecycle_status: Optional[str] = None,
-    deprecation_reason: Optional[str] = None,
-    deprecation_deadline=None,
-    replacement_urn: Optional[str] = None,
-    property_types: Optional[dict] = None,
-    link_constraints: Optional[list] = None,
-    parent_interfaces: Optional[list] = None,
-) -> dict:
     current = await get_interface_type(pool, tenant_id, name)
     if current is None:
-        raise ValueError(f"unknown interface: {name!r}")
+        raise NotFound(f"unknown interface: {name!r}")
 
     new_required_properties = current["required_properties"] if required_properties is None else required_properties
     new_required_actions = current["required_actions"] if required_actions is None else required_actions
@@ -309,34 +291,28 @@ async def list_interface_types(pool: asyncpg.Pool, tenant_id: str) -> list[dict]
     rows = await pool.fetch("SELECT * FROM interface_type WHERE tenant_id = $1 ORDER BY name", tenant_id)
     return [_parse_interface_row(row) for row in rows]
 
-async def delete_interface_type(
-    pool: asyncpg.Pool, *, tenant_id: str, name: str
-) -> dict:
+@governed
+async def delete_interface_type(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> dict:
     """Hard-delete an Interface. Refuses active lifecycle (RelationType
     convention), published implementers (direct or via child extends),
     and child interfaces that still extend this one.
     """
-    async with ontology_write_lock(pool, tenant_id):
-        return await _delete_interface_type_unlocked(pool, tenant_id=tenant_id, name=name)
-
-
-async def _delete_interface_type_unlocked(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> dict:
     current = await get_interface_type(pool, tenant_id, name)
     if current is None:
-        raise ValueError(f"unknown interface: {name!r}")
+        raise NotFound(f"unknown interface: {name!r}")
     if (current.get("lifecycle_status") or "experimental") == "active":
-        raise ValueError(
+        raise StateConflict(
             "cannot delete an active interface — set lifecycle_status to deprecated "
             "(or experimental) first"
         )
     children = sorted(await descendant_interface_names(pool, tenant_id, name))
     if children:
-        raise ValueError(
+        raise StateConflict(
             f"cannot delete interface {name!r}: extended by {children}"
         )
     implementers = await object_type_names_for_interface(pool, tenant_id, name)
     if implementers:
-        raise ValueError(
+        raise StateConflict(
             f"cannot delete interface {name!r}: "
             f"{len(implementers)} implementer(s) still declare it — {implementers}"
         )
@@ -347,7 +323,7 @@ async def _delete_interface_type_unlocked(pool: asyncpg.Pool, *, tenant_id: str,
         )
     ]
     if actions:
-        raise ValueError(f"cannot delete interface {name!r}: ActionTypes {actions} target it")
+        raise StateConflict(f"cannot delete interface {name!r}: ActionTypes {actions} target it")
     linking = [
         iface["name"] for iface in await list_interface_types(pool, tenant_id)
         if any(
@@ -356,7 +332,7 @@ async def _delete_interface_type_unlocked(pool: asyncpg.Pool, *, tenant_id: str,
         )
     ]
     if linking:
-        raise ValueError(f"cannot delete interface {name!r}: link constraints on {linking} target it")
+        raise StateConflict(f"cannot delete interface {name!r}: link constraints on {linking} target it")
     await pool.execute(
         "DELETE FROM interface_type WHERE tenant_id = $1 AND name = $2",
         tenant_id,

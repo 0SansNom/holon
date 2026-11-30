@@ -2,60 +2,23 @@
 
 from __future__ import annotations
 
-import sys
-import types
-from pathlib import Path
+import os
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-KNOWLEDGE_DIR = REPO_ROOT / "services" / "knowledge"
-LIBS = REPO_ROOT / "libs"
+for _key, _value in {
+    "HOLON_TENANT_ID": "acme", "HOLON_WORKSPACE_ID": "main", "HOLON_JWT_SECRET": "unit-test-jwt-secret-must-be-long",
+    "HOLON_ICEBERG_CATALOG_URI": "http://localhost:8181", "HOLON_ICEBERG_WAREHOUSE": "s3://warehouse",
+    "HOLON_S3_ENDPOINT": "http://localhost:9000", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
+    "AWS_REGION": "us-east-1",
+}.items():
+    os.environ.setdefault(_key, _value)
 
+from app.actions.declarative import _evaluate_criteria  # noqa: E402
+from app.ontology.action_types import validate_submission_criterion  # noqa: E402
+from holon_common.auth import Principal  # noqa: E402
 
-def _setup():
-    sys.path.insert(0, str(LIBS))
-    sys.path.insert(0, str(KNOWLEDGE_DIR))
-    app = types.ModuleType("app")
-    app.__path__ = [str(KNOWLEDGE_DIR / "app")]
-    sys.modules.setdefault("app", app)
-    ontology_pkg = types.ModuleType("app.ontology")
-    ontology_pkg.__path__ = [str(KNOWLEDGE_DIR / "app" / "ontology")]
-    sys.modules["app.ontology"] = ontology_pkg
-    tc = types.ModuleType("app.ontology.type_classes")
-    tc.normalize_type_classes = lambda x: list(x or [])
-    sys.modules["app.ontology.type_classes"] = tc
-    life = types.ModuleType("app.ontology.lifecycle")
-    life.normalize_deprecation_metadata = lambda *a, **k: {
-        "lifecycle_status": "experimental",
-        "deprecation_reason": None,
-        "deprecation_deadline": None,
-        "replacement_urn": None,
-    }
-    life.effective_lifecycle = lambda own, *parents: own or "experimental"
-    sys.modules["app.ontology.lifecycle"] = life
-    structural = types.ModuleType("app.action_structural")
-    structural.validate_edit_declaration = lambda *a, **k: None
-    structural.is_property_edit = lambda e: (e.get("kind") or "modify_property") == "modify_property"
-    sys.modules["app.action_structural"] = structural
-
-    from app.ontology.action_types import validate_submission_criterion  # noqa: E402
-
-    # declarative criteria eval without full package
-    actions_pkg = types.ModuleType("app.actions")
-    actions_pkg.__path__ = [str(KNOWLEDGE_DIR / "app" / "actions")]
-    sys.modules["app.actions"] = actions_pkg
-    hardcoded = types.ModuleType("app.actions.hardcoded")
-    hardcoded._event = lambda **k: k
-    sys.modules["app.actions.hardcoded"] = hardcoded
-
-    from app.actions.declarative import _evaluate_criteria  # noqa: E402
-    from holon_common.auth import Principal  # noqa: E402
-
-    return validate_submission_criterion, _evaluate_criteria, Principal
-
-
-validate_submission_criterion, _evaluate_criteria, Principal = _setup()
+pytestmark = pytest.mark.unit
 
 
 def test_validate_all_any_and_message() -> None:

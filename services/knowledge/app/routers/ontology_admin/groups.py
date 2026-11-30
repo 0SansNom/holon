@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
 )
@@ -44,7 +45,7 @@ async def create_object_type_group(
             object_types=request.object_types,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
 
 
 @router.get("/object-type-groups")
@@ -70,9 +71,7 @@ async def update_object_type_group(
             object_types=request.object_types,
         )
     except ValueError as exc:
-        detail = str(exc)
-        status = 404 if detail.startswith("unknown ObjectType group") else 400
-        raise HolonError.from_http(status, detail, error_name='ObjectTypeValidationFailed') from exc
+        raise ontology_http_error(exc, "ObjectTypeGroupValidationFailed") from exc
 
 
 @router.delete("/object-type-groups/{name}", status_code=204)
@@ -129,7 +128,7 @@ async def create_object_set(request: ObjectSetRequest, principal: Principal = De
             visibility=request.visibility,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectSetValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectSetValidationFailed') from exc
 
 
 @router.get("/object-sets/{name}")
@@ -161,12 +160,7 @@ async def update_object_set(
             visibility=request.visibility,
         )
     except ValueError as exc:
-        status = 404 if "unknown" in str(exc) else 400
-        raise HolonError.from_http(
-            status,
-            str(exc),
-            error_name="ObjectSetNotFound" if status == 404 else "ObjectSetValidationFailed",
-        ) from exc
+        raise ontology_http_error(exc, "ObjectSetValidationFailed") from exc
 
 
 @router.get("/object-sets/{name}/objects")

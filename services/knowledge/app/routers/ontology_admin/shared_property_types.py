@@ -13,11 +13,10 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
     _authorize_shared_property_type,
-    _link_shared_property_type_to_project,
-    _seed_shared_property_type_authz,
     _validate_optional_project_urn,
 )
 
@@ -68,17 +67,7 @@ async def create_shared_property_type(
             project_urn=project_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('SharedPropertyValidationFailed', str(exc)) from exc
-    await _seed_shared_property_type_authz(
-        tenant_id=principal.tenant_id,
-        workspace_id=workspace_id,
-        urn=created["urn"],
-        api_name=created["api_name"],
-    )
-    try:
-        await _link_shared_property_type_to_project(created["urn"], created.get("project_urn"))
-    except Exception as exc:
-        raise HolonError.unavailable('Unavailable', f"SPT created but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'SharedPropertyValidationFailed') from exc
     return created
 
 
@@ -183,12 +172,7 @@ async def update_shared_property_type(
             clear_project_urn=request.clear_project_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('SharedPropertyValidationFailed', str(exc)) from exc
-    if request.clear_project_urn or request.project_urn is not None:
-        try:
-            await _link_shared_property_type_to_project(updated["urn"], updated.get("project_urn"))
-        except Exception as exc:
-            raise HolonError.unavailable('Unavailable', f"SPT updated but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'SharedPropertyValidationFailed') from exc
     return updated
 
 
@@ -204,21 +188,5 @@ async def delete_shared_property_type(
     try:
         result = await ontology.delete_shared_property_type(core.pool, tenant_id=principal.tenant_id, api_name=api_name)
     except ValueError as exc:
-        detail = str(exc)
-        status = 404 if detail.startswith("unknown") else 400
-        raise HolonError.from_http(status, detail, error_name='SharedPropertyValidationFailed') from exc
-    try:
-        await core.authz.delete_relationship(
-            resource_type="shared_property_type",
-            resource_urn=current["urn"],
-            relation="parent_workspace",
-            subject_type="workspace",
-            subject_urn=ontology.workspace_urn(principal.tenant_id, workspace_id),
-        )
-    except Exception:
-        logger.exception("SpiceDB parent_workspace cleanup failed for deleted SPT %s", current["urn"])
-    try:
-        await _link_shared_property_type_to_project(current["urn"], None)
-    except Exception:
-        logger.exception("SpiceDB parent_project cleanup failed for deleted SPT %s", current["urn"])
+        raise ontology_http_error(exc, "SharedPropertyValidationFailed") from exc
     return result

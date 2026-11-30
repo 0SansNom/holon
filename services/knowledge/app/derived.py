@@ -19,11 +19,6 @@ _MAX_LINK_AGGREGATE_HOPS = 3
 _DEFAULT_COLLECT_LIMIT = 10
 
 
-def _link_aggregate_path(rule: dict) -> list[str]:
-    path = rule.get("path")
-    return path if isinstance(path, list) else []
-
-
 async def _compute_link_aggregate(
     rule: dict, object_type_name: str, rows: list[dict], principal: Principal,
     *, relation_types: list[dict], authorized_types: set[str], property_mapping_cache: dict[str, dict],
@@ -37,7 +32,7 @@ async def _compute_link_aggregate(
     skipped) when the path, neighbor type, or aggregated property can't be
     resolved.
     """
-    path = _link_aggregate_path(rule)
+    path = ontology.link_aggregate_path(rule)
     roots = [row for row in rows if serving_store.PK_KEY in row]
     if not path or len(path) > _MAX_LINK_AGGREGATE_HOPS or not roots:
         return {}
@@ -52,7 +47,7 @@ async def _compute_link_aggregate(
                 by_type.setdefault(current_type, []).append((root, current_row))
         next_frontier: list[tuple[str, str, dict]] = []
         for current_type, entries in by_type.items():
-            relation = core._find_relation_by_link_name(relation_types, current_type, link_name)
+            relation = ontology.find_relation_by_link_name(relation_types, current_type, link_name)
             if relation is None:
                 # A declared hop that no longer exists is a missing value,
                 # not a count of zero.
@@ -293,10 +288,10 @@ async def _precompute_fk_aggregates(
         aggregate = rule.get("aggregate")
         if aggregate not in {"count", "sum", "avg", "min", "max"}:
             continue
-        path = _link_aggregate_path(rule)
+        path = ontology.link_aggregate_path(rule)
         if len(path) != 1:
             continue
-        relation = core._find_relation_by_link_name(relation_types, object_type_name, path[0])
+        relation = ontology.find_relation_by_link_name(relation_types, object_type_name, path[0])
         if relation is None or (relation.get("storage_kind") or "foreign_key") != "foreign_key":
             continue
         source_name = relation["source_object_type_urn"].rsplit(":", 1)[-1]

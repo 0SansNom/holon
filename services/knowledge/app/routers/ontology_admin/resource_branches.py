@@ -13,6 +13,7 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
     _authorize_ontology_write,
@@ -73,7 +74,7 @@ async def create_resource_branch(
             proposed_definition=request.proposed_definition,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 @router.get("/ontology-resources/{resource_type}/{resource_name}/branches")
@@ -120,7 +121,7 @@ async def update_resource_branch_draft(
             proposed_definition=request.proposed_definition,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 async def _check_proposed_writeback(
@@ -140,7 +141,7 @@ async def _check_proposed_writeback(
             writeback_targets.bearer_token(authorization),
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
     except ConnectionError as exc:
         raise HolonError.unavailable('ConnectivityUnavailable', str(exc)) from exc
 
@@ -178,7 +179,7 @@ async def review_resource_branch(
             workspace_id=workspace_id,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 @router.get("/ontology-resources/{resource_type}/{resource_name}/branches/{branch_name}/reviews")

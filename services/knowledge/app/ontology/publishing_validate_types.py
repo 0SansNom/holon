@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncpg
 import httpx
 
+from .errors import InvalidDefinition, UnknownReference
 from .publishing_validate_formats import (
     _ALLOWED_PROPERTY_TYPE_KINDS,
     _validate_property_control_metadata,
@@ -57,20 +58,20 @@ async def _validate_property_types(
         # Metadata-only entry (visibility / editable / required / hints without a typed kind).
         if kind is None:
             if nested:
-                raise ValueError(f"property_types entry for {property_name!r}: nested fields require a kind")
+                raise InvalidDefinition(f"property_types entry for {property_name!r}: nested fields require a kind")
             return
         if kind not in _ALLOWED_PROPERTY_TYPE_KINDS:
-            raise ValueError(f"property_types entry for {property_name!r} has unknown kind {kind!r} (expected one of {sorted(_ALLOWED_PROPERTY_TYPE_KINDS)})")
+            raise UnknownReference(f"property_types entry for {property_name!r} has unknown kind {kind!r} (expected one of {sorted(_ALLOWED_PROPERTY_TYPE_KINDS)})")
         if kind == "value_type":
             value_type_name = rule.get("value_type")
             if await value_types_module.get_value_type(pool, tenant_id, value_type_name) is None:
-                raise ValueError(f"property_types entry for {property_name!r} names unknown value_type {value_type_name!r}")
+                raise UnknownReference(f"property_types entry for {property_name!r} names unknown value_type {value_type_name!r}")
             return
         if kind == "shared_property_type":
             shared_property_type_name = rule.get("shared_property_type")
             spt = await shared_property_types_module.get_shared_property_type(pool, tenant_id, shared_property_type_name)
             if spt is None:
-                raise ValueError(f"property_types entry for {property_name!r} names unknown shared_property_type {shared_property_type_name!r}")
+                raise UnknownReference(f"property_types entry for {property_name!r} names unknown shared_property_type {shared_property_type_name!r}")
             # Nesting is one level deep everywhere else in this function
             # (struct/array can't contain another struct) — a struct-typed
             # SPT referenced as a leaf inside a local struct would smuggle
@@ -79,7 +80,7 @@ async def _validate_property_types(
             # (`shared_property_types._detach_spt_from_rule` only ever
             # rewrites a leaf to a scalar value_type).
             if in_struct and isinstance(spt.get("struct_properties"), dict) and spt["struct_properties"]:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"property_types entry for {property_name!r}: shared_property_type "
                     f"{shared_property_type_name!r} is struct-typed, which can't be nested inside "
                     f"another struct (struct-in-struct is forbidden even by reference)"
@@ -93,10 +94,10 @@ async def _validate_property_types(
             # another struct, so `in_struct` already being True is the
             # one thing that blocks this branch.
             if in_struct:
-                raise ValueError(f"property_types entry for {property_name!r}: struct/array nesting is limited to one level")
+                raise InvalidDefinition(f"property_types entry for {property_name!r}: struct/array nesting is limited to one level")
             nested_properties = rule.get("properties")
             if not isinstance(nested_properties, dict) or not nested_properties:
-                raise ValueError(f"property_types entry for {property_name!r}: 'struct' requires a non-empty 'properties' dict")
+                raise InvalidDefinition(f"property_types entry for {property_name!r}: 'struct' requires a non-empty 'properties' dict")
             # Per-field dataset columns only on top-level structs (Column mapping).
             field_columns_ok = not in_array
             for nested_name, nested_rule in nested_properties.items():
@@ -110,19 +111,19 @@ async def _validate_property_types(
             return
         if kind == "array":
             if nested:
-                raise ValueError(f"property_types entry for {property_name!r}: struct/array nesting is limited to one level")
+                raise InvalidDefinition(f"property_types entry for {property_name!r}: struct/array nesting is limited to one level")
             element_rule = rule.get("element")
             if not isinstance(element_rule, dict):
-                raise ValueError(f"property_types entry for {property_name!r}: 'array' requires an 'element' type rule")
+                raise InvalidDefinition(f"property_types entry for {property_name!r}: 'array' requires an 'element' type rule")
             if "unique_elements" in rule and not isinstance(rule.get("unique_elements"), bool):
-                raise ValueError(
+                raise InvalidDefinition(
                     f"property_types entry for {property_name!r}: unique_elements must be a boolean"
                 )
             await _validate_leaf(f"{property_name}[]", element_rule, in_array=True, allow_field_column=False)
 
     for property_name, rule in property_types.items():
         if property_name not in known_properties:
-            raise ValueError(f"property_types entry for {property_name!r} names a property this ObjectType doesn't have")
+            raise InvalidDefinition(f"property_types entry for {property_name!r} names a property this ObjectType doesn't have")
         await _validate_leaf(property_name, rule)
 
 async def _validate_project_scope(*, identity_url: str, project_urn: str, identity_token: str) -> None:
@@ -138,6 +139,6 @@ async def _validate_project_scope(*, identity_url: str, project_urn: str, identi
             f"{identity_url}/projects/{local_name}", headers={"Authorization": f"Bearer {identity_token}"}
         )
     if response.status_code == 404:
-        raise ValueError(f"unknown project: {project_urn!r}")
+        raise UnknownReference(f"unknown project: {project_urn!r}")
     response.raise_for_status()
 

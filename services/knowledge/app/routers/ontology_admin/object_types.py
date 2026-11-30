@@ -13,13 +13,13 @@ from holon_common import HolonError, Principal
 
 from ... import catalog, ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     IDENTITY_URL,
     _ALLOWED_CLASSIFICATIONS,
     _authorize_ontology_governance,
     _object_type_for_governance,
     _identity_validation_token,
-    _link_object_type_to_project,
 )
 
 router = APIRouter()
@@ -79,11 +79,7 @@ async def create_object_type(request: CreateObjectTypeRequest, principal: Princi
             icon=request.icon,
         )
     except ValueError as exc:
-        raise HolonError.from_http(
-            409 if "already exists" in str(exc) else 400,
-            str(exc),
-            error_name="ObjectTypeAlreadyExists" if "already exists" in str(exc) else "ObjectTypeValidationFailed",
-        ) from exc
+        raise ontology_http_error(exc, "ObjectTypeValidationFailed") from exc
 
     try:
         await core.authz.write_relationship(
@@ -166,7 +162,7 @@ async def propose_object_type_version(
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
 
 
 @router.get("/ontology/{name}/versions")
@@ -198,14 +194,7 @@ async def publish_object_type_version(
             identity_token=_identity_validation_token(),
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
-    try:
-        await _link_object_type_to_project(object_type_urn, result.get("project_urn"))
-    except Exception as exc:
-        raise HolonError.unavailable('Unavailable', (
-                f"ObjectType version {version} published in Postgres, but SpiceDB "
-                f"parent_project reconcile failed: {exc}"
-            ),) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
     return result
 
 
@@ -229,7 +218,7 @@ async def reindex_object_type_search_route(
             opensearch_password=opensearch_password,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
 
 
 class CreateBranchRequest(BaseModel):
@@ -286,7 +275,7 @@ async def create_branch(name: str, request: CreateBranchRequest, principal: Prin
             property_types=request.property_types,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 @router.get("/ontology/{name}/branches")
@@ -338,7 +327,7 @@ async def update_branch_draft(
             property_types=request.property_types,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 @router.post("/ontology/{name}/versions/{version}/rebase")
@@ -351,7 +340,7 @@ async def rebase_object_type_version(
     try:
         return await ontology.rebase_object_type_version(core.pool, object_type_urn=object_type_urn, version=version)
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
 
 
 class RenamePropertyRequest(BaseModel):
@@ -376,7 +365,7 @@ async def rename_property(
             from_version=request.from_version,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ObjectTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ObjectTypeValidationFailed') from exc
 
 
 @router.post("/ontology/{name}/branches/{branch_name}/rebase")
@@ -387,7 +376,7 @@ async def rebase_branch(
     try:
         return await ontology.rebase_branch(core.pool, object_type_urn=object_type_urn, branch_name=branch_name)
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
 
 
 @router.post("/ontology/{name}/branches/{branch_name}/review")
@@ -413,16 +402,7 @@ async def review_branch(
             identity_token=_identity_validation_token(),
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('BranchValidationFailed', str(exc)) from exc
-    if request.decision == "approved":
-        object_type = await ontology.get_object_type(core.pool, object_type_urn)
-        try:
-            await _link_object_type_to_project(object_type_urn, object_type.get("project_urn") if object_type else None)
-        except Exception as exc:
-            raise HolonError.unavailable('Unavailable', (
-                    f"branch {branch_name!r} merged in Postgres, but SpiceDB "
-                    f"parent_project reconcile failed: {exc}"
-                ),) from exc
+        raise ontology_http_error(exc, 'BranchValidationFailed') from exc
     return result
 
 

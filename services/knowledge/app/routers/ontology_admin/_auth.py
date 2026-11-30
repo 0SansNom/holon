@@ -9,6 +9,7 @@ from typing import Optional
 from holon_common import HolonError, Principal, build_urn, issue_token
 
 from ... import core, ontology
+from ...ontology_http import ontology_http_error
 
 logger = logging.getLogger("knowledge.ontology_admin")
 
@@ -152,73 +153,6 @@ async def _authorize_value_type(principal: Principal, urn: str, permission: str)
         raise HolonError.forbidden("PermissionDenied", decision.reason)
 
 
-async def _seed_shared_property_type_authz(
-    *, tenant_id: str, workspace_id: str, urn: str, api_name: str
-) -> None:
-    """Write parent_workspace; compensate by deleting the SPT row on failure."""
-    try:
-        await core.authz.write_relationship(
-            resource_type="shared_property_type",
-            resource_urn=urn,
-            relation="parent_workspace",
-            subject_type="workspace",
-            subject_urn=ontology.workspace_urn(tenant_id, workspace_id),
-        )
-    except Exception as exc:
-        logger.exception("SpiceDB parent_workspace write failed for SPT %s — compensating PG delete", urn)
-        try:
-            await ontology.delete_shared_property_type(core.pool, tenant_id=tenant_id, api_name=api_name)
-        except Exception:
-            logger.exception(
-                "compensating SPT delete also failed for %s — row may exist in PG without ReBAC parent",
-                urn,
-            )
-        raise HolonError.unavailable('Unavailable', f"failed to seed shared_property_type authz relationship: {exc}",) from exc
-
-
-async def _seed_relation_type_authz(*, tenant_id: str, workspace_id: str, urn: str, name: str) -> None:
-    try:
-        await core.authz.write_relationship(
-            resource_type="relation_type",
-            resource_urn=urn,
-            relation="parent_workspace",
-            subject_type="workspace",
-            subject_urn=ontology.workspace_urn(tenant_id, workspace_id),
-        )
-    except Exception as exc:
-        logger.exception("SpiceDB parent_workspace write failed for RelationType %s — compensating PG delete", urn)
-        try:
-            async with ontology.ontology_write_lock(core.pool, tenant_id):
-                await core.pool.execute("DELETE FROM relation_type WHERE urn = $1", urn)
-        except Exception:
-            logger.exception(
-                "compensating RelationType delete also failed for %s — row may exist in PG without ReBAC parent",
-                urn,
-            )
-        raise HolonError.unavailable('Unavailable', f"failed to seed relation_type authz relationship: {exc}",) from exc
-
-
-async def _seed_value_type_authz(*, tenant_id: str, workspace_id: str, urn: str, name: str) -> None:
-    try:
-        await core.authz.write_relationship(
-            resource_type="value_type",
-            resource_urn=urn,
-            relation="parent_workspace",
-            subject_type="workspace",
-            subject_urn=ontology.workspace_urn(tenant_id, workspace_id),
-        )
-    except Exception as exc:
-        logger.exception("SpiceDB parent_workspace write failed for ValueType %s — compensating PG delete", urn)
-        try:
-            await ontology.delete_value_type(core.pool, tenant_id=tenant_id, name=name)
-        except Exception:
-            logger.exception(
-                "compensating ValueType delete also failed for %s — row may exist in PG without ReBAC parent",
-                urn,
-            )
-        raise HolonError.unavailable('Unavailable', f"failed to seed value_type authz relationship: {exc}",) from exc
-
-
 async def _link_relation_type_to_project(relation_urn: str, project_urn: Optional[str]) -> None:
     await _link_resource_to_project(
         resource_type="relation_type", resource_urn=relation_urn, project_urn=project_urn
@@ -247,20 +181,6 @@ async def _link_object_type_to_project(object_type_urn: str, project_urn: Option
     )
 
 
-async def _link_shared_property_type_to_project(spt_urn: str, project_urn: Optional[str]) -> None:
-    """SPT create/update → SpiceDB parent_project reconcile."""
-    await _link_resource_to_project(
-        resource_type="shared_property_type", resource_urn=spt_urn, project_urn=project_urn
-    )
-
-
-async def _link_value_type_to_project(value_type_resource_urn: str, project_urn: Optional[str]) -> None:
-    """Value Type create/update → SpiceDB parent_project (project import)."""
-    await _link_resource_to_project(
-        resource_type="value_type", resource_urn=value_type_resource_urn, project_urn=project_urn
-    )
-
-
 async def _validate_optional_project_urn(project_urn: Optional[str]) -> Optional[str]:
     if project_urn is None:
         return None
@@ -276,7 +196,7 @@ async def _validate_optional_project_urn(project_urn: Optional[str]) -> Optional
             identity_token=_identity_validation_token(),
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument("InvalidProjectScope", str(exc)) from exc
+        raise ontology_http_error(exc, 'InvalidProjectScope') from exc
     return cleaned
 
 

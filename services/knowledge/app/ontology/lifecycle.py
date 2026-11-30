@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .errors import InvalidDefinition
+
 from datetime import date, datetime
 from typing import Any, Literal, Optional
 
@@ -18,7 +20,7 @@ NON_DELETABLE_OBJECT_TYPE_STATUSES = frozenset({"active"})
 
 def normalize_lifecycle_status(lifecycle_status: str) -> str:
     if lifecycle_status not in VALID_LIFECYCLE_STATUSES:
-        raise ValueError(
+        raise InvalidDefinition(
             f"invalid lifecycle_status: {lifecycle_status!r} "
             f"(must be one of {sorted(VALID_LIFECYCLE_STATUSES)})"
         )
@@ -75,10 +77,10 @@ def _parse_deadline(raw: Any) -> Optional[date]:
         try:
             return date.fromisoformat(cleaned[:10])
         except ValueError as exc:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"deprecation_deadline must be an ISO date (YYYY-MM-DD), got {raw!r}"
             ) from exc
-    raise ValueError(f"deprecation_deadline must be an ISO date, got {type(raw).__name__}")
+    raise InvalidDefinition(f"deprecation_deadline must be an ISO date, got {type(raw).__name__}")
 
 
 def normalize_deprecation_metadata(
@@ -106,17 +108,17 @@ def normalize_deprecation_metadata(
 
     reason = (deprecation_reason or "").strip()
     if not reason:
-        raise ValueError("deprecation_reason is required when lifecycle_status is deprecated")
+        raise InvalidDefinition("deprecation_reason is required when lifecycle_status is deprecated")
     if len(reason) > 2000:
-        raise ValueError("deprecation_reason is too long (max 2000 characters)")
+        raise InvalidDefinition("deprecation_reason is too long (max 2000 characters)")
 
     deadline = _parse_deadline(deprecation_deadline)
     if deadline is None:
-        raise ValueError("deprecation_deadline is required when lifecycle_status is deprecated")
+        raise InvalidDefinition("deprecation_deadline is required when lifecycle_status is deprecated")
 
     repl = (replacement_urn or "").strip() or None
     if repl is not None and len(repl) > 512:
-        raise ValueError("replacement_urn is too long (max 512 characters)")
+        raise InvalidDefinition("replacement_urn is too long (max 512 characters)")
 
     return {
         "lifecycle_status": status,

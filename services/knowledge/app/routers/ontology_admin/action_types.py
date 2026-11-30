@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core, writeback_targets
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
 )
@@ -25,7 +26,7 @@ async def _check_writeback(request: "ActionTypeRequest", authorization: Optional
             request.writeback_dataset, request.edits, writeback_targets.bearer_token(authorization)
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ActionTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ActionTypeValidationFailed') from exc
     except ConnectionError as exc:
         raise HolonError.unavailable('ConnectivityUnavailable', str(exc)) from exc
 logger = logging.getLogger("knowledge.ontology_admin")
@@ -96,7 +97,7 @@ async def create_action_type(
             notify_webhook=request.notify_webhook,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ActionTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ActionTypeValidationFailed') from exc
 
 
 @router.get("/action-types")
@@ -229,4 +230,4 @@ async def update_action_type(
             notify_webhook=request.notify_webhook,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ActionTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ActionTypeValidationFailed') from exc

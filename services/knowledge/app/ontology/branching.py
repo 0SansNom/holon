@@ -6,17 +6,13 @@ from typing import Optional
 
 import asyncpg
 
-from .object_types import get_object_type, get_object_type_version
-from .governance import ontology_write_lock
-from .urns import local_name, tenant_of
+from .errors import AlreadyExists, InvalidDefinition, StateConflict, UnknownReference
+from .governance import governed
 from .publishing import (
-    _assert_draft_is_current,
-    _invalidate_published_cache,
-    rebase_object_type_version,
-    _run_publish_validations,
-    _write_publish,
     precheck_project_scope,
     propose_object_type_version,
+    publish_checked_version,
+    rebase_object_type_version,
 )
 
 
@@ -60,7 +56,7 @@ async def create_branch(
     changes.
     """
     if await get_branch(pool, object_type_urn, branch_name) is not None:
-        raise ValueError(f"branch already exists: {branch_name!r}")
+        raise AlreadyExists(f"branch already exists: {branch_name!r}")
     draft = await propose_object_type_version(
         pool,
         object_type_urn=object_type_urn,
@@ -106,9 +102,9 @@ async def update_branch_draft(
     """
     branch = await get_branch(pool, object_type_urn, branch_name)
     if branch is None:
-        raise ValueError(f"unknown branch: {branch_name!r}")
+        raise UnknownReference(f"unknown branch: {branch_name!r}")
     if branch["status"] != "open":
-        raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
+        raise StateConflict(f"branch {branch_name!r} is {branch['status']}, not open")
     draft = await propose_object_type_version(
         pool,
         object_type_urn=object_type_urn,
@@ -135,9 +131,9 @@ async def rebase_branch(pool: asyncpg.Pool, *, object_type_urn: str, branch_name
     """Move an open branch's draft onto the current live version."""
     branch = await get_branch(pool, object_type_urn, branch_name)
     if branch is None:
-        raise ValueError(f"unknown branch: {branch_name!r}")
+        raise UnknownReference(f"unknown branch: {branch_name!r}")
     if branch["status"] != "open":
-        raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
+        raise StateConflict(f"branch {branch_name!r} is {branch['status']}, not open")
     draft = await rebase_object_type_version(pool, object_type_urn=object_type_urn, version=branch["version"])
     if draft["version"] != branch["version"]:
         await pool.execute(
@@ -172,24 +168,23 @@ async def review_branch(
     `open` for a follow-up `update_branch_draft`.
     """
     if decision not in ("approved", "changes_requested"):
-        raise ValueError(f"invalid decision: {decision!r} (must be 'approved' or 'changes_requested')")
+        raise InvalidDefinition(f"invalid decision: {decision!r} (must be 'approved' or 'changes_requested')")
     branch = await get_branch(pool, object_type_urn, branch_name)
     if branch is None:
-        raise ValueError(f"unknown branch: {branch_name!r}")
+        raise UnknownReference(f"unknown branch: {branch_name!r}")
     if branch["status"] != "open":
-        raise ValueError(f"branch {branch_name!r} is {branch['status']}, not open")
+        raise StateConflict(f"branch {branch_name!r} is {branch['status']}, not open")
 
     if decision == "approved":
         checked = await precheck_project_scope(
             pool, object_type_urn=object_type_urn, version=branch["version"],
             identity_url=identity_url, identity_token=identity_token,
         )
-        async with ontology_write_lock(pool, tenant_of(object_type_urn)):
-            await _merge_branch_unlocked(
-                pool, branch=branch, object_type_urn=object_type_urn, reviewer_urn=reviewer_urn,
-                note=note, identity_url=identity_url, identity_token=identity_token,
-                checked_project_urn=checked,
-            )
+        await _merge_branch(
+            pool, branch_name=branch_name, object_type_urn=object_type_urn, reviewer_urn=reviewer_urn,
+            note=note, identity_url=identity_url, identity_token=identity_token,
+            checked_project_urn=checked,
+        )
     else:
         await pool.execute(
             "INSERT INTO ontology_review (branch_id, tenant_id, reviewer_urn, decision, note) VALUES ($1, $2, $3, $4, $5)",
@@ -199,10 +194,11 @@ async def review_branch(
     return await get_branch(pool, object_type_urn, branch_name)
 
 
-async def _merge_branch_unlocked(
+@governed
+async def _merge_branch(
     pool: asyncpg.Pool,
     *,
-    branch: dict,
+    branch_name: str,
     object_type_urn: str,
     reviewer_urn: str,
     note: Optional[str],
@@ -210,77 +206,23 @@ async def _merge_branch_unlocked(
     identity_token: Optional[str],
     checked_project_urn: Optional[str] = None,
 ) -> None:
-    decision = "approved"
-    draft_version = branch["version"]
-    draft = await get_object_type_version(pool, object_type_urn, draft_version)
-    if draft is None:
-        raise ValueError(f"no version {draft_version} found for {object_type_urn}")
-    if draft["status"] == "published":
-        raise ValueError(f"version {draft_version} of {object_type_urn} is already published")
-
-    current = await get_object_type(pool, object_type_urn)
-    previous_version = current["version"] if current else None
-    if previous_version is not None and draft_version <= previous_version:
-        raise ValueError(
-            f"cannot publish version {draft_version} of {object_type_urn}: "
-            f"live is already at version {previous_version}"
-        )
-    _assert_draft_is_current(object_type_urn, draft, previous_version)
-    object_type_name = current["name"] if current else local_name(object_type_urn)
-    implements = draft.get("implements") or []
-    derived_properties = draft.get("derived_properties") or {}
-    project_urn = draft.get("project_urn")
-    markings = draft.get("markings") or []
-    property_formats = draft.get("property_formats") or {}
-    conditional_formats = draft.get("conditional_formats") or {}
-    property_types = draft.get("property_types") or {}
-    link_constraint_bindings = draft.get("link_constraint_bindings") or {}
-    interface_property_bindings = draft.get("interface_property_bindings") or {}
-
-    # Run validations outside the transaction — some make HTTP calls
-    # (`_validate_project_scope` via httpx) and holding a DB connection
-    # open for a remote request would waste a pool slot unnecessarily.
-    await _run_publish_validations(
+    """A merge is a publication of the branch's draft plus the review record
+    and the branch status, in one transaction."""
+    branch = await get_branch(pool, object_type_urn, branch_name)
+    if branch is None:
+        raise UnknownReference(f"unknown branch: {branch_name!r}")
+    if branch["status"] != "open":
+        raise StateConflict(f"branch {branch_name!r} is {branch['status']}, not open")
+    await publish_checked_version(
         pool,
-        draft=draft,
-        current=current,
-        object_type_name=object_type_name,
-        implements=implements,
-        derived_properties=derived_properties,
-        project_urn=project_urn,
-        markings=markings,
-        property_formats=property_formats,
-        conditional_formats=conditional_formats,
-        property_types=property_types,
-        link_constraint_bindings=link_constraint_bindings,
-        interface_property_bindings=interface_property_bindings,
+        object_type_urn=object_type_urn,
+        version=branch["version"],
         identity_url=identity_url,
         identity_token=identity_token,
         checked_project_urn=checked_project_urn,
     )
-
-    # Atomic: review record + publish + branch merge in one transaction.
-    # Previously split across two transactions; a crash between them left
-    # the branch `open` despite the publish having already succeeded.
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(
-            "INSERT INTO ontology_review (branch_id, tenant_id, reviewer_urn, decision, note) VALUES ($1, $2, $3, $4, $5)",
-            branch["id"], branch["tenant_id"], reviewer_urn, decision, note,
-        )
-        await _write_publish(
-            conn,
-            object_type_urn=object_type_urn,
-            version=draft_version,
-            draft=draft,
-            current=current,
-            previous_version=previous_version,
-            implements=implements,
-            derived_properties=derived_properties,
-            project_urn=project_urn,
-            markings=markings,
-            property_formats=property_formats,
-            conditional_formats=conditional_formats,
-            property_types=property_types,
-        )
-        await conn.execute("UPDATE ontology_branch SET status = 'merged' WHERE id = $1", branch["id"])
-    _invalidate_published_cache(object_type_urn, current=current, draft=draft)
+    await pool.execute(
+        "INSERT INTO ontology_review (branch_id, tenant_id, reviewer_urn, decision, note) VALUES ($1, $2, $3, $4, $5)",
+        branch["id"], branch["tenant_id"], reviewer_urn, "approved", note,
+    )
+    await pool.execute("UPDATE ontology_branch SET status = 'merged' WHERE id = $1", branch["id"])

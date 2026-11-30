@@ -280,15 +280,10 @@ async def _check_metadata_gaps(
 
 
 def _derived_path_break(relation_types: list[dict], object_type: str, path: list) -> str | None:
-    current = object_type
-    for hop in path:
-        relation = core._find_relation_by_link_name(relation_types, current, hop)
-        if relation is None:
-            return f"link {hop!r} no longer exists on {current!r}"
-        source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-        target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-        current = target if source == current else source
-    return None
+    walked = ontology.walk_link_path(relation_types, object_type, path)
+    if walked.broken_hop is None:
+        return None
+    return f"link {walked.broken_hop!r} no longer exists on {walked.broken_at!r}"
 
 
 async def _check_derived_properties(

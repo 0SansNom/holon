@@ -8,8 +8,10 @@ from typing import Any, Optional
 import asyncpg
 from holon_common import build_urn
 
+from .errors import InvalidDefinition, StateConflict, UnknownReference
 from .lifecycle import normalize_deprecation_metadata
 from .urns import validate_definition_name
+from .events import emits
 from .governance import governed
 from .value_type_validate import (  # noqa: F401
     BASE_TYPES,
@@ -36,7 +38,7 @@ def value_type_urn(tenant_id: str, name: str) -> str:
 def _normalize_api_name(api_name: Optional[str], name: str) -> str:
     cleaned = (api_name or "").strip() or name
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", cleaned):
-        raise ValueError(
+        raise InvalidDefinition(
             f"api_name {cleaned!r} must start with a letter and contain only letters, digits, underscores"
         )
     return cleaned
@@ -44,7 +46,7 @@ def _normalize_api_name(api_name: Optional[str], name: str) -> str:
 def _constraints_equal(a: Optional[list], b: Optional[list]) -> bool:
     return json.dumps(a or [], sort_keys=True) == json.dumps(b or [], sort_keys=True)
 
-async def _insert_revision(conn: asyncpg.Connection, row: dict) -> None:
+async def archive_value_type_revision(conn: asyncpg.Connection, row: dict) -> None:
     await conn.execute(
         """
         INSERT INTO value_type_revision (
@@ -72,7 +74,12 @@ async def _fetch_value_type(conn: asyncpg.Connection, tenant_id: str, name: str)
     row = await conn.fetchrow("SELECT * FROM value_type WHERE tenant_id = $1 AND name = $2", tenant_id, name)
     return _parse_row(row) if row else None
 
+async def _previous_value_type(arguments: dict) -> Optional[dict]:
+    return await get_value_type(arguments["pool"], arguments["tenant_id"], arguments["name"])
+
+
 @governed
+@emits("value_types", "created")
 async def create_value_type(
     pool: asyncpg.Pool,
     *,
@@ -94,7 +101,7 @@ async def create_value_type(
 ) -> dict:
     validate_definition_name(name, kind="ValueType")
     if base_type not in BASE_TYPES:
-        raise ValueError(f"unknown base_type: {base_type!r} (expected one of {sorted(BASE_TYPES)})")
+        raise UnknownReference(f"unknown base_type: {base_type!r} (expected one of {sorted(BASE_TYPES)})")
     dep = normalize_deprecation_metadata(
         lifecycle_status,
         deprecation_reason=deprecation_reason,
@@ -102,14 +109,14 @@ async def create_value_type(
         replacement_urn=replacement_urn,
     )
     if format_regex_match not in FORMAT_REGEX_MATCH_MODES:
-        raise ValueError(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
+        raise UnknownReference(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
     if format_regex is not None and base_type != "string":
-        raise ValueError(f"format_regex is only meaningful for base_type='string', not {base_type!r}")
+        raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {base_type!r}")
     if format_regex is not None:
         try:
             re.compile(format_regex)
         except re.error as exc:
-            raise ValueError(f"format_regex is not a valid regular expression: {exc}") from exc
+            raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     constraints = constraints or []
     _validate_constraints(base_type, constraints)
     resolved_api_name = _normalize_api_name(api_name, name)
@@ -144,10 +151,11 @@ async def create_value_type(
             )
             created = await _fetch_value_type(conn, tenant_id, name)
             assert created is not None
-            await _insert_revision(conn, created)
+            await archive_value_type_revision(conn, created)
     return created
 
 @governed
+@emits("value_types", "updated", previous=_previous_value_type)
 async def update_value_type(
     pool: asyncpg.Pool,
     *,
@@ -179,7 +187,7 @@ async def update_value_type(
     """
     current = await get_value_type(pool, tenant_id, name)
     if current is None:
-        raise ValueError(f"unknown value type: {name!r}")
+        raise UnknownReference(f"unknown value type: {name!r}")
 
     # None = leave unchanged; "" = clear (UI/API send empty string to drop a regex).
     if format_regex is None:
@@ -221,7 +229,7 @@ async def update_value_type(
     new_match = current.get("format_regex_match") or "full"
     if format_regex_match is not None:
         if format_regex_match not in FORMAT_REGEX_MATCH_MODES:
-            raise ValueError(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
+            raise UnknownReference(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
         new_match = format_regex_match
     if clear_project_urn:
         new_project_urn: Optional[str] = None
@@ -231,12 +239,12 @@ async def update_value_type(
         new_project_urn = current.get("project_urn")
 
     if new_format_regex is not None and current["base_type"] != "string":
-        raise ValueError(f"format_regex is only meaningful for base_type='string', not {current['base_type']!r}")
+        raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {current['base_type']!r}")
     if new_format_regex is not None:
         try:
             re.compile(new_format_regex)
         except re.error as exc:
-            raise ValueError(f"format_regex is not a valid regular expression: {exc}") from exc
+            raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     _validate_constraints(current["base_type"], new_constraints)
 
     constraint_changed = (
@@ -250,7 +258,7 @@ async def update_value_type(
         async with conn.transaction():
             # Ensure the live row's current version is archived before bumping.
             if constraint_changed:
-                await _insert_revision(conn, current)
+                await archive_value_type_revision(conn, current)
             await conn.execute(
                 """
                 UPDATE value_type SET
@@ -288,7 +296,7 @@ async def update_value_type(
             updated = await _fetch_value_type(conn, tenant_id, name)
             assert updated is not None
             if constraint_changed:
-                await _insert_revision(conn, updated)
+                await archive_value_type_revision(conn, updated)
     return updated
 
 def _parse_row(row: asyncpg.Record) -> dict:
@@ -457,11 +465,12 @@ async def value_type_usage(pool: asyncpg.Pool, tenant_id: str, name: str) -> lis
 
 
 @governed
+@emits("value_types", "deleted", previous=_previous_value_type)
 async def delete_value_type(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> bool:
     """Hard delete — used for SpiceDB seed compensation; prefer deprecate otherwise."""
     usage = await value_type_usage(pool, tenant_id, name)
     if usage:
-        raise ValueError(f"cannot delete value type {name!r}: still used by {', '.join(usage)}")
+        raise StateConflict(f"cannot delete value type {name!r}: still used by {', '.join(usage)}")
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(

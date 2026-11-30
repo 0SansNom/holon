@@ -13,6 +13,7 @@ import json
 
 import asyncpg
 
+from .errors import AlreadyExists, NotFound, UnknownReference
 from .object_types import resolve_object_type_urn
 from .urns import validate_definition_name
 from .governance import governed
@@ -30,7 +31,7 @@ async def create_object_type_group(
 ) -> dict:
     validate_definition_name(name, kind="ObjectTypeGroup")
     if await get_object_type_group(pool, tenant_id, name) is not None:
-        raise ValueError(f"an ObjectType group named {name!r} already exists")
+        raise AlreadyExists(f"an ObjectType group named {name!r} already exists")
     return await _write_object_type_group(
         pool, tenant_id=tenant_id, workspace_id=workspace_id, name=name,
         description=description, object_types=object_types,
@@ -48,7 +49,7 @@ async def _write_object_type_group(
 ) -> dict:
     for ot_name in object_types:
         if await resolve_object_type_urn(pool, tenant_id, ot_name) is None:
-            raise ValueError(f"unknown ObjectType: {ot_name}")
+            raise UnknownReference(f"unknown ObjectType: {ot_name}")
 
     await pool.execute(
         """
@@ -92,7 +93,7 @@ async def update_object_type_group(
 ) -> dict:
     existing = await get_object_type_group(pool, tenant_id, name)
     if existing is None:
-        raise ValueError(f"unknown ObjectType group: {name}")
+        raise NotFound(f"unknown ObjectType group: {name}")
     return await _write_object_type_group(
         pool,
         tenant_id=tenant_id,
@@ -112,4 +113,4 @@ async def delete_object_type_group(pool: asyncpg.Pool, tenant_id: str, name: str
     )
     # asyncpg returns e.g. "DELETE 0" / "DELETE 1"
     if result.endswith("0"):
-        raise ValueError(f"unknown ObjectType group: {name}")
+        raise NotFound(f"unknown ObjectType group: {name}")

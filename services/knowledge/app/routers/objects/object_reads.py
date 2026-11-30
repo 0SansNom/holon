@@ -225,7 +225,7 @@ async def _read_object_link(
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
     relation_types = await ontology.list_relation_types(core.pool, principal.tenant_id)
-    matched = core._find_relation_by_link_name(relation_types, object_type, link_name)
+    matched = ontology.find_relation_by_link_name(relation_types, object_type, link_name)
     if matched is None:
         raise HolonError.not_found('LinkNotFound', f"unknown link {link_name!r} on {object_type!r}", link_name=link_name, object_type=object_type)
 
@@ -285,7 +285,7 @@ async def get_object_link(
     """The named single-link accessor — `customer.orders`/
     `order.customer` access pattern, distinct from `get_object_graph`'s
     N-hop visualization: exactly one RelationType's related instance(s),
-    addressed by name instead of walked (`core._find_relation_by_link_name`
+    addressed by name instead of walked (`ontology.find_relation_by_link_name`
     resolves `link_name`). Works for any ObjectType via `core._type_handle`,
     same as the graph endpoint above.
     """
@@ -329,7 +329,7 @@ async def _mutate_link(
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
     relation_types = await ontology.list_relation_types(core.pool, principal.tenant_id)
-    matched = core._find_relation_by_link_name(relation_types, object_type, link_name)
+    matched = ontology.find_relation_by_link_name(relation_types, object_type, link_name)
     if matched is None:
         raise HolonError.not_found('LinkNotFound', f"unknown link {link_name!r} on {object_type!r}", link_name=link_name, object_type=object_type)
 

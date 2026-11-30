@@ -1,4 +1,4 @@
-"""Serialises ontology definition writes per tenant.
+"""Serialises ontology definition writes per tenant, and makes each one atomic.
 
 Cross-registry invariants (an ObjectType satisfies its interfaces, an
 interface binding points at a relation with the right cardinality, an
@@ -16,11 +16,18 @@ Two layers:
   tenant is ever spent on it. asyncpg's pool runs
   `pg_advisory_unlock_all()` on release, so a failed unlock cannot leak.
 
+The connection that holds the lock also holds one transaction. A governed
+function is handed that connection (`LockedPool`) in place of the pool, so
+its writes, the writes of any governed function it calls, and the new
+ontology version (`versions.py`) commit together or not at all. Work that
+must only happen once the change is visible to others — the catalog, the
+authorization graph — is queued with `after_commit` and runs after the
+commit, outside the lock. A rollback also drops the tenant's cached
+definitions, which may have been read inside the transaction.
+
 Re-entrant within one task: a governed write that calls another one reuses
-the lock. The hold is marked inactive on release, so a task spawned during
-the write and outliving it cannot write unlocked. On leaving the outermost
-lock after a successful write, the tenant's whole ontology is recorded as a
-new version (`versions.py`) while the lock is still held.
+the lock and the transaction. The hold is marked inactive on release, so a
+task spawned during the write and outliving it cannot write unlocked.
 """
 
 from __future__ import annotations
@@ -33,7 +40,7 @@ import time
 import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Awaitable, Callable, Optional
 
 import asyncpg
 
@@ -51,14 +58,50 @@ SYSTEM_ACTOR = "system"
 
 
 class _Hold:
-    __slots__ = ("active",)
+    __slots__ = ("active", "db", "before_commit", "after_commit")
 
-    def __init__(self) -> None:
+    def __init__(self, db: "LockedPool") -> None:
         self.active = True
+        self.db = db
+        self.before_commit: list[Callable[[], Awaitable[None]]] = []
+        self.after_commit: list[Callable[[], Awaitable[None]]] = []
+
+
+class LockedPool:
+    """The lock's connection, with the pool calls governed code makes.
+    `acquire()` hands back the same connection; `transaction()` nests as a
+    savepoint."""
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+
+    async def execute(self, *args, **kwargs):
+        return await self._conn.execute(*args, **kwargs)
+
+    async def executemany(self, *args, **kwargs):
+        return await self._conn.executemany(*args, **kwargs)
+
+    async def fetch(self, *args, **kwargs):
+        return await self._conn.fetch(*args, **kwargs)
+
+    async def fetchrow(self, *args, **kwargs):
+        return await self._conn.fetchrow(*args, **kwargs)
+
+    async def fetchval(self, *args, **kwargs):
+        return await self._conn.fetchval(*args, **kwargs)
+
+    def transaction(self, **kwargs):
+        return self._conn.transaction(**kwargs)
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+        yield self._conn
 
 
 _held: ContextVar[Optional[dict]] = ContextVar("ontology_locks_held", default=None)
+_replaying: ContextVar[bool] = ContextVar("ontology_replaying", default=False)
 _actor: ContextVar[Optional[str]] = ContextVar("ontology_actor", default=None)
+_workspace: ContextVar[Optional[str]] = ContextVar("ontology_workspace", default=None)
 # asyncio locks belong to one event loop.
 _local_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
@@ -84,6 +127,16 @@ def set_ontology_actor(actor_urn: Optional[str]) -> None:
 
 def current_actor() -> str:
     return _actor.get() or SYSTEM_ACTOR
+
+
+def set_ontology_workspace(workspace_id: Optional[str]) -> None:
+    """The workspace the current request acts in: where a definition it
+    creates is attached when the writer itself takes no workspace."""
+    _workspace.set(workspace_id)
+
+
+def current_workspace() -> Optional[str]:
+    return _workspace.get()
 
 
 def _lock_key(tenant_id: str) -> str:
@@ -115,50 +168,100 @@ async def _acquire(pool: asyncpg.Pool, key: str, deadline: float) -> asyncpg.Con
         backoff = min(backoff * 2, _MAX_BACKOFF)
 
 
-async def _record_version(conn: asyncpg.Connection, tenant_id: str) -> None:
-    from .versions import record_ontology_version
+def after_commit(callback: Callable[[], Awaitable[None]]) -> None:
+    """Runs `callback` once the current governed write has committed. A
+    failing callback is logged; the change it follows is already committed."""
+    hold = _current_hold()
+    if hold is None:
+        raise RuntimeError("after_commit outside a governed write")
+    if not _replaying.get():
+        hold.after_commit.append(callback)
 
-    last: Optional[BaseException] = None
-    for attempt in range(3):
+
+def before_commit(callback: Callable[[], Awaitable[None]]) -> None:
+    """Runs `callback` inside the governed write, just before it commits: a
+    failure rolls the whole write back. For external writes the definition
+    must not exist without (its authorization parent, for one)."""
+    hold = _current_hold()
+    if hold is None:
+        raise RuntimeError("before_commit outside a governed write")
+    if not _replaying.get():
+        hold.before_commit.append(callback)
+
+
+@asynccontextmanager
+async def replaying() -> AsyncIterator[None]:
+    """Writes made inside are a dry run (`registry.replay_create`): they queue
+    no before/after-commit steps."""
+    token = _replaying.set(True)
+    try:
+        yield
+    finally:
+        _replaying.reset(token)
+
+
+def _current_hold() -> Optional[_Hold]:
+    for hold in (_held.get() or {}).values():
+        if hold.active:
+            return hold
+    return None
+
+
+def locked_pool(tenant_id: str) -> Optional[LockedPool]:
+    """The connection of the governed write in progress for `tenant_id`."""
+    hold = (_held.get() or {}).get(tenant_id)
+    return hold.db if hold is not None and hold.active else None
+
+
+async def _run_after_commit(callbacks: list[Callable[[], Awaitable[None]]]) -> None:
+    for callback in callbacks:
         try:
-            await record_ontology_version(conn, tenant_id, actor_urn=current_actor())
-            return
-        except Exception as exc:
-            last = exc
-            await asyncio.sleep(0.05 * (attempt + 1))
-    # The definition write is already committed, and its epoch trigger
-    # moved with it, so other replicas drop their cache. The reconciler
-    # records the version history on its next pass.
-    logger.error(
-        "could not record ontology version for tenant %s after retries",
-        tenant_id,
-        exc_info=last,
-    )
+            await callback()
+        except Exception:
+            logger.exception("ontology after-commit step failed")
 
 
 @asynccontextmanager
 async def ontology_write_lock(
-    pool: asyncpg.Pool, tenant_id: str, *, wait_seconds: float = LOCK_WAIT_SECONDS
-) -> AsyncIterator[None]:
+    pool, tenant_id: str, *, wait_seconds: float = LOCK_WAIT_SECONDS
+) -> AsyncIterator[LockedPool]:
     held = _held.get() or {}
     existing = held.get(tenant_id)
     if existing is not None and existing.active:
-        yield
+        yield existing.db
         return
+    if isinstance(pool, LockedPool):
+        raise RuntimeError(f"a governed write for another tenant cannot lock {tenant_id}")
     deadline = time.monotonic() + wait_seconds
     local = _local_lock(tenant_id)
     try:
         await asyncio.wait_for(local.acquire(), timeout=max(wait_seconds, 0.001))
     except asyncio.TimeoutError:
         raise OntologyBusyError() from None
+    callbacks: list[Callable[[], Awaitable[None]]] = []
     try:
         key = _lock_key(tenant_id)
         conn = await _acquire(pool, key, deadline)
-        hold = _Hold()
+        hold = _Hold(LockedPool(conn))
         token = _held.set({**held, tenant_id: hold})
         try:
-            yield
-            await _record_version(conn, tenant_id)
+            transaction = conn.transaction()
+            await transaction.start()
+            try:
+                yield hold.db
+                for step in hold.before_commit:
+                    await step()
+                from .versions import record_ontology_version
+
+                await record_ontology_version(conn, tenant_id, actor_urn=current_actor())
+            except BaseException:
+                await transaction.rollback()
+                from . import definition_cache
+
+                definition_cache.drop_tenant(tenant_id)
+                raise
+            await transaction.commit()
+            callbacks = hold.after_commit
         finally:
             hold.active = False
             _held.reset(token)
@@ -168,20 +271,25 @@ async def ontology_write_lock(
                 await pool.release(conn)
     finally:
         local.release()
+    await _run_after_commit(callbacks)
 
 
 def governed(fn):
-    """Runs an ontology definition write under its tenant's lock. The tenant
-    comes from a `tenant_id` argument, else from `urn`/`object_type_urn`."""
+    """Runs an ontology definition write under its tenant's lock and in its
+    transaction: the function's `pool` argument is the lock's connection.
+    The tenant comes from a `tenant_id` argument, else from
+    `urn`/`object_type_urn`."""
     signature = inspect.signature(fn)
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
-        arguments = signature.bind(*args, **kwargs).arguments
+        bound = signature.bind(*args, **kwargs)
+        arguments = bound.arguments
         tenant_id = arguments.get("tenant_id") or tenant_of(
             arguments.get("urn") or arguments["object_type_urn"]
         )
-        async with ontology_write_lock(arguments["pool"], tenant_id):
-            return await fn(*args, **kwargs)
+        async with ontology_write_lock(arguments["pool"], tenant_id) as db:
+            arguments["pool"] = db
+            return await fn(*bound.args, **bound.kwargs)
 
     return wrapper

@@ -415,31 +415,6 @@ async def _resolve_relation_neighbors_many(
     return source_name, {current: children.get(current, []) for current in current_ids}
 
 
-def _find_relation_by_link_name(relation_types: list[dict], object_type: str, link_name: str) -> Optional[dict]:
-    """`link_name` matches a relation's forward or reverse accessor.
-
-    Forward (this type is the source): `source_api_name` when set, else the
-    local part of `name` (e.g. `Order.customer` → `customer`). Reverse (this
-    type is the target): `target_api_name` when set, else `target_property`.
-    Shared by `get_object_link` and `link_aggregate` — structural lookup only.
-    """
-    for relation in relation_types:
-        source_name = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-        target_name = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-        local_name = relation["name"].split(".", 1)[-1]
-        forward = (relation.get("source_api_name") or "").strip() or local_name
-        reverse = (relation.get("target_api_name") or "").strip() or relation.get("target_property")
-        if source_name == object_type and forward == link_name:
-            return relation
-        if target_name == object_type and reverse == link_name:
-            return relation
-        if source_name == object_type and local_name == link_name:
-            return relation
-        if target_name == object_type and relation.get("target_property") == link_name:
-            return relation
-    return None
-
-
 async def _resolve_many_by_ids(
     object_type: str,
     tenant_id: str,

@@ -3,57 +3,40 @@
 from __future__ import annotations
 
 import asyncio
-import sys
-import types
-from pathlib import Path
+import os
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-KNOWLEDGE_APP = REPO_ROOT / "services" / "knowledge" / "app"
+import pytest
 
-# Minimal package stubs so `from . import core, ontology` resolves.
-_app = types.ModuleType("app")
-_app.__path__ = [str(KNOWLEDGE_APP)]
-sys.modules.setdefault("app", _app)
-sys.modules.setdefault("app.core", types.ModuleType("app.core"))
-sys.modules.setdefault("app.ontology", types.ModuleType("app.ontology"))
-# Stub holon_common only when absent — never mutate a real loaded package
-# (``Principal = object`` on the live module poisoned other suites at collection).
-_stubbed_holon_common = "holon_common" not in sys.modules
-if _stubbed_holon_common:
-    _hc = types.ModuleType("holon_common")
-    _hc.Principal = object
-    sys.modules["holon_common"] = _hc
+for _key, _value in {
+    "HOLON_TENANT_ID": "acme", "HOLON_WORKSPACE_ID": "main", "HOLON_JWT_SECRET": "unit-test-jwt-secret-must-be-long",
+    "HOLON_ICEBERG_CATALOG_URI": "http://localhost:8181", "HOLON_ICEBERG_WAREHOUSE": "s3://warehouse",
+    "HOLON_S3_ENDPOINT": "http://localhost:9000", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
+    "AWS_REGION": "us-east-1",
+}.items():
+    os.environ.setdefault(_key, _value)
 
-# Prefer the knowledge app on sys.path so `import app.ontology_health` works.
-sys.path.insert(0, str(KNOWLEDGE_APP.parent))
+from app import core, function_registry, link_overlays  # noqa: E402
+from app.ontology_health import (  # noqa: E402
+    _ACTION_SPRAWL_THRESHOLD,
+    _check_action_functions,
+    _check_action_sprawl,
+    _check_derived_properties,
+    _check_metadata_gaps,
+)
 
-try:
-    from app.ontology_health import (  # noqa: E402
-        _ACTION_SPRAWL_THRESHOLD,
-        _check_action_functions,
-        _check_action_sprawl,
-        _check_derived_properties,
-        _check_metadata_gaps,
-    )
-finally:
-    # Later files in this directory import the real holon_common at collection.
-    if _stubbed_holon_common:
-        sys.modules.pop("holon_common", None)
+pytestmark = pytest.mark.unit
 
 
 def _run(coro):
     return asyncio.run(coro)
 
 
-def test_metadata_gaps_flags_missing_pk_title_and_mn_without_join() -> None:
-    link_overlays = types.ModuleType("app.link_overlays")
-
+def test_metadata_gaps_flags_missing_pk_title_and_mn_without_join(monkeypatch) -> None:
     async def count_overlays(*_args, **_kwargs):
         return 0
 
-    link_overlays.count_overlays = count_overlays
-    sys.modules["app.link_overlays"] = link_overlays
-    sys.modules["app.core"].pool = object()
+    monkeypatch.setattr(link_overlays, "count_overlays", count_overlays)
+    monkeypatch.setattr(core, "pool", object(), raising=False)
 
     findings = _run(
         _check_metadata_gaps(
@@ -133,18 +116,15 @@ def test_action_sprawl_ot_targeted_unchanged() -> None:
     assert findings[0]["object_type"] == "Supplier"
 
 
-def _stub_function_registry() -> None:
+def _stub_function_registry(monkeypatch) -> None:
     async def find_active_function_by_name(_pool, _tenant, name):
         return {"name": name} if name == "known" else None
 
-    function_registry = types.ModuleType("app.function_registry")
-    function_registry.find_active_function_by_name = find_active_function_by_name
-    sys.modules["app.function_registry"] = function_registry
-    sys.modules["app"].function_registry = function_registry
-    sys.modules["app.core"].pool = object()
+    monkeypatch.setattr(function_registry, "find_active_function_by_name", find_active_function_by_name)
+    monkeypatch.setattr(core, "pool", object(), raising=False)
 
 
-def test_derived_properties_flag_a_broken_path_and_a_missing_function() -> None:
+def test_derived_properties_flag_a_broken_path_and_a_missing_function(monkeypatch) -> None:
     relations = [{
         "name": "Order.customer",
         "source_object_type_urn": "hl:acme:main:object-type:Order",
@@ -152,16 +132,7 @@ def test_derived_properties_flag_a_broken_path_and_a_missing_function() -> None:
         "target_property": "orders",
     }]
 
-    def find(relation_types, object_type, link_name):
-        for relation in relation_types:
-            if object_type == "Order" and link_name == "customer":
-                return relation
-            if object_type == "Customer" and link_name == "orders":
-                return relation
-        return None
-
-    _stub_function_registry()
-    sys.modules["app.core"]._find_relation_by_link_name = find
+    _stub_function_registry(monkeypatch)
 
     findings = _run(_check_derived_properties(
         [
@@ -183,8 +154,8 @@ def test_derived_properties_flag_a_broken_path_and_a_missing_function() -> None:
     assert "'removed'" in details[1]
 
 
-def test_action_functions_that_do_not_resolve_are_reported() -> None:
-    _stub_function_registry()
+def test_action_functions_that_do_not_resolve_are_reported(monkeypatch) -> None:
+    _stub_function_registry(monkeypatch)
     findings = _run(_check_action_functions(
         [
             {"name": "Customer.a", "target_object_type": "Customer", "edit_function": "known"},

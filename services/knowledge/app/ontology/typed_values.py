@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import asyncpg
 
+from .errors import InvalidDefinition
 from . import shared_property_types as shared_property_types_module
 from . import value_types as value_types_module
 
@@ -57,7 +58,7 @@ async def _resolve_value_type(
     if revision is None:
         live = await _cached_get_value_type(pool, tenant_id, name, cache)
         if live is None or int(live.get("version") or 1) != version:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"Value Type {name!r} revision {version} pinned by this ObjectType no longer exists — "
                 f"republish the ObjectType to pin a current revision"
             )

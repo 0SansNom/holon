@@ -13,6 +13,7 @@ from holon_common import HolonError, Principal
 from ... import catalog, ontology, ontology_health
 from ... import core
 from ._auth import _authorize_ontology_governance, _link_object_type_to_project, _link_relation_type_to_project
+from ...ontology_http import ontology_http_error
 
 router = APIRouter()
 logger = logging.getLogger("knowledge.ontology_admin")
@@ -83,7 +84,7 @@ async def restore_ontology_version(
     except LookupError as exc:
         raise HolonError.not_found('OntologyVersionNotFound', str(exc)) from exc
     except ValueError as exc:
-        raise HolonError.conflict('OntologyRestoreBlocked', str(exc)) from exc
+        raise ontology_http_error(exc, "OntologyRestoreBlocked") from exc
     if result["changes"]:
         await ontology.ensure_authz_seeded_all(core.authz, core.pool, principal.tenant_id, workspace_id)
         for restored in result["object_types"]:

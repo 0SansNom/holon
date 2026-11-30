@@ -5,6 +5,7 @@ import json
 from typing import Optional
 
 
+from .errors import InvalidDefinition
 from .lifecycle import effective_lifecycle
 from .object_types import VALID_VISIBILITIES
 from .type_classes import normalize_type_classes
@@ -53,12 +54,12 @@ def _normalize_side_metadata(
     side: str,
 ) -> tuple[str, str, str, str]:
     if visibility not in VALID_VISIBILITIES:
-        raise ValueError(
+        raise InvalidDefinition(
             f"{side}_visibility must be one of {sorted(VALID_VISIBILITIES)} (got {visibility!r})"
         )
     api = (api_name or "").strip()
     if not api:
-        raise ValueError(f"{side}_api_name is required")
+        raise InvalidDefinition(f"{side}_api_name is required")
     return display_name or "", plural_display_name or "", api, visibility
 
 def _normalize_type_classes(type_classes: Optional[list[str]]) -> list[str]:
@@ -77,14 +78,14 @@ def _validate_storage(
     mid_target_property: Optional[str],
 ) -> None:
     if storage_kind not in VALID_STORAGE_KINDS:
-        raise ValueError(f"invalid storage_kind: {storage_kind!r} (must be one of {sorted(VALID_STORAGE_KINDS)})")
+        raise InvalidDefinition(f"invalid storage_kind: {storage_kind!r} (must be one of {sorted(VALID_STORAGE_KINDS)})")
     if storage_kind == "foreign_key":
         if not source_property:
-            raise ValueError("source_property is required for foreign_key storage")
+            raise InvalidDefinition("source_property is required for foreign_key storage")
         # The key lives on the source row, so each source reaches at most
         # one target: anything else is not what traversal will do.
         if cardinality not in FOREIGN_KEY_CARDINALITIES:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"foreign_key storage (key on the source) supports cardinality "
                 f"{sorted(FOREIGN_KEY_CARDINALITIES)}, not {cardinality!r} — "
                 f"swap source/target, or use join_dataset/object_backed for many_to_many"
@@ -92,11 +93,11 @@ def _validate_storage(
         return
     if storage_kind == "join_dataset":
         if cardinality != "many_to_many":
-            raise ValueError("join_dataset storage requires cardinality many_to_many")
+            raise InvalidDefinition("join_dataset storage requires cardinality many_to_many")
         if not join_dataset_urn or not join_source_column or not join_target_column:
-            raise ValueError("join_dataset requires join_dataset_urn, join_source_column, join_target_column")
+            raise InvalidDefinition("join_dataset requires join_dataset_urn, join_source_column, join_target_column")
         return
     # object_backed
     if not mid_object_type_urn or not mid_source_property or not mid_target_property:
-        raise ValueError("object_backed requires mid_object_type_urn, mid_source_property, mid_target_property")
+        raise InvalidDefinition("object_backed requires mid_object_type_urn, mid_source_property, mid_target_property")
 

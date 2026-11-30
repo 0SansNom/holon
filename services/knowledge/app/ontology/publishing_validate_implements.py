@@ -1,6 +1,8 @@
 """Implements / interface-tighten checks at ObjectType publish time."""
 from __future__ import annotations
 
+from .errors import InvalidDefinition, UnknownReference
+
 from typing import Optional
 
 import asyncpg
@@ -96,7 +98,7 @@ async def _validate_implements(
     if object_type_urn is None:
         matches = [ot["urn"] for ot in all_object_types if ot["name"] == object_type_name]
         if not matches:
-            raise ValueError(f"{object_type_name} cannot be checked against its interfaces: unknown ObjectType")
+            raise UnknownReference(f"{object_type_name} cannot be checked against its interfaces: unknown ObjectType")
         object_type_urn = matches[0]
     object_types_by_urn = {ot["urn"]: ot for ot in all_object_types}
     urn_by_name = {ot["name"]: ot["urn"] for ot in all_object_types}
@@ -121,7 +123,7 @@ async def _validate_implements(
         )
         prop_bindings = prop_bindings_by_interface.get(interface_name) or {}
         if prop_bindings and not isinstance(prop_bindings, dict):
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{object_type_name} cannot implement {interface_name!r}: "
                 f"interface_property_bindings[{interface_name!r}] must be an object"
             )
@@ -137,13 +139,13 @@ async def _validate_implements(
             except ValueError:
                 missing_properties.append(prop_name)
         if missing_properties:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{object_type_name} cannot implement {interface_name!r}: "
                 f"missing required propert{'y' if len(missing_properties) == 1 else 'ies'} {missing_properties}"
             )
         missing_actions = [a for a in interface["required_actions"] if a not in object_action_names]
         if missing_actions:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{object_type_name} cannot implement {interface_name!r}: "
                 f"missing required action{'s' if len(missing_actions) != 1 else ''} {missing_actions}"
             )
@@ -160,13 +162,13 @@ async def _validate_implements(
                     binding_path=prop_bindings.get(prop_name),
                 )
             except ValueError as exc:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"{object_type_name} cannot implement {interface_name!r}: {exc}"
                 ) from exc
             actual = property_type_binding_key(ot_rule) if ot_rule is not None else None
             if not await _property_binding_matches(pool, tenant_id, expected, actual):
                 kind, ref = expected
-                raise ValueError(
+                raise InvalidDefinition(
                     f"{object_type_name} cannot implement {interface_name!r}: "
                     f"property {prop_name!r} must be typed as {kind} {ref!r} "
                     f"(got {actual!r})"
@@ -174,7 +176,7 @@ async def _validate_implements(
 
         iface_bindings = bindings_by_interface.get(interface_name) or {}
         if not isinstance(iface_bindings, dict):
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{object_type_name} cannot implement {interface_name!r}: "
                 f"link_constraint_bindings[{interface_name!r}] must be an object"
             )
@@ -183,20 +185,20 @@ async def _validate_implements(
             relation_name = iface_bindings.get(api_name)
             if not relation_name:
                 if constraint.get("required"):
-                    raise ValueError(
+                    raise InvalidDefinition(
                         f"{object_type_name} cannot implement {interface_name!r}: "
                         f"missing required link binding for {api_name!r}"
                     )
                 continue
             relation = relations_by_name.get(relation_name)
             if relation is None:
-                raise ValueError(
+                raise UnknownReference(
                     f"{object_type_name} cannot implement {interface_name!r}: "
                     f"link {api_name!r} binds unknown RelationType {relation_name!r}"
                 )
             traversals = relation_traversals(relation, object_type_urn)
             if not traversals:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"{object_type_name} cannot implement {interface_name!r}: "
                     f"RelationType {relation_name!r} does not touch this ObjectType"
                 )
@@ -231,7 +233,7 @@ async def _validate_implements(
                 problems = []
                 break
             if problems:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"{object_type_name} cannot implement {interface_name!r}: " + "; ".join(problems)
                 )
 
@@ -321,7 +323,7 @@ async def assert_interface_tighten_compatible(
             failures.append(str(exc))
 
     if failures:
-        raise ValueError(
+        raise InvalidDefinition(
             f"cannot tighten interface {interface_name!r}: "
             f"{len(failures)} implementer(s) would break — " + "; ".join(failures)
         )
@@ -386,7 +388,7 @@ async def revalidate_relation_bindings(
         relation_overrides={relation_name: relation_override},
     )
     if failures:
-        raise ValueError(
+        raise InvalidDefinition(
             f"cannot change RelationType {relation_name!r}: "
             f"{len(failures)} implementer(s) would break — " + "; ".join(failures)
         )
@@ -410,7 +412,7 @@ async def assert_action_change_compatible(
     )
     if failures:
         verb = "remove" if new_action is None else "change"
-        raise ValueError(
+        raise InvalidDefinition(
             f"cannot {verb} ActionType {action_name!r}: "
             f"{len(failures)} implementer(s) would break — " + "; ".join(failures)
         )

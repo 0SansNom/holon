@@ -12,6 +12,8 @@ keyed by its content hash); a version is a manifest {registry: {name: hash}}.
 
 from __future__ import annotations
 
+from .errors import RestoreBlocked
+
 import asyncio
 import hashlib
 import json
@@ -26,22 +28,14 @@ logger = logging.getLogger(__name__)
 RECONCILE_INTERVAL_SECONDS = 60.0
 RECONCILER_ACTOR = "system:reconciler"
 
-# (snapshot key, table, key column, columns that are not definition content)
-_REGISTRIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
-    # `classification` is recomputed from the source data on every sync.
-    ("object_types", "object_type", "name", ("classification",)),
-    ("relation_types", "relation_type", "name", ()),
-    ("interfaces", "interface_type", "name", ()),
-    ("action_types", "action_type", "name", ()),
-    ("value_types", "value_type", "name", ()),
-    ("shared_property_types", "shared_property_type", "api_name", ()),
-    ("object_type_groups", "object_type_group", "name", ()),
-    ("object_sets", "object_set", "name", ()),
-    ("marking_categories", "marking_category", "name", ()),
-    ("markings", "marking", "name", ()),
-)
 _ALWAYS_EXCLUDED = ("tenant_id", "created_at")
-_TABLE = {key: (table, key_column) for key, table, key_column, _ in _REGISTRIES}
+
+
+def _registries():
+    from .registry import REGISTRIES
+
+    return REGISTRIES
+
 
 _restored_from: ContextVar[Optional[int]] = ContextVar("ontology_restored_from", default=None)
 _columns_cache: dict[str, frozenset[str]] = {}
@@ -61,8 +55,9 @@ def content_hash(value: Any) -> str:
 
 async def build_snapshot(conn, tenant_id: str) -> dict[str, dict[str, dict]]:
     snapshot: dict[str, dict[str, dict]] = {}
-    for key, table, key_column, excluded in _REGISTRIES:
-        drop = list(_ALWAYS_EXCLUDED + excluded)
+    for registry in _registries():
+        key, table, key_column = registry.key, registry.table, registry.key_column
+        drop = list(_ALWAYS_EXCLUDED + registry.excluded)
         rows = await conn.fetch(
             f"SELECT {key_column} AS _key, to_jsonb(t) - $2::text[] AS body "
             f"FROM {table} t WHERE tenant_id = $1 ORDER BY {key_column}",
@@ -235,7 +230,7 @@ async def diff_ontology_versions(pool, tenant_id: str, from_version: int, to_ver
 
 async def _tenants_with_definitions(pool) -> list[str]:
     rows = await pool.fetch(
-        " UNION ".join(f"SELECT tenant_id FROM {table}" for _, table, _, _ in _REGISTRIES)
+        " UNION ".join(f"SELECT tenant_id FROM {registry.table}" for registry in _registries())
     )
     return sorted({row["tenant_id"] for row in rows})
 
@@ -281,7 +276,7 @@ def _properties(ot: dict) -> set[str]:
 async def _restore_blockers(conn, tenant_id: str, live: dict, target: dict) -> list[str]:
     """Instance data that the target definitions would orphan."""
     from .properties import primary_key_column
-    from .publishing import _instance_state_keyed_by_primary_key
+    from .publishing import instance_state_keyed_by_primary_key
 
     problems: list[str] = []
     live_ots, target_ots = live["object_types"], target["object_types"]
@@ -306,7 +301,7 @@ async def _restore_blockers(conn, tenant_id: str, live: dict, target: dict) -> l
             for row in rows:
                 problems.append(f"ObjectType {name} would lose property {row['property_name']!r}, which has instance edits")
         if primary_key_column(before) != primary_key_column(after):
-            held = await _instance_state_keyed_by_primary_key(conn, {**before, "tenant_id": tenant_id})
+            held = await instance_state_keyed_by_primary_key(conn, {**before, "tenant_id": tenant_id})
             if held:
                 problems.append(f"ObjectType {name} would change its primary key while {', '.join(held)} exist")
     for name in sorted(set(live["relation_types"]) - set(target["relation_types"])):
@@ -325,7 +320,9 @@ async def _restore_blockers(conn, tenant_id: str, live: dict, target: dict) -> l
 
 async def _apply_registry(conn, tenant_id: str, key: str, live: dict, target: dict, *, update_skip=()) -> list[str]:
     """Makes one registry's rows equal to `target`; returns the names written."""
-    table, key_column = _TABLE[key]
+    from .registry import BY_KEY
+
+    table, key_column = BY_KEY[key].table, BY_KEY[key].key_column
     columns = await _columns(conn, table)
     for name in sorted(set(live) - set(target)):
         await conn.execute(f'DELETE FROM {table} WHERE tenant_id = $1 AND "{key_column}" = $2', tenant_id, name)
@@ -396,18 +393,63 @@ async def _finish_object_types(conn, tenant_id: str, live: dict, written: list[s
 async def _rebump_value_types(conn, tenant_id: str, live: dict, written: list[str]) -> None:
     """A Value Type whose content changes gets a new version, its previous
     content archived — version numbers are never reused for other content."""
-    from .value_types import _insert_revision
+    from .value_types import archive_value_type_revision
 
     for name in written:
         if name not in live:
             continue
-        await _insert_revision(conn, {**live[name], "tenant_id": tenant_id, "name": name})
+        await archive_value_type_revision(conn, {**live[name], "tenant_id": tenant_id, "name": name})
         await conn.execute(
             "UPDATE value_type SET version = GREATEST($3::int, COALESCE("
             "(SELECT MAX(version) FROM value_type_revision WHERE tenant_id = $1 AND name = $2), 0)) + 1 "
             "WHERE tenant_id = $1 AND name = $2",
             tenant_id, name, int(live[name].get("version") or 1),
         )
+
+
+async def _replay_object_type(conn, body: dict) -> None:
+    from .publishing import run_publish_validations
+
+    draft = {key: _decode(value) for key, value in body.items()}
+    project_urn = draft.get("project_urn")
+    await run_publish_validations(
+        conn,
+        draft=draft,
+        current=None,
+        object_type_name=draft["name"],
+        implements=draft.get("implements") or [],
+        derived_properties=draft.get("derived_properties") or {},
+        project_urn=project_urn,
+        markings=draft.get("markings") or [],
+        property_formats=draft.get("property_formats") or {},
+        conditional_formats=draft.get("conditional_formats") or {},
+        property_types=draft.get("property_types") or {},
+        link_constraint_bindings=draft.get("link_constraint_bindings") or {},
+        interface_property_bindings=draft.get("interface_property_bindings") or {},
+        checked_project_urn=project_urn,
+    )
+
+
+async def _replay_checks(conn, tenant_id: str, written: dict[str, list[str]], target: dict) -> None:
+    """Every restored definition passes the checks its registry runs when it
+    is created, against the restored state — or the restore is refused.
+    Identity is not called: a restore stays inside the database."""
+    from .registry import BY_KEY, replay_create
+
+    problems: list[str] = []
+    for key, names in written.items():
+        registry = BY_KEY[key]
+        for name in names:
+            body = target[key][name]
+            try:
+                if key == "object_types":
+                    await _replay_object_type(conn, {**body, "tenant_id": tenant_id})
+                elif registry.create is not None:
+                    await replay_create(conn, registry, tenant_id=tenant_id, name=name, body=body)
+            except ValueError as exc:
+                problems.append(f"{key} {name}: {exc}")
+    if problems:
+        raise RestoreBlocked("the restored ontology does not pass its own checks: " + "; ".join(problems))
 
 
 async def plan_restore(pool, tenant_id: str, version: int) -> dict:
@@ -437,11 +479,11 @@ async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
 
     token = _restored_from.set(version)
     try:
-        async with ontology_write_lock(pool, tenant_id):
-            row = await _version_row(pool, tenant_id, version)
+        async with ontology_write_lock(pool, tenant_id) as db:
+            row = await _version_row(db, tenant_id, version)
             if row is None:
                 raise LookupError(f"unknown ontology version: {version}")
-            async with pool.acquire() as conn, conn.transaction():
+            async with db.acquire() as conn:
                 target = await load_snapshot(conn, tenant_id, _decode(row["manifest"]))
                 live = await build_snapshot(conn, tenant_id)
                 changes = diff_snapshots(live, target)
@@ -449,7 +491,7 @@ async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
                     return {"restored_from": version, "changes": {}, "object_types": [], "relation_types": []}
                 blockers = await _restore_blockers(conn, tenant_id, live, target)
                 if blockers:
-                    raise ValueError(f"cannot restore version {version}: {'; '.join(blockers)}")
+                    raise RestoreBlocked(f"cannot restore version {version}: {'; '.join(blockers)}")
                 for name in sorted(set(live["object_types"]) - set(target["object_types"])):
                     await _remove_object_type_state(conn, live["object_types"][name]["urn"])
                 for name in sorted(set(live["relation_types"]) - set(target["relation_types"])):
@@ -461,14 +503,19 @@ async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
                         "DELETE FROM value_type_revision WHERE tenant_id = $1 AND name = $2", tenant_id, name
                     )
                 written: dict[str, list[str]] = {}
-                for key, _, _, _ in _REGISTRIES:
-                    written[key] = await _apply_registry(
-                        conn, tenant_id, key, live[key], target[key], update_skip=("version",),
-                    )
+                try:
+                    async with conn.transaction():
+                        for key in (registry.key for registry in _registries()):
+                            written[key] = await _apply_registry(
+                                conn, tenant_id, key, live[key], target[key], update_skip=("version",),
+                            )
+                except asyncpg.IntegrityConstraintViolationError as exc:
+                    raise RestoreBlocked(f"cannot restore version {version}: the database refuses it: {exc}") from exc
                 await _rebump_value_types(conn, tenant_id, live["value_types"], written["value_types"])
                 object_types = await _finish_object_types(
                     conn, tenant_id, live["object_types"], written["object_types"], target["object_types"],
                 )
+                await _replay_checks(conn, tenant_id, written, target)
             definition_cache.clear()
         return {
             "restored_from": version,

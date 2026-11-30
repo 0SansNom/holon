@@ -65,6 +65,8 @@ test-knowledge-unit:
 		tests/unit/knowledge/test_search_entitlements.py \
 		tests/unit/knowledge/test_search_render_hints.py \
 		tests/unit/knowledge/test_writeback_targets.py \
+		tests/unit/knowledge/test_ontology_errors.py \
+		tests/unit/knowledge/test_ontology_registry.py \
 		--cov=app.ontology.urns \
 		--cov=app.ontology.properties \
 		--cov=app.ontology.governance \
@@ -91,6 +93,11 @@ test-knowledge-unit:
 		--cov=app.search_documents \
 		--cov=app.search_query \
 		--cov=app.writeback_targets \
+		--cov=app.ontology_http \
+		--cov=app.ontology.errors \
+		--cov=app.ontology.links \
+		--cov=app.ontology.registry \
+		--cov=app.ontology.events \
 		--cov=app.glossary \
 		--cov=app.query_log \
 		--cov-report=term-missing --cov-fail-under=100

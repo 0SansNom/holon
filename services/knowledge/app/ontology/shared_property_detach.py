@@ -1,6 +1,8 @@
 """Detach Shared Property Types from ObjectType property_types on delete."""
 from __future__ import annotations
 
+from .errors import InvalidDefinition
+
 import json
 from typing import Any
 
@@ -43,7 +45,7 @@ def _local_rule_from_spt(spt: dict) -> dict:
     elif spt.get("value_type"):
         rule = {"kind": "value_type", "value_type": spt["value_type"]}
     else:
-        raise ValueError(f"shared property type {spt.get('api_name')!r} has no value_type or struct_properties")
+        raise InvalidDefinition(f"shared property type {spt.get('api_name')!r} has no value_type or struct_properties")
     if spt.get("visibility") and spt["visibility"] != "normal":
         rule["visibility"] = spt["visibility"]
     hints = spt.get("render_hints")
@@ -81,7 +83,7 @@ def _detach_spt_from_rule(rule: dict, api_name: str, spt: dict, *, leaf_resolver
                 # before that check existed, for instance).
                 nested = leaf_resolver.get(api_name) or spt
                 if not nested.get("value_type"):
-                    raise ValueError(
+                    raise InvalidDefinition(
                         f"shared property type {api_name!r} is struct-typed but is nested as a leaf "
                         f"in field {field_name!r} — this should be unreachable (struct-in-struct is "
                         f"rejected at publish time); refusing to silently corrupt the field's type"

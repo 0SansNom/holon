@@ -13,11 +13,10 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
     _authorize_value_type,
-    _link_value_type_to_project,
-    _seed_value_type_authz,
     _validate_optional_project_urn,
 )
 
@@ -73,17 +72,7 @@ async def create_value_type(request: ValueTypeRequest, principal: Principal = De
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ValueTypeValidationFailed', str(exc)) from exc
-    await _seed_value_type_authz(
-        tenant_id=principal.tenant_id,
-        workspace_id=workspace_id,
-        urn=created["urn"],
-        name=created["name"],
-    )
-    try:
-        await _link_value_type_to_project(created["urn"], created.get("project_urn"))
-    except Exception as exc:
-        raise HolonError.unavailable('Unavailable', f"Value Type created but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'ValueTypeValidationFailed') from exc
     return created
 
 
@@ -243,12 +232,7 @@ async def update_value_type(
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ValueTypeValidationFailed', str(exc)) from exc
-    if request.clear_project_urn or request.project_urn is not None:
-        try:
-            await _link_value_type_to_project(updated["urn"], updated.get("project_urn"))
-        except Exception as exc:
-            raise HolonError.unavailable('Unavailable', f"Value Type updated but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'ValueTypeValidationFailed') from exc
     return updated
 
 
@@ -280,4 +264,4 @@ async def deprecate_value_type(
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('ValueTypeValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'ValueTypeValidationFailed') from exc

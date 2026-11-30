@@ -14,6 +14,7 @@ from datetime import date, datetime
 import pytest
 
 from app.ontology import (
+    links,
     lifecycle,
     object_sets,
     properties,
@@ -635,19 +636,19 @@ def _derived(monkeypatch, specs, **kwargs):
 
 
 def test_derived_property_rules(monkeypatch):
-    assert derived._link_aggregate_path({}) == []
-    assert derived._link_aggregate_path({"path": ["orders"]}) == ["orders"]
+    assert derived.link_aggregate_path({}) == []
+    assert derived.link_aggregate_path({"path": ["orders"]}) == ["orders"]
     order = "hl:acme:main:object-type:Order"
     placed = _rel("Customer", "Order", "orders", reverse="customer", target_property="customer")
-    assert derived._find_relation_by_link_name([placed], "Customer", "orders") is placed
-    assert derived._find_relation_by_link_name([placed], "Order", "customer") is placed
+    assert links.find_relation_by_link_name([placed], "Customer", "orders") is placed
+    assert links.find_relation_by_link_name([placed], "Order", "customer") is placed
     bare = dict(placed, source_api_name="", target_api_name="")
-    assert derived._find_relation_by_link_name([bare], "Customer", "orders") is bare
-    assert derived._find_relation_by_link_name([bare], "Order", "customer") is bare
-    assert derived._find_relation_by_link_name([placed], "Customer", "missing") is None
+    assert links.find_relation_by_link_name([bare], "Customer", "orders") is bare
+    assert links.find_relation_by_link_name([bare], "Order", "customer") is bare
+    assert links.find_relation_by_link_name([placed], "Customer", "missing") is None
     fallback = dict(placed, source_api_name="purchases", target_api_name="buyer", target_property="buyer_id")
-    assert derived._find_relation_by_link_name([fallback], "Customer", "orders") is fallback
-    assert derived._find_relation_by_link_name([fallback], "Order", "buyer_id") is fallback
+    assert links.find_relation_by_link_name([fallback], "Customer", "orders") is fallback
+    assert links.find_relation_by_link_name([fallback], "Order", "buyer_id") is fallback
 
     _derived(monkeypatch, {"score": "scoreFn"}, functions={"scoreFn": {"name": "scoreFn"}})
     _raises(lambda: _derived(monkeypatch, {"score": "missing"}), "not a registered")
@@ -729,7 +730,7 @@ def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
         implements=[], derived_properties={}, project_urn=project, markings=[], property_formats={},
         conditional_formats={}, property_types={}, identity_url="http://identity", identity_token="t",
     )
-    asyncio.run(publishing._run_publish_validations(None, checked_project_urn=project, **common))
+    asyncio.run(publishing.run_publish_validations(None, checked_project_urn=project, **common))
     assert calls == []
-    asyncio.run(publishing._run_publish_validations(None, checked_project_urn=None, **common))
+    asyncio.run(publishing.run_publish_validations(None, checked_project_urn=None, **common))
     assert calls == [project]

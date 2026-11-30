@@ -10,9 +10,10 @@ import asyncpg
 
 from holon_common import Classification, most_restrictive
 
+from .errors import AlreadyExists, InvalidDefinition, StateConflict, UnknownReference
 from . import definition_cache
 from .urns import local_name, object_type_urn, tenant_of, validate_definition_name
-from .governance import governed, ontology_write_lock
+from .governance import governed
 from .properties import resolve_property_value
 from .lifecycle import (
     NON_DELETABLE_OBJECT_TYPE_STATUSES,
@@ -96,13 +97,13 @@ def validate_ot_metadata(
 ) -> dict:
     """Validate OT identity metadata. Returns normalized deprecation fields."""
     if visibility not in VALID_VISIBILITIES:
-        raise ValueError(f"invalid visibility: {visibility!r} (must be one of {sorted(VALID_VISIBILITIES)})")
+        raise InvalidDefinition(f"invalid visibility: {visibility!r} (must be one of {sorted(VALID_VISIBILITIES)})")
     if not primary_key:
-        raise ValueError("primary_key is required")
+        raise InvalidDefinition("primary_key is required")
     if primary_key not in property_mapping:
-        raise ValueError(f"primary_key {primary_key!r} must be a key in property_mapping")
+        raise InvalidDefinition(f"primary_key {primary_key!r} must be a key in property_mapping")
     if title_key and title_key not in property_mapping:
-        raise ValueError(f"title_key {title_key!r} must be a key in property_mapping")
+        raise InvalidDefinition(f"title_key {title_key!r} must be a key in property_mapping")
     return normalize_deprecation_metadata(
         lifecycle_status,
         deprecation_reason=deprecation_reason,
@@ -235,7 +236,7 @@ async def create_object_type(
             dep["deprecation_reason"], dep["deprecation_deadline"], dep["replacement_urn"],
         )
         if inserted is None:
-            raise ValueError(f"an ObjectType named {name!r} already exists")
+            raise AlreadyExists(f"an ObjectType named {name!r} already exists")
         await sync_classifications(conn, urn)
         await snapshot_initial_version(conn, urn)
     definition_cache.invalidate_object_type(urn=urn, tenant_id=tenant_id)
@@ -403,20 +404,16 @@ async def _incoming_references(conn: asyncpg.Connection, urn: str) -> list[str]:
     return refs
 
 
+@governed
 async def delete_object_type(pool: asyncpg.Pool, urn: str) -> None:
     """Delete an ObjectType that never left version 1 and nothing references."""
-    async with ontology_write_lock(pool, tenant_of(urn)):
-        await _delete_object_type_unlocked(pool, urn)
     definition_cache.invalidate_object_type(urn=urn)
-
-
-async def _delete_object_type_unlocked(pool: asyncpg.Pool, urn: str) -> None:
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             "SELECT lifecycle_status FROM object_type WHERE urn = $1 FOR UPDATE", urn
         )
         if row is None:
-            raise ValueError(f"unknown ObjectType: {urn}")
+            raise UnknownReference(f"unknown ObjectType: {urn}")
         # Version 1 is the creation snapshot; anything beyond it means the
         # type entered governance (a proposal or a publish).
         version_count = await conn.fetchval(
@@ -424,24 +421,24 @@ async def _delete_object_type_unlocked(pool: asyncpg.Pool, urn: str) -> None:
         )
         if version_count:
             if (row["lifecycle_status"] or "experimental") in NON_DELETABLE_OBJECT_TYPE_STATUSES:
-                raise ValueError(
+                raise StateConflict(
                     "cannot delete an active ObjectType — set lifecycle_status to deprecated "
                     "(or experimental) first"
                 )
-            raise ValueError(
+            raise StateConflict(
                 f"refusing to delete {urn}: {version_count} object_type_version row(s) already exist"
             )
         branch_count = await conn.fetchval(
             "SELECT COUNT(*) FROM ontology_branch WHERE object_type_urn = $1", urn
         )
         if branch_count:
-            raise ValueError(f"refusing to delete {urn}: {branch_count} ontology_branch row(s) already exist")
+            raise StateConflict(f"refusing to delete {urn}: {branch_count} ontology_branch row(s) already exist")
         refs = await _incoming_references(conn, urn)
         if refs:
-            raise ValueError(f"refusing to delete {urn}: still referenced by {', '.join(refs)}")
+            raise StateConflict(f"refusing to delete {urn}: still referenced by {', '.join(refs)}")
         await conn.execute("DELETE FROM object_type_version WHERE object_type_urn = $1", urn)
         await conn.execute("DELETE FROM object_type_property WHERE object_type_urn = $1", urn)
         await conn.execute("DELETE FROM instance_marking WHERE object_type_urn = $1", urn)
         result = await conn.execute("DELETE FROM object_type WHERE urn = $1", urn)
         if result == "DELETE 0":
-            raise ValueError(f"unknown ObjectType: {urn}")
+            raise UnknownReference(f"unknown ObjectType: {urn}")

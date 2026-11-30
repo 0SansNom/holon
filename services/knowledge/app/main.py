@@ -57,6 +57,9 @@ from .routers import objects as objects_router
 from .routers import ontology_admin as ontology_admin_router
 from .routers import plugins as plugins_router
 from .core import ICEBERG_CONFIG, TENANT_ID, WORKSPACE_ID
+from . import ontology_effects
+
+ontology_effects.register()
 
 SERVICE_NAME = "knowledge-platform"
 configure_json_logging(SERVICE_NAME)
@@ -83,6 +86,11 @@ async def lifespan(app: FastAPI):
         app, db_url=DB_URL, migrations_dir=Path(__file__).parent / "migrations", deps_module=core
     )
     reset_durable_audit(app.state.pool)
+    from .ontology.registry import ensure_epoch_triggers
+
+    fixed = await ensure_epoch_triggers(app.state.pool)
+    if fixed:
+        logger.warning("ontology epoch trigger was missing on %s; created it", ", ".join(fixed))
     wire_authz(
         app,
         spicedb_url=SPICEDB_URL,

@@ -366,14 +366,33 @@ def test_runtime_validation_uses_the_pinned_revision(monkeypatch):
 # --- governance lock ---
 
 
+class _Transaction:
+    def __init__(self, pool):
+        self.pool = pool
+
+    async def start(self):
+        self.pool.events.append("begin")
+
+    async def commit(self):
+        self.pool.events.append("commit")
+
+    async def rollback(self):
+        self.pool.events.append("rollback")
+
+
 class _LockPool:
-    """Fake pool: one tenant lock, counts connections in use."""
+    """Fake pool: one tenant lock, counts connections in use, logs the
+    transaction the lock's connection holds."""
 
     def __init__(self, busy_attempts: int):
         self.busy_attempts = busy_attempts
         self.in_use = 0
         self.max_in_use = 0
         self.unlocked = False
+        self.events: list[str] = []
+
+    def transaction(self):
+        return _Transaction(self)
 
     async def acquire(self):
         self.in_use += 1
@@ -397,6 +416,7 @@ def test_lock_waiters_give_their_connection_back(monkeypatch):
     from app.ontology import governance
 
     monkeypatch.setattr(governance, "_FIRST_BACKOFF", 0)
+    monkeypatch.setattr(versions, "record_ontology_version", lambda conn, tenant_id, **kw: asyncio.sleep(0))
     pool = _LockPool(busy_attempts=3)
 
     async def _use():
@@ -546,48 +566,57 @@ def test_content_hash_ignores_key_order():
     assert versions.content_hash({"a": 1}) != versions.content_hash({"a": 2})
 
 
-def test_lock_is_reentrant_and_records_once_at_the_outermost_exit(monkeypatch):
+def test_lock_is_reentrant_and_records_once_inside_the_transaction(monkeypatch):
     from app.ontology import governance
 
-    recorded: list[str] = []
+    pool = _LockPool(busy_attempts=0)
 
-    async def _record(conn, tenant_id):
+    async def _record(conn, tenant_id, **kwargs):
+        pool.events.append(f"record {tenant_id}")
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T) as outer:
+            async with governance.ontology_write_lock(pool, T) as inner:
+                assert pool.in_use == 1 and inner is outer
+            assert pool.events == ["begin"]
+
+    _run(_use())
+    assert pool.events == ["begin", f"record {T}", "commit"] and pool.in_use == 0
+
+
+def test_failed_write_rolls_back_records_nothing_and_drops_the_cache(monkeypatch):
+    from app.ontology import definition_cache, governance
+
+    pool = _LockPool(busy_attempts=0)
+    recorded: list[str] = []
+    after: list[str] = []
+
+    async def _record(conn, tenant_id, **kwargs):
         recorded.append(tenant_id)
 
-    monkeypatch.setattr(governance, "_record_version", _record)
-    pool = _LockPool(busy_attempts=0)
+    async def _after():
+        after.append("ran")
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+    definition_cache.put(definition_cache.object_type_name_key(T, "Read"), "inside the transaction")
 
     async def _use():
         async with governance.ontology_write_lock(pool, T):
-            async with governance.ontology_write_lock(pool, T):
-                assert pool.in_use == 1
-            assert recorded == []
-
-    _run(_use())
-    assert recorded == [T] and pool.in_use == 0
-
-
-def test_failed_write_records_nothing(monkeypatch):
-    from app.ontology import governance
-
-    recorded: list[str] = []
-
-    async def _record(conn, tenant_id):
-        recorded.append(tenant_id)
-
-    monkeypatch.setattr(governance, "_record_version", _record)
-
-    async def _use():
-        async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T):
+            governance.after_commit(_after)
             raise ValueError("refused")
 
     with pytest.raises(ValueError, match="refused"):
         _run(_use())
-    assert recorded == []
+    assert recorded == [] and after == [] and pool.events == ["begin", "rollback"]
+    assert not definition_cache.has(definition_cache.object_type_name_key(T, "Read"))
 
 
-def test_recording_failure_does_not_fail_the_committed_write(monkeypatch):
+def test_a_write_whose_version_cannot_be_recorded_is_rolled_back(monkeypatch):
     from app.ontology import governance
+
+    pool = _LockPool(busy_attempts=0)
 
     async def _boom(conn, tenant_id, **kwargs):
         raise RuntimeError("db down")
@@ -595,10 +624,61 @@ def test_recording_failure_does_not_fail_the_committed_write(monkeypatch):
     monkeypatch.setattr(versions, "record_ontology_version", _boom)
 
     async def _use():
-        async with governance.ontology_write_lock(_LockPool(busy_attempts=0), T):
+        async with governance.ontology_write_lock(pool, T):
             return "ok"
 
+    with pytest.raises(RuntimeError, match="db down"):
+        _run(_use())
+    assert pool.events == ["begin", "rollback"] and pool.unlocked
+
+
+def test_after_commit_steps_run_once_committed_and_unlocked(monkeypatch):
+    from app.ontology import governance
+
+    pool = _LockPool(busy_attempts=0)
+
+    async def _record(conn, tenant_id, **kwargs):
+        return None
+
+    async def _step():
+        pool.events.append(f"after, locked={governance.locked_pool(T) is not None}")
+
+    async def _failing():
+        raise RuntimeError("catalog down")
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            governance.after_commit(_failing)
+            governance.after_commit(_step)
+
     _run(_use())
+    assert pool.events == ["begin", "commit", "after, locked=False"]
+    with pytest.raises(RuntimeError, match="outside a governed write"):
+        governance.after_commit(_step)
+
+
+def test_governed_functions_write_on_the_lock_connection(monkeypatch):
+    from app.ontology import governance
+
+    pool = _LockPool(busy_attempts=0)
+    seen = {}
+
+    async def _record(conn, tenant_id, **kwargs):
+        return None
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+
+    @governance.governed
+    async def write(pool, *, tenant_id):
+        seen["pool"] = pool
+        async with pool.acquire() as conn:
+            seen["conn"] = conn
+        return "written"
+
+    assert _run(write(pool, tenant_id=T)) == "written"
+    assert isinstance(seen["pool"], governance.LockedPool) and seen["conn"] is pool
 
 
 def test_governed_resolves_the_tenant_from_arguments(monkeypatch):
@@ -653,7 +733,7 @@ def test_lock_probe_failure_gives_the_connection_back():
 def test_lock_hold_does_not_outlive_the_lock(monkeypatch):
     from app.ontology import governance
 
-    monkeypatch.setattr(governance, "_record_version", lambda conn, tenant_id: asyncio.sleep(0))
+    monkeypatch.setattr(versions, "record_ontology_version", lambda conn, tenant_id, **kw: asyncio.sleep(0))
     pool = _LockPool(busy_attempts=0)
     leaked = {}
 
@@ -669,7 +749,7 @@ def test_lock_hold_does_not_outlive_the_lock(monkeypatch):
 def test_waiters_are_served_in_arrival_order(monkeypatch):
     from app.ontology import governance
 
-    monkeypatch.setattr(governance, "_record_version", lambda conn, tenant_id: asyncio.sleep(0))
+    monkeypatch.setattr(versions, "record_ontology_version", lambda conn, tenant_id, **kw: asyncio.sleep(0))
     pool = _LockPool(busy_attempts=0)
     order: list[int] = []
 
@@ -767,3 +847,74 @@ def test_successful_recording_uses_the_request_actor(monkeypatch):
 
     _run(_use())
     assert calls == [(T, "hl:acme:global:user:msmith")]
+
+
+def test_the_locked_pool_forwards_to_the_lock_connection(monkeypatch):
+    from app.ontology import governance
+
+    class _Conn:
+        def __init__(self):
+            self.calls = []
+
+        def __getattr__(self, name):
+            async def call(*args, **kwargs):
+                self.calls.append(name)
+                return name
+            return call
+
+        def transaction(self, **kwargs):
+            self.calls.append("transaction")
+            return "tx"
+
+    conn = _Conn()
+    db = governance.LockedPool(conn)
+
+    async def _use():
+        for name in ("execute", "executemany", "fetch", "fetchrow", "fetchval"):
+            assert await getattr(db, name)("SELECT 1") == name
+        assert db.transaction() == "tx"
+
+    _run(_use())
+    assert conn.calls == ["execute", "executemany", "fetch", "fetchrow", "fetchval", "transaction"]
+
+    async def _other_tenant():
+        async with governance.ontology_write_lock(db, "globex"):
+            pass
+
+    with pytest.raises(RuntimeError, match="cannot lock globex"):
+        _run(_other_tenant())
+
+
+def test_before_commit_steps_run_last_inside_the_write_and_can_roll_it_back(monkeypatch):
+    from app.ontology import governance
+
+    async def _record(conn, tenant_id, **kwargs):
+        pool.events.append("record")
+
+    monkeypatch.setattr(versions, "record_ontology_version", _record)
+
+    pool = _LockPool(busy_attempts=0)
+
+    async def _parent():
+        pool.events.append("authz parent")
+
+    async def _write():
+        async with governance.ontology_write_lock(pool, T):
+            governance.before_commit(_parent)
+            pool.events.append("write")
+
+    _run(_write())
+    assert pool.events == ["begin", "write", "authz parent", "record", "commit"]
+
+    pool = _LockPool(busy_attempts=0)
+
+    async def _spicedb_down():
+        raise RuntimeError("spicedb down")
+
+    async def _refused():
+        async with governance.ontology_write_lock(pool, T):
+            governance.before_commit(_spicedb_down)
+
+    with pytest.raises(RuntimeError, match="spicedb down"):
+        _run(_refused())
+    assert pool.events == ["begin", "rollback"]

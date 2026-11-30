@@ -1,20 +1,15 @@
-"""Conceptual ontology — self-serve ObjectTypes and RelationTypes.
+"""The ontology: definitions, their governance and their history.
 
-Split into this package, one submodule per sub-domain (`urns`,
-`object_types`, `interfaces`, `markings`, `publishing`, `branching`,
-`relation_types`, `authz_seed`). This `__init__.py` re-exports the entire
-public surface so every `ontology.X(...)`-style call (module-qualified,
-not `from .ontology import X`) elsewhere in this service works
-byte-for-byte regardless of which submodule actually defines it.
+Every definition write goes through `governance.governed`: one tenant lock,
+one transaction on the lock's connection, and the new ontology version
+recorded in that same transaction. The live `object_type` row is written by
+publication (`publish_object_type_version`, which a branch merge also goes
+through), by restoring an ontology version, and by the classification
+sync after ingest; nothing else changes it.
 
-**Ontology lifecycle** (versioning/publication) governs every change:
-`propose_object_type_version` creates a `draft` in `object_type_version`
-(its own append-only history, one row per version);
-`publish_object_type_version` is the only thing that ever updates the
-live `object_type` row everything else reads (`resolver.py`/
-`serving_store.py`/`search.py`/every endpoint) — same draft-then-promote
-discipline as Application Builder's own versioning, and the same
-workspace-`approve` governance gate `create_relation_type` already uses.
+Refusals are typed (`errors`); routers translate them with
+`ontology_http.ontology_http_error`. Link names resolve in one place
+(`links`). This module lists what the rest of the service may call.
 """
 
 from __future__ import annotations
@@ -103,7 +98,9 @@ from .typed_values import (
     validate_value_type_casts,
 )
 from .action_types import create_action_type, get_action_type, list_action_types
-from .governance import OntologyBusyError, ontology_write_lock, set_ontology_actor
+from .links import find_relation_by_link_name, far_end_urn, walk_link_path
+from .publishing_validate_derived import link_aggregate_path
+from .governance import OntologyBusyError, ontology_write_lock, set_ontology_actor, set_ontology_workspace
 from .urns import local_name, tenant_of, workspace_of
 from .versions import (
     diff_ontology_versions,
@@ -234,6 +231,10 @@ __all__ = [
     "shared_property_type_urn",
     "update_shared_property_type",
     "create_action_type",
+    "find_relation_by_link_name",
+    "far_end_urn",
+    "walk_link_path",
+    "link_aggregate_path",
     "get_action_type",
     "list_action_types",
     "propose_object_type_version",
@@ -248,6 +249,7 @@ __all__ = [
     "restore_ontology_version",
     "OntologyBusyError",
     "set_ontology_actor",
+    "set_ontology_workspace",
     "ontology_write_lock",
     "local_name",
     "tenant_of",

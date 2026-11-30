@@ -30,7 +30,6 @@ from .derived import (
     _apply_derived_properties as _apply_derived_properties,
     _compute_link_aggregate as _compute_link_aggregate,
     _compute_struct_reducer as _compute_struct_reducer,
-    _link_aggregate_path as _link_aggregate_path,
     _reduce_array as _reduce_array,
     _skip_derived_property as _skip_derived_property,
 )
@@ -42,7 +41,6 @@ from .masking import (
     _parse_struct_or_array as _parse_struct_or_array,
 )
 from .reads import (
-    _find_relation_by_link_name as _find_relation_by_link_name,
     _fk_filtered_fetch as _fk_filtered_fetch,
     _resolve_join_dataset_neighbors as _resolve_join_dataset_neighbors,
     _resolve_many as _resolve_many,
@@ -87,8 +85,11 @@ async def current_workspace(
     workspace_id: Optional[str] = Query(None, alias="workspaceId"),
     x_holon_workspace_id: Optional[str] = Header(None, alias="X-Holon-Workspace-Id"),
 ) -> str:
-    """Resolve the target workspace ID from query params, header, or default."""
-    return workspace_id or x_holon_workspace_id or WORKSPACE_ID
+    """Resolve the target workspace ID from query params, header, or default.
+    Also the workspace the request's ontology writes attach new definitions to."""
+    resolved = workspace_id or x_holon_workspace_id or WORKSPACE_ID
+    ontology.set_ontology_workspace(resolved)
+    return resolved
 
 
 class _NotReady:

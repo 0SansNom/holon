@@ -15,6 +15,7 @@ from holon_common.correlation import current_correlation_id
 
 from ... import catalog, ontology, resolver
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
     _authorize_workspace_read,
@@ -146,7 +147,7 @@ async def generate_join_dataset(
             **core.ICEBERG_CONFIG,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('DatasetValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'DatasetValidationFailed') from exc
     payload = join_datasets.catalog_payload(
         tenant_id=principal.tenant_id, workspace_id=workspace_id, result=result
     )
