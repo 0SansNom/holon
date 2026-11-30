@@ -175,6 +175,49 @@ def test_same_workspace_id_on_another_tenant_is_created_here():
     assert any("INSERT INTO workspace" in sql for sql in insert_sqls)
 
 
+def test_group_workspace_admin_expands_to_direct_tenant_admins():
+    from app.seed import _backfill_tenant_admins
+
+    group = "hl:acme:global:group:finance"
+    member = "hl:acme:global:user:ada"
+    writes: list[dict] = []
+
+    def fetch(query, *_args):
+        if "FROM tenant" in query:
+            return [{"tenant_id": "acme"}]
+        if "FROM workspace" in query:
+            return [{"workspace_id": "main", "tenant_id": "acme"}]
+        return []
+
+    async def read(**kwargs):
+        if kwargs["resource_type"] == "tenant":
+            return []
+        if kwargs["resource_type"] == "workspace":
+            return [{
+                "subject": {
+                    "optionalRelation": "member",
+                    "object": {"objectType": "principal", "objectId": spicedb_object_id(group)},
+                },
+            }]
+        return [{
+            "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(member)}},
+        }]
+
+    pool = _pool(fetchrow=AsyncMock(return_value=None), fetch=fetch)
+    authz = _authz()
+    authz.read_relationships = read
+    authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs))
+
+    asyncio.run(_backfill_tenant_admins(pool, authz))
+
+    assert writes == [{
+        "resource_type": "tenant",
+        "resource_urn": "hl:acme:global:tenant:acme",
+        "relation": "admin",
+        "subject_urn": member,
+    }]
+
+
 def test_empty_instance_requires_bootstrap_secret_in_every_env(monkeypatch):
     monkeypatch.delenv("HOLON_BOOTSTRAP_ADMIN_SECRET", raising=False)
 

@@ -294,10 +294,26 @@ async def _backfill_tenant_admins(pool: asyncpg.Pool, authz) -> None:
             object_id = obj.get("objectId") or ""
             if not object_id:
                 continue
-            await authz.write_relationship(
-                resource_type="tenant",
-                resource_urn=t_urn,
-                relation="admin",
-                subject_urn=urn_from_spicedb_object_id(object_id),
-                optional_subject_relation=subject.get("optionalRelation"),
-            )
+            subject_urn = urn_from_spicedb_object_id(object_id)
+            if subject.get("optionalRelation") == "member":
+                # tenant#admin is a direct principal. A group admin expands to its members.
+                members = await authz.read_relationships(
+                    resource_type="principal", resource_urn=subject_urn, relation="member",
+                )
+                for member in members:
+                    member_subject = member.get("subject") or {}
+                    if member_subject.get("optionalRelation"):
+                        continue
+                    member_obj = member_subject.get("object") or {}
+                    if member_obj.get("objectType") != "principal":
+                        continue
+                    member_id = member_obj.get("objectId") or ""
+                    if not member_id:
+                        continue
+                    await _grant_tenant_admin(
+                        authz,
+                        tenant_urn_value=t_urn,
+                        subject_urn=urn_from_spicedb_object_id(member_id),
+                    )
+                continue
+            await _grant_tenant_admin(authz, tenant_urn_value=t_urn, subject_urn=subject_urn)

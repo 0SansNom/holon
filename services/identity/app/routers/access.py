@@ -102,7 +102,7 @@ async def list_workspace_access(
 async def create_project_endpoint(request: CreateProjectRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Create a project within a workspace."""
     tid, wid = await _resolve_workspace_governance(
-        principal, tenant_id=principal.tenant_id, workspace_id=None
+        principal, tenant_id=principal.tenant_id, workspace_id=request.workspace_id
     )
     urn = project_urn(tid, wid, request.name)
     if await get_project(deps.pool, urn) is not None:

@@ -69,16 +69,22 @@ async def tenants_list(principal: Principal = Depends(current_principal)) -> lis
 async def tenants_create(request: CreateTenantRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Create a new tenant."""
     await _authorize_bootstrap_governance(principal)
-    if await get_tenant(deps.pool, request.tenant_id) is not None:
-        raise HolonError.conflict('TenantAlreadyExists', f"tenant already exists: {request.tenant_id}")
-    created = await create_tenant(deps.pool, tenant_id=request.tenant_id, display_name=request.display_name)
     t_urn = tenant_urn(request.tenant_id)
-    await deps.authz.write_relationship(
-        resource_type="tenant", resource_urn=t_urn, relation="admin", subject_urn=principal.urn,
-    )
-    await deps.authz.write_relationship(
-        resource_type="tenant", resource_urn=t_urn, relation="member", subject_urn=principal.urn,
-    )
+    existing = await get_tenant(deps.pool, request.tenant_id)
+    if existing is not None:
+        admins = await deps.authz.read_relationships(
+            resource_type="tenant", resource_urn=t_urn, relation="admin",
+        )
+        if admins:
+            raise HolonError.conflict('TenantAlreadyExists', f"tenant already exists: {request.tenant_id}")
+        await _grant_new_tenant(t_urn, principal.urn)
+        return existing
+    created = await create_tenant(deps.pool, tenant_id=request.tenant_id, display_name=request.display_name)
+    try:
+        await _grant_new_tenant(t_urn, principal.urn)
+    except Exception:
+        await deps.pool.execute("DELETE FROM tenant WHERE tenant_id = $1", request.tenant_id)
+        raise
     return created
 
 
@@ -165,20 +171,40 @@ async def workspaces_create(
 
 @router.post("/workspaces/{workspace_id}/status")
 async def workspaces_set_status(
-    workspace_id: str, request: StatusRequest, principal: Principal = Depends(current_principal)
+    workspace_id: str,
+    request: StatusRequest,
+    principal: Principal = Depends(current_principal),
+    tenant_id: str | None = None,
 ) -> dict:
-    matches = await list_workspaces_by_id(deps.pool, workspace_id)
-    if not matches:
+    if tenant_id is None:
+        own = await get_workspace(deps.pool, principal.tenant_id, workspace_id)
+        if own is not None:
+            tenant_id = principal.tenant_id
+        else:
+            matches = await list_workspaces_by_id(deps.pool, workspace_id)
+            if not matches:
+                raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
+            if len(matches) > 1:
+                raise HolonError.conflict(
+                    "WorkspaceIdAmbiguous",
+                    f"workspace {workspace_id!r} exists in several tenants; pass tenant_id",
+                )
+            tenant_id = matches[0]["tenant_id"]
+    ws = await get_workspace(deps.pool, tenant_id, workspace_id)
+    if ws is None:
         raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
-    if len(matches) > 1:
-        raise HolonError.conflict(
-            "WorkspaceIdAmbiguous",
-            f"workspace {workspace_id!r} exists in several tenants; identify the tenant",
-        )
-    ws = matches[0]
-    await _authorize_workspace_governance(principal, ws["tenant_id"], workspace_id)
-    updated = await set_workspace_status(deps.pool, ws["tenant_id"], workspace_id, request.status)
+    await _authorize_workspace_governance(principal, tenant_id, workspace_id)
+    updated = await set_workspace_status(deps.pool, tenant_id, workspace_id, request.status)
     return updated  # type: ignore[return-value]
+
+
+async def _grant_new_tenant(tenant_urn_value: str, admin_urn: str) -> None:
+    await deps.authz.write_relationship(
+        resource_type="tenant", resource_urn=tenant_urn_value, relation="admin", subject_urn=admin_urn,
+    )
+    await deps.authz.write_relationship(
+        resource_type="tenant", resource_urn=tenant_urn_value, relation="member", subject_urn=admin_urn,
+    )
 
 
 

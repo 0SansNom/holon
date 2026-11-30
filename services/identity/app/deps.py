@@ -106,6 +106,7 @@ class CreateProjectRequest(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
         description="URL-safe project name",
     )
+    workspace_id: str | None = None
 
 
 async def current_principal(request: Request) -> Principal:

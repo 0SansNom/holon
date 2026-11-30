@@ -336,11 +336,11 @@ class _Db:
         elif compact.startswith("UPDATE tenant"):
             self.tenants[args[0]]["status"] = args[1]
         elif compact.startswith("INSERT INTO workspace"):
-            self.workspaces[args[0]] = {
+            self.workspaces[(args[1], args[0])] = {
                 "workspace_id": args[0], "tenant_id": args[1], "display_name": args[2], "status": "active",
             }
         elif compact.startswith("UPDATE workspace"):
-            self.workspaces[args[1]]["status"] = args[2]
+            self.workspaces[(args[0], args[1])]["status"] = args[2]
         elif compact.startswith("INSERT INTO project"):
             self.projects[args[0]] = {
                 "urn": args[0], "tenant_id": args[1], "workspace_id": args[2], "name": args[3],
@@ -488,10 +488,13 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
     _run(seed._ensure_bootstrap_tenant_row(fresh, "acme"))
     assert fresh.tenants["acme"]["display_name"] == "acme"
     _run(seed._ensure_bootstrap_workspace_row(fresh, "acme", "main"))
-    assert fresh.workspaces["main"]["display_name"] == "main"
-    fresh.workspaces["other"] = {"workspace_id": "other", "tenant_id": "elsewhere", "display_name": "x", "status": "active"}
+    assert fresh.workspaces[("acme", "main")]["display_name"] == "main"
+    fresh.workspaces[("elsewhere", "other")] = {
+        "workspace_id": "other", "tenant_id": "elsewhere", "display_name": "x", "status": "active",
+    }
     _run(seed._ensure_bootstrap_workspace_row(fresh, "acme", "other"))
-    assert fresh.workspaces["other"]["tenant_id"] == "acme"
+    assert fresh.workspaces[("elsewhere", "other")]["tenant_id"] == "elsewhere"
+    assert fresh.workspaces[("acme", "other")]["tenant_id"] == "acme"
     _run(seed._ensure_bootstrap_admin_principal(
         fresh, tenant_id="acme", admin_urn="hl:acme:global:user:admin", secret="secret",
     ))
@@ -890,6 +893,21 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     deps.authz = MagicMock()
     deps.authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs))
     deps.authz.delete_relationship = AsyncMock(side_effect=lambda **kwargs: deleted.append(kwargs))
+
+    async def read_relationships(**kwargs):
+        urn = kwargs.get("resource_urn") or ""
+        if urn.endswith(":workspace:old") and kwargs.get("relation") == "viewer":
+            return [{
+                "subject": {
+                    "object": {
+                        "objectType": "principal",
+                        "objectId": spicedb_object_id("hl:acme:global:user:ada"),
+                    },
+                },
+            }]
+        return []
+
+    deps.authz.read_relationships = read_relationships
     monkeypatch.setattr(access_ops, "_enqueue_permission_event", AsyncMock())
 
     row = {

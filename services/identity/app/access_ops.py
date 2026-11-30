@@ -6,9 +6,17 @@ import uuid
 from holon_common import EventActor, EventEnvelope, HolonError, Principal, outbox
 from holon_common.audit import emit_audit
 from holon_common.correlation import current_correlation_id
+from holon_common.spicedb_id import spicedb_object_id
 
 from . import deps
 from .governance import _access_listing, _delete_relationship_or_reraise
+
+
+class _UnsetSubjectRelation:
+    pass
+
+
+_SUBJECT_RELATION_UNSET = _UnsetSubjectRelation()
 
 
 def _grant_subject_relation(target: Principal) -> str | None:
@@ -110,6 +118,29 @@ async def _fanout_group_permission_event(
             workspace_id=workspace_id,
         )
 
+async def _relationship_held(
+    *,
+    resource_type: str,
+    resource_urn: str,
+    relation: str,
+    subject_urn: str,
+    optional_subject_relation: str | None,
+) -> bool:
+    """True when this exact subject already holds the relation."""
+    wanted = spicedb_object_id(subject_urn)
+    rows = await deps.authz.read_relationships(
+        resource_type=resource_type, resource_urn=resource_urn, relation=relation,
+    )
+    for rel in rows:
+        subject = rel.get("subject") or {}
+        obj = subject.get("object") or {}
+        if obj.get("objectId") != wanted or obj.get("objectType") not in (None, "principal"):
+            continue
+        if (subject.get("optionalRelation") or None) == (optional_subject_relation or None):
+            return True
+    return False
+
+
 async def _apply_access_change(
     *,
     granted: bool,
@@ -121,15 +152,26 @@ async def _apply_access_change(
     tenant_id: str,
     workspace_id: str | None = None,
     audit_action: str | None = None,
+    optional_subject_relation: str | None | _UnsetSubjectRelation = _SUBJECT_RELATION_UNSET,
 ) -> None:
-    """Write or delete a direct grant, then enqueue, fan out groups, and audit.
+    """Write or delete a grant, then enqueue, fan out groups, and audit.
 
     Workspace, project, group membership, and SSO sync share this tail.
-    A grant whose outbox insert fails is removed again, so a relationship
-    is not left without the event its consumers expect.
+    A grant that did not already exist is removed when its event cannot be
+    stored. A revoke that finds nothing emits neither an event nor an audit.
     """
     event_type = "identity.permission.granted" if granted else "identity.permission.revoked"
-    subject_relation = _grant_subject_relation(target)
+    if optional_subject_relation is _SUBJECT_RELATION_UNSET:
+        subject_relation = _grant_subject_relation(target)
+    else:
+        subject_relation = optional_subject_relation
+    already_held = await _relationship_held(
+        resource_type=resource_type,
+        resource_urn=resource_urn,
+        relation=relation,
+        subject_urn=target.urn,
+        optional_subject_relation=subject_relation,
+    )
     if granted:
         await deps.authz.write_relationship(
             resource_type=resource_type,
@@ -138,6 +180,8 @@ async def _apply_access_change(
             subject_urn=target.urn,
             optional_subject_relation=subject_relation,
         )
+    elif not already_held:
+        return
     else:
         await _delete_relationship_or_reraise(
             resource_type=resource_type,
@@ -158,7 +202,7 @@ async def _apply_access_change(
             workspace_id=workspace_id,
         )
     except Exception:
-        if granted:
+        if granted and not already_held:
             await _delete_relationship_or_reraise(
                 resource_type=resource_type,
                 resource_urn=resource_urn,
@@ -243,6 +287,9 @@ async def provision_principal(
             relation="member",
             actor=actor or target,
             tenant_id=tenant_id,
+            # tenant#member accepts the principal itself, including a group.
+            # principal#member would be the group's users and the schema rejects it.
+            optional_subject_relation=None,
         )
     except Exception:
         await deps.pool.execute("DELETE FROM principal WHERE urn = $1", row["urn"])
