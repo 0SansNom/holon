@@ -136,12 +136,27 @@ def _validate_relation(relation: str) -> None:
         raise HolonError.invalid_argument('InvalidWorkspaceRelation', f"invalid relation: {relation!r} (must be one of {sorted(VALID_WORKSPACE_RELATIONS)})",
         )
 
-async def _authorize_project_governance(principal: Principal, project_name: str) -> str:
-    """Authorize project governance permissions."""
+async def _select_project(principal: Principal, project_name: str, workspace_id: str | None = None) -> dict:
+    """Pick the tenant project with this name. Several workspaces require workspace_id."""
     projects = await list_projects(deps.pool, principal.tenant_id)
-    project = next((p for p in projects if p["name"] == project_name), None)
-    if project is None:
+    matches = [p for p in projects if p["name"] == project_name]
+    if workspace_id is not None:
+        matches = [p for p in matches if p["workspace_id"] == workspace_id]
+    if not matches:
         raise HolonError.not_found('ProjectNotFound', f"unknown project: {project_name}")
+    if len(matches) > 1:
+        raise HolonError.conflict(
+            "ProjectNameAmbiguous",
+            f"project {project_name!r} exists in several workspaces; pass workspace_id",
+        )
+    return matches[0]
+
+
+async def _authorize_project_governance(
+    principal: Principal, project_name: str, workspace_id: str | None = None
+) -> str:
+    """Authorize project governance permissions."""
+    project = await _select_project(principal, project_name, workspace_id)
     urn = project["urn"]
     decision = await deps.authz.authorize(principal, resource_type="project", resource_urn=urn, permission="approve")
     if not decision.allowed:

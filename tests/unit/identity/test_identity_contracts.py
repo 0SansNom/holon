@@ -597,6 +597,11 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
     with pytest.raises(HolonError) as several:
         _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None))
     assert several.value.error_name == "WorkspaceRequired"
+    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "only"}]))
+    assert _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None)) == (
+        "filiale",
+        "only",
+    )
 
     async def _only_forbidden(*_args):
         raise HolonError.forbidden("PermissionDenied", "no")
@@ -630,6 +635,18 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
         _run(governance._authorize_project_governance(actor, "billing"))
     deps.authz.authorize = AsyncMock(return_value=_decision(True))
     assert _run(governance._authorize_project_governance(actor, "billing")).endswith(":billing")
+    both = [
+        {"name": "billing", "workspace_id": "main", "urn": "hl:acme:main:project:billing"},
+        {"name": "billing", "workspace_id": "ops", "urn": "hl:acme:ops:project:billing"},
+    ]
+    monkeypatch.setattr(governance, "list_projects", AsyncMock(return_value=both))
+    with pytest.raises(HolonError) as ambiguous:
+        _run(governance._authorize_project_governance(actor, "billing"))
+    assert ambiguous.value.error_name == "ProjectNameAmbiguous"
+    assert _run(governance._authorize_project_governance(actor, "billing", "ops")).endswith("ops:project:billing")
+    with pytest.raises(HolonError) as missing_workspace:
+        _run(governance._select_project(actor, "billing", "other"))
+    assert missing_workspace.value.status_code == 404
 
 
 # --- revocation, status, deps helpers ---

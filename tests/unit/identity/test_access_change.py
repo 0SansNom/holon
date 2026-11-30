@@ -173,9 +173,10 @@ def test_failed_repeat_grant_keeps_existing_access(monkeypatch) -> None:
     from holon_common.spicedb_id import spicedb_object_id
 
     target = _principal("hl:acme:global:user:alice")
-    authz.read_relationships = AsyncMock(return_value=[{
-        "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(target.urn)}},
-    }])
+    authz.read_relationships = AsyncMock(return_value=[
+        {"subject": {"object": {"objectType": "user", "objectId": "nope"}}},
+        {"subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(target.urn)}}},
+    ])
 
     async def fail(_conn, _event) -> None:
         raise RuntimeError("outbox down")
@@ -247,6 +248,32 @@ def test_provisioned_group_is_a_direct_tenant_member(monkeypatch) -> None:
     assert written["relation"] == "member"
     assert written["resource_type"] == "tenant"
     assert written["optional_subject_relation"] is None
+
+
+def test_provision_deletes_the_row_when_the_grant_fails(monkeypatch) -> None:
+    authz = _install_runtime()
+    deps.pool.execute = AsyncMock()
+
+    async def insert(_pool, **_kwargs):
+        return {
+            "urn": "hl:acme:global:user:ada",
+            "type": "user",
+            "tenant_id": "acme",
+            "display_name": "Ada",
+            "on_behalf_of": None,
+            "country": None,
+        }
+
+    monkeypatch.setattr("app.directory.insert_principal", insert)
+    authz.write_relationship = AsyncMock(side_effect=RuntimeError("spice"))
+
+    with pytest.raises(RuntimeError, match="spice"):
+        asyncio.run(access_ops.provision_principal(
+            tenant_id="acme", type="user", local_name="ada", display_name="Ada",
+        ))
+
+    sql = deps.pool.execute.await_args.args[0]
+    assert "DELETE FROM principal" in sql
 
 
 def test_workspaces_list_falls_back_to_caller_tenant_on_403(monkeypatch) -> None:

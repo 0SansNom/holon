@@ -216,6 +216,45 @@ def test_group_workspace_admin_stays_a_tenant_admin_userset():
     }]
 
 
+def test_backfill_skips_tenants_and_admins_it_cannot_copy():
+    from app.seed import _backfill_tenant_admins
+
+    ada = "hl:acme:global:user:ada"
+    writes: list[dict] = []
+
+    def fetch(query, *args):
+        if "FROM tenant" in query:
+            return [{"tenant_id": "empty"}, {"tenant_id": "acme"}]
+        if "FROM workspace" in query and args and args[0] == "empty":
+            return []
+        if "FROM workspace" in query:
+            return [{"workspace_id": "main", "tenant_id": "acme"}]
+        return []
+
+    async def read(**kwargs):
+        if kwargs["resource_type"] == "tenant":
+            return []
+        return [
+            {"subject": {"object": {"objectType": "tenant", "objectId": "x"}}},
+            {"subject": {"object": {"objectType": "principal", "objectId": ""}}},
+            {"subject": {
+                "optionalRelation": "owner",
+                "object": {"objectType": "principal", "objectId": spicedb_object_id(ada)},
+            }},
+            {"subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(ada)}}},
+        ]
+
+    pool = _pool(fetchrow=AsyncMock(return_value=None), fetch=fetch)
+    authz = _authz()
+    authz.read_relationships = read
+    authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs))
+
+    asyncio.run(_backfill_tenant_admins(pool, authz))
+
+    assert [item["subject_urn"] for item in writes] == [ada]
+    assert writes[0]["optional_subject_relation"] is None
+
+
 def test_empty_instance_requires_bootstrap_secret_in_every_env(monkeypatch):
     monkeypatch.delenv("HOLON_BOOTSTRAP_ADMIN_SECRET", raising=False)
 
