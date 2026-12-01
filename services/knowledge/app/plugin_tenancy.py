@@ -96,15 +96,30 @@ async def register(
         conflict = await conflict_check(pool, manifest)
         if conflict is not None:
             raise PluginConflictError(conflict)
-    await pool.execute(
-        """
-        INSERT INTO plugin_registration (name, plugin_type, version, manifest, checksum, status)
-        VALUES ($1, $2, $3, $4::jsonb, $5, 'active')
-        ON CONFLICT (name) DO UPDATE SET
-            plugin_type = EXCLUDED.plugin_type, version = EXCLUDED.version, manifest = EXCLUDED.manifest,
-            checksum = EXCLUDED.checksum, status = 'active'
-        """,
-        manifest.name, manifest.plugin_type, manifest.version, manifest.model_dump_json(), described["checksum"],
-    )
+    checksum = described["checksum"]
+    async with pool.acquire() as conn, conn.transaction():
+        current = await conn.fetchval(
+            "SELECT checksum FROM plugin_registration WHERE name = $1 FOR UPDATE", manifest.name
+        )
+        if current is not None and current != checksum:
+            others = await conn.fetch(
+                "SELECT tenant_id FROM plugin_tenant WHERE name = $1 AND status = 'active' AND tenant_id <> $2",
+                manifest.name, tenant_id,
+            )
+            if others:
+                raise PluginConflictError(
+                    f"plugin {manifest.name!r} is active for another tenant with different code; "
+                    "register it under another name"
+                )
+        await conn.execute(
+            """
+            INSERT INTO plugin_registration (name, plugin_type, version, manifest, checksum, status)
+            VALUES ($1, $2, $3, $4::jsonb, $5, 'active')
+            ON CONFLICT (name) DO UPDATE SET
+                plugin_type = EXCLUDED.plugin_type, version = EXCLUDED.version, manifest = EXCLUDED.manifest,
+                checksum = EXCLUDED.checksum, status = 'active'
+            """,
+            manifest.name, manifest.plugin_type, manifest.version, manifest.model_dump_json(), checksum,
+        )
     await set_tenant_status(pool, tenant_id, manifest.name, "active")
     return await registration_for_tenant(pool, tenant_id, manifest.name)

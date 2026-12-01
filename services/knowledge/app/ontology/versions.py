@@ -31,6 +31,10 @@ RECONCILER_ACTOR = "system:reconciler"
 _ALWAYS_EXCLUDED = ("tenant_id", "created_at")
 
 
+class OntologyVersionNotFound(LookupError):
+    pass
+
+
 def _registries():
     from .registry import REGISTRIES
 
@@ -220,7 +224,7 @@ async def diff_ontology_versions(pool, tenant_id: str, from_version: int, to_ver
     after = await get_ontology_version(pool, tenant_id, to_version)
     missing = [v for v, row in ((from_version, before), (to_version, after)) if row is None]
     if missing:
-        raise LookupError(f"unknown ontology version(s): {missing}")
+        raise OntologyVersionNotFound(f"unknown ontology version(s): {missing}")
     return {
         "from": from_version,
         "to": to_version,
@@ -410,7 +414,10 @@ async def _rebump_value_types(conn, tenant_id: str, live: dict, written: list[st
 async def _replay_object_type(conn, body: dict) -> None:
     from .publishing import run_publish_validations
 
-    draft = {key: _decode(value) for key, value in body.items()}
+    from .registry import _decode as decode_field
+
+    draft = {key: decode_field(value) for key, value in body.items()}
+    draft.setdefault("object_type_urn", draft.get("urn"))
     project_urn = draft.get("project_urn")
     await run_publish_validations(
         conn,
@@ -456,7 +463,7 @@ async def plan_restore(pool, tenant_id: str, version: int) -> dict:
     """What restoring `version` would change, without changing anything."""
     row = await _version_row(pool, tenant_id, version)
     if row is None:
-        raise LookupError(f"unknown ontology version: {version}")
+        raise OntologyVersionNotFound(f"unknown ontology version: {version}")
     async with pool.acquire() as conn:
         target = await load_snapshot(conn, tenant_id, _decode(row["manifest"]))
         live = await build_snapshot(conn, tenant_id)
@@ -470,10 +477,15 @@ async def plan_restore(pool, tenant_id: str, version: int) -> dict:
     }
 
 
-async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
+async def restore_ontology_version(
+    pool, tenant_id: str, version: int, *, authorize=None, before_commit=None,
+) -> dict:
     """Makes the live definitions equal to `version`, in one transaction, and
     records the result as a new version. Refused when instance data would be
-    orphaned. The target was a validated ontology when it was recorded."""
+    orphaned. The target was a validated ontology when it was recorded.
+
+    `authorize(plan)` checks the exact changes applied, under the lock;
+    `before_commit(db, result)` runs in the transaction, before it commits."""
     from . import definition_cache
     from .governance import ontology_write_lock
 
@@ -482,13 +494,15 @@ async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
         async with ontology_write_lock(pool, tenant_id) as db:
             row = await _version_row(db, tenant_id, version)
             if row is None:
-                raise LookupError(f"unknown ontology version: {version}")
+                raise OntologyVersionNotFound(f"unknown ontology version: {version}")
             async with db.acquire() as conn:
                 target = await load_snapshot(conn, tenant_id, _decode(row["manifest"]))
                 live = await build_snapshot(conn, tenant_id)
                 changes = diff_snapshots(live, target)
                 if not changes:
                     return {"restored_from": version, "changes": {}, "object_types": [], "relation_types": []}
+                if authorize is not None:
+                    await authorize({"version": version, "changes": changes, "_live": live, "_target": target})
                 blockers = await _restore_blockers(conn, tenant_id, live, target)
                 if blockers:
                     raise RestoreBlocked(f"cannot restore version {version}: {'; '.join(blockers)}")
@@ -516,15 +530,18 @@ async def restore_ontology_version(pool, tenant_id: str, version: int) -> dict:
                     conn, tenant_id, live["object_types"], written["object_types"], target["object_types"],
                 )
                 await _replay_checks(conn, tenant_id, written, target)
+            result = {
+                "restored_from": version,
+                "changes": changes,
+                "object_types": object_types,
+                "relation_types": [
+                    {**target["relation_types"][name], "readded": name not in live["relation_types"]}
+                    for name in written["relation_types"]
+                ],
+            }
             definition_cache.clear()
-        return {
-            "restored_from": version,
-            "changes": changes,
-            "object_types": object_types,
-            "relation_types": [
-                {**target["relation_types"][name], "readded": name not in live["relation_types"]}
-                for name in written["relation_types"]
-            ],
-        }
+            if before_commit is not None:
+                await before_commit(db, result)
+        return result
     finally:
         _restored_from.reset(token)

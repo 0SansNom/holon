@@ -83,3 +83,41 @@ def test_describe_reads_the_manifest_out_of_process(probe) -> None:
 def test_an_entry_point_outside_the_allowed_prefixes_is_refused(probe) -> None:
     with pytest.raises(plugin_sandbox.PluginError, match="not under allowed prefixes"):
         asyncio.run(plugin_sandbox.call_one("os:getcwd", {}, tenant_id="acme"))
+
+
+def test_plugins_run_as_an_unprivileged_user_when_the_service_is_root(monkeypatch) -> None:
+    import os
+    import resource
+
+    calls: list = []
+    monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(resource, "setrlimit", lambda *args: calls.append("rlimit"))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "setgroups", lambda groups: calls.append(("groups", groups)))
+    monkeypatch.setattr(os, "setgid", lambda gid: calls.append(("gid", gid)))
+    monkeypatch.setattr(os, "setuid", lambda uid: calls.append(("uid", uid)))
+    plugin_sandbox._limits(30)()
+    assert calls == ["rlimit", "rlimit", ("groups", []), ("gid", 65534), ("uid", 65534)]
+
+    calls.clear()
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    plugin_sandbox._limits(30)()
+    assert calls == ["rlimit", "rlimit"]
+
+
+def test_the_service_process_is_made_non_dumpable_on_linux(monkeypatch) -> None:
+    import ctypes
+
+    seen: list = []
+
+    class _Libc:
+        def prctl(self, *args):
+            seen.append(args)
+            return 0
+
+    monkeypatch.setattr(plugin_sandbox.sys, "platform", "darwin")
+    assert plugin_sandbox.protect_service_process() is False
+    monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: _Libc())
+    assert plugin_sandbox.protect_service_process() is True
+    assert seen == [(4, 0, 0, 0, 0)]

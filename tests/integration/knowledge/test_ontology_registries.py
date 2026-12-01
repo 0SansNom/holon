@@ -120,3 +120,30 @@ def test_a_restore_replays_the_creation_checks_and_changes_nothing_when_they_fai
     assert relation["source_display_name"] == current and relation["source_visibility"] != "spotlight", relation
     status, versions = _request("GET", ontology_url("/versions"), token=msmith_token)
     assert versions[0]["version"] == latest_before, versions[0]
+
+
+def test_a_type_that_implements_an_interface_can_be_restored(msmith_token: str) -> None:
+    interface_name = f"HasCountry{uuid.uuid4().hex[:6]}"
+    status, body = _request(
+        "POST", ontology_url("/interfaceTypes"), token=msmith_token,
+        body={"name": interface_name, "required_properties": ["country"]},
+    )
+    assert status == 201, body
+
+    def publish(fields: dict) -> None:
+        status, draft = _request("POST", ontology_url("/objectTypes/Supplier/versions"), token=msmith_token, body=fields)
+        assert status == 201, draft
+        status, published = _request(
+            "POST", ontology_url(f"/objectTypes/Supplier/versions/{draft['version']}/publish"), token=msmith_token
+        )
+        assert status == 200, published
+
+    publish({"implements": [interface_name], "description": "restorable implementer"})
+    status, versions = _request("GET", ontology_url("/versions"), token=msmith_token)
+    target = versions[0]["version"]
+    publish({"description": f"changed {uuid.uuid4().hex[:6]}"})
+
+    status, body = _request("POST", ontology_url(f"/versions/{target}/restore"), token=msmith_token)
+    assert status == 200, body
+    status, live = _request("GET", ontology_url("/objectTypes/Supplier"), token=msmith_token)
+    assert live["description"] == "restorable implementer" and interface_name in live["implements"], live

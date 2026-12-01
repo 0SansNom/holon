@@ -41,6 +41,26 @@ def test_rename_follows_the_property_into_links_and_object_sets(msmith_token: st
         },
     )
     assert status == 201, created
+    any_set = f"TicketsOfAny{uuid.uuid4().hex[:6]}"
+    status, created = _request(
+        "POST", ontology_url("/objectSets"), token=msmith_token,
+        body={
+            "name": any_set, "object_type": "SupportTicket",
+            "definition": {"any": [{"property": "customerId", "op": "eq", "value": 1}]},
+        },
+    )
+    assert status == 201, created
+    action_name = f"SupportTicket.guarded{uuid.uuid4().hex[:6]}"
+    status, created = _request(
+        "POST", ontology_url("/actionTypes"), token=msmith_token,
+        body={
+            "name": action_name, "target_object_type": "SupportTicket", "required_permission": "write",
+            "risk_level": "low", "description": "criterion follows renames",
+            "edits": [{"property": "touched", "source": "literal", "value": True}],
+            "submission_criteria": [{"any": [{"property": "customerId", "operator": "gt", "value": 0}]}],
+        },
+    )
+    assert status == 201, created
 
     def _rename(old: str, new: str) -> None:
         status, draft = _request(
@@ -58,6 +78,13 @@ def test_rename_follows_the_property_into_links_and_object_sets(msmith_token: st
         assert relation["source_property"] == "clientId", relation
         status, obj_set = _request("GET", ontology_url(f"/objectSets/{set_name}"), token=msmith_token)
         assert obj_set["definition"]["all"][0]["property"] == "clientId", obj_set
+        status, obj_set = _request("GET", ontology_url(f"/objectSets/{any_set}"), token=msmith_token)
+        assert obj_set["definition"] == {"any": [{"property": "clientId", "op": "eq", "value": 1}]}, obj_set
+        status, action = _request("GET", ontology_url(f"/actionTypes/{action_name}"), token=msmith_token)
+        assert status == 200, action
+        assert action["submission_criteria"] == [
+            {"any": [{"property": "clientId", "operator": "gt", "value": 0}]}
+        ], action
         status, linked = _request("GET", ontology_url("/objects/SupportTicket"), token=msmith_token)
         assert status == 200, linked
     finally:

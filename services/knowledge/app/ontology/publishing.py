@@ -383,6 +383,35 @@ def _rename_head(path, renames: dict):
     return f"{renames[head]}{sep}{tail}" if head in renames else path
 
 
+def _rename_criteria(criteria, renames: dict):
+    if isinstance(criteria, list):
+        return [_rename_criteria(c, renames) for c in criteria]
+    if not isinstance(criteria, dict):
+        return criteria
+    out = dict(criteria)
+    for key in ("all", "any"):
+        if key in out:
+            out[key] = _rename_criteria(out[key], renames)
+    if "property" in out:
+        out["property"] = _rename_head(out["property"], renames)
+    return out
+
+
+def _criteria_properties(criteria) -> set[str]:
+    if isinstance(criteria, list):
+        return set().union(*(_criteria_properties(c) for c in criteria)) if criteria else set()
+    if not isinstance(criteria, dict):
+        return set()
+    found = set().union(*(_criteria_properties(criteria.get(k) or []) for k in ("all", "any")))
+    if isinstance(criteria.get("property"), str):
+        found.add(criteria["property"].split(".", 1)[0])
+    return found
+
+
+def _object_set_groups(definition: dict) -> tuple[str, ...]:
+    return tuple(key for key in ("all", "any") if key in definition)
+
+
 async def _cascade_property_renames(conn, current: dict, renames: dict) -> list[str]:
     """Inside the publish transaction: every reference to a renamed
     property follows it. Returns other ObjectTypes republished."""
@@ -406,26 +435,34 @@ async def _cascade_property_renames(conn, current: dict, renames: dict) -> list[
             tenant_id, name, old, new,
         )
     for row in await conn.fetch(
-        "SELECT name, edits FROM action_type WHERE tenant_id = $1 AND target_object_type = $2 FOR UPDATE",
+        "SELECT name, edits, submission_criteria FROM action_type "
+        "WHERE tenant_id = $1 AND target_object_type = $2 FOR UPDATE",
         tenant_id, name,
     ):
         edits = json.loads(row["edits"]) if isinstance(row["edits"], str) else (row["edits"] or [])
+        criteria = row["submission_criteria"]
+        criteria = json.loads(criteria) if isinstance(criteria, str) else (criteria or [])
         rewritten = [
             {**e, "property": _rename_head(e.get("property"), renames)} if isinstance(e, dict) else e for e in edits
         ]
-        if rewritten != edits:
+        rewritten_criteria = _rename_criteria(criteria, renames)
+        if rewritten != edits or rewritten_criteria != criteria:
             await conn.execute(
-                "UPDATE action_type SET edits = $3::jsonb WHERE tenant_id = $1 AND name = $2",
-                tenant_id, row["name"], json.dumps(rewritten),
+                "UPDATE action_type SET edits = $3::jsonb, submission_criteria = $4::jsonb "
+                "WHERE tenant_id = $1 AND name = $2",
+                tenant_id, row["name"], json.dumps(rewritten), json.dumps(rewritten_criteria),
             )
     for row in await conn.fetch("SELECT urn, definition FROM object_set WHERE object_type_urn = $1 FOR UPDATE", urn):
         definition = json.loads(row["definition"]) if isinstance(row["definition"], str) else (row["definition"] or {})
         rewritten = {
             **definition,
-            "all": [
-                {**p, "property": _rename_head(p.get("property"), renames)} if isinstance(p, dict) else p
-                for p in definition.get("all") or []
-            ],
+            **{
+                key: [
+                    {**p, "property": _rename_head(p.get("property"), renames)} if isinstance(p, dict) else p
+                    for p in definition.get(key) or []
+                ]
+                for key in _object_set_groups(definition)
+            },
         }
         if rewritten != definition:
             await conn.execute(
@@ -530,6 +567,9 @@ async def _assert_removed_properties_unreferenced(pool: asyncpg.Pool, current: d
         interface = action.get("target_interface")
         if action.get("target_object_type") != name and interface not in implemented:
             continue
+        if action.get("target_object_type") == name:
+            for prop in sorted(_criteria_properties(action.get("submission_criteria") or []) & removed):
+                refs.append(f"ActionType {action['name']} (submission criteria on {prop!r})")
         for edit in action.get("edits") or []:
             prop = str(edit.get("property") or "").split(".", 1)[0] if isinstance(edit, dict) else None
             if interface:
@@ -559,7 +599,8 @@ async def _assert_removed_properties_unreferenced(pool: asyncpg.Pool, current: d
             definition = json.loads(definition)
         used = {
             str(p.get("property") or "").split(".", 1)[0]
-            for p in (definition or {}).get("all", [])
+            for key in ("all", "any")
+            for p in (definition or {}).get(key) or []
             if isinstance(p, dict)
         }
         for prop in sorted(used & removed):

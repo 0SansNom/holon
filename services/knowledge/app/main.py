@@ -80,6 +80,10 @@ OPA_URL = os.environ["HOLON_OPA_URL"]
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     assert_production_posture(service_name=SERVICE_NAME)
+    from .plugin_sandbox import protect_service_process
+
+    if not protect_service_process():
+        logger.warning("plugin isolation: could not make the service process non-dumpable")
     # Knowledge-owned tables live in app/migrations (0000_baseline + 0001–).
     # Shared holon_common helpers (audit/outbox) are included in 0000.
     await boot_postgres(

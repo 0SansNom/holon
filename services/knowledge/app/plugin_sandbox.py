@@ -6,7 +6,10 @@ Each operation runs `plugin_runner` in a fresh process with:
   calling tenant, a short-lived token for the plugin service account, and,
   for execution adapters, a database role that can only read that tenant's
   materialized instances (`plugin_db`);
-- memory and CPU limits, and a wall-clock timeout after which it is killed.
+- memory and CPU limits, and a wall-clock timeout after which it is killed;
+- on Linux, an unprivileged user when the service runs as root, while the
+  service process itself is made non-dumpable (`protect_service_process`),
+  so a plugin cannot read its environment or memory through /proc.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -51,11 +55,28 @@ def _environment(tenant_id: str, *, database_url: str | None = None) -> dict[str
     env = {key: os.environ[key] for key in _PASSED_ENV if key in os.environ}
     paths = [str(_SERVICE_ROOT), *[p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]]
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        env["HOME"] = tempfile.gettempdir()
     env["HOLON_TENANT_ID"] = tenant_id
     env["HOLON_PLUGIN_TOKEN"] = _plugin_token(tenant_id)
     if database_url:
         env["HOLON_PLUGIN_DB_URL"] = database_url
     return env
+
+
+_UNPRIVILEGED_ID = int(os.environ.get("HOLON_PLUGIN_UID", "65534"))
+_PR_SET_DUMPABLE = 4
+
+
+def protect_service_process() -> bool:
+    """Makes this process non-dumpable: /proc/<pid>/environ and /mem then
+    refuse a same-user child without CAP_SYS_PTRACE. Linux only."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
 
 
 def _limits(timeout: float):
@@ -65,6 +86,10 @@ def _limits(timeout: float):
         resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_LIMIT_BYTES, _MEMORY_LIMIT_BYTES))
         cpu = int(timeout) + 5
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        if os.geteuid() == 0:
+            os.setgroups([])
+            os.setgid(_UNPRIVILEGED_ID)
+            os.setuid(_UNPRIVILEGED_ID)
 
     return apply if sys.platform.startswith("linux") else None
 

@@ -407,34 +407,44 @@ async def pin_value_type_versions(conn, tenant_id: str, property_types: dict) ->
             )
         return versions[value_type_name]
 
-    for rule in pinned.values():
-        for leaf in _iter_leaves(rule):
-            if leaf["kind"] == "value_type":
-                value_type_name = leaf.get("value_type")
-            else:
-                row = await conn.fetchrow(
-                    "SELECT api_name, display_name, value_type, struct_properties, render_hints, "
-                    "aliases, property_format, visibility FROM shared_property_type "
-                    "WHERE tenant_id = $1 AND api_name = $2",
-                    tenant_id, leaf.get("shared_property_type"),
-                )
-                value_type_name = None if row is None else row["value_type"]
-                if row is not None:
-                    leaf["shared_property_pin"] = {
-                        "api_name": row["api_name"],
-                        "display_name": row["display_name"],
-                        "value_type": row["value_type"],
-                        "struct_properties": _field(row["struct_properties"]),
-                        "render_hints": _field(row["render_hints"]),
-                        "aliases": _field(row["aliases"]),
-                        "property_format": _field(row["property_format"]),
-                        "visibility": row["visibility"],
-                    }
-            version = await _version_of(value_type_name)
-            if version is None:
-                leaf.pop("value_type_version", None)
-            else:
-                leaf["value_type_version"] = version
+    async def _pin(rules: dict, within: frozenset) -> None:
+        for rule in rules.values():
+            for leaf in _iter_leaves(rule):
+                await _pin_leaf(leaf, within)
+
+    async def _pin_leaf(leaf: dict, within: frozenset) -> None:
+        if leaf["kind"] == "value_type":
+            value_type_name = leaf.get("value_type")
+        else:
+            api_name = leaf.get("shared_property_type")
+            row = await conn.fetchrow(
+                "SELECT api_name, display_name, value_type, struct_properties, render_hints, "
+                "aliases, property_format, visibility FROM shared_property_type "
+                "WHERE tenant_id = $1 AND api_name = $2",
+                tenant_id, api_name,
+            )
+            value_type_name = None if row is None else row["value_type"]
+            if row is not None:
+                pin = {
+                    "api_name": row["api_name"],
+                    "display_name": row["display_name"],
+                    "value_type": row["value_type"],
+                    "struct_properties": _field(row["struct_properties"]),
+                    "render_hints": _field(row["render_hints"]),
+                    "aliases": _field(row["aliases"]),
+                    "property_format": _field(row["property_format"]),
+                    "visibility": row["visibility"],
+                }
+                if isinstance(pin["struct_properties"], dict) and api_name not in within:
+                    await _pin(pin["struct_properties"], within | {api_name})
+                leaf["shared_property_pin"] = pin
+        version = await _version_of(value_type_name)
+        if version is None:
+            leaf.pop("value_type_version", None)
+        else:
+            leaf["value_type_version"] = version
+
+    await _pin(pinned, frozenset())
     return pinned
 
 

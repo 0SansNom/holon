@@ -103,6 +103,7 @@ from .publishing_validate_derived import link_aggregate_path
 from .governance import OntologyBusyError, ontology_write_lock, set_ontology_actor, set_ontology_workspace
 from .urns import local_name, tenant_of, workspace_of
 from .versions import (
+    OntologyVersionNotFound,
     diff_ontology_versions,
     get_ontology_version,
     list_ontology_versions,
@@ -241,6 +242,7 @@ __all__ = [
     "publish_object_type_version",
     "rebase_object_type_version",
     "propose_property_rename",
+    "OntologyVersionNotFound",
     "diff_ontology_versions",
     "get_ontology_version",
     "list_ontology_versions",

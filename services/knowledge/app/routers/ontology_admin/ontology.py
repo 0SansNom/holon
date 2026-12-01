@@ -55,7 +55,7 @@ def _home_workspaces(plan: dict) -> set[str]:
 async def _restore_plan(principal: Principal, version: int, workspace_id: str) -> dict:
     try:
         plan = await ontology.plan_restore(core.pool, principal.tenant_id, version)
-    except LookupError as exc:
+    except ontology.OntologyVersionNotFound as exc:
         raise HolonError.not_found('OntologyVersionNotFound', str(exc)) from exc
     for home in sorted(_home_workspaces(plan) | {workspace_id}):
         await _authorize_ontology_governance(principal, home)
@@ -79,22 +79,33 @@ async def restore_ontology_version(
     records it as a new version. Approval is required on every workspace
     owning an ObjectType or RelationType it changes."""
     await _restore_plan(principal, version, workspace_id)
+
+    async def authorize(plan: dict) -> None:
+        for home in sorted(_home_workspaces(plan) | {workspace_id}):
+            await _authorize_ontology_governance(principal, home)
+
+    async def link_parents(db, result: dict) -> None:
+        await ontology.ensure_authz_seeded_all(core.authz, db, principal.tenant_id, workspace_id)
+        for restored in result["object_types"]:
+            definition = await ontology.get_object_type(db, restored["urn"])
+            await _link_object_type_to_project(restored["urn"], (definition or {}).get("project_urn"))
+        for relation in result["relation_types"]:
+            current = await ontology.get_relation_type(db, relation["urn"])
+            if current is not None:
+                await _link_relation_type_to_project(current["urn"], current.get("project_urn"))
+
     try:
-        result = await ontology.restore_ontology_version(core.pool, principal.tenant_id, version)
-    except LookupError as exc:
+        result = await ontology.restore_ontology_version(
+            core.pool, principal.tenant_id, version, authorize=authorize, before_commit=link_parents,
+        )
+    except ontology.OntologyVersionNotFound as exc:
         raise HolonError.not_found('OntologyVersionNotFound', str(exc)) from exc
     except ValueError as exc:
         raise ontology_http_error(exc, "OntologyRestoreBlocked") from exc
-    if result["changes"]:
-        await ontology.ensure_authz_seeded_all(core.authz, core.pool, principal.tenant_id, workspace_id)
-        for restored in result["object_types"]:
-            definition = await ontology.get_object_type(core.pool, restored["urn"])
-            await _link_object_type_to_project(restored["urn"], (definition or {}).get("project_urn"))
-        for relation in result["relation_types"]:
-            current = await ontology.get_relation_type(core.pool, relation["urn"])
-            if current is not None:
-                await catalog.sync_join_links_after_relation_change(core.pool, current, core.ICEBERG_CONFIG)
-                await _link_relation_type_to_project(current["urn"], current.get("project_urn"))
+    for relation in result["relation_types"]:
+        current = await ontology.get_relation_type(core.pool, relation["urn"])
+        if current is not None:
+            await catalog.sync_join_links_after_relation_change(core.pool, current, core.ICEBERG_CONFIG)
     return result
 
 
@@ -112,7 +123,7 @@ async def diff_ontology_versions(
 ) -> dict:
     try:
         return await ontology.diff_ontology_versions(core.pool, principal.tenant_id, from_version, to_version)
-    except LookupError as exc:
+    except ontology.OntologyVersionNotFound as exc:
         raise HolonError.not_found('OntologyVersionNotFound', str(exc)) from exc
 
 

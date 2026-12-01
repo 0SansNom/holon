@@ -96,29 +96,35 @@ async def _run_webhook(payload: dict) -> None:
     await post_notification(payload["url"], payload["body"])
 
 
-async def _claim(pool: asyncpg.Pool) -> list[asyncpg.Record]:
-    async with pool.acquire() as conn, conn.transaction():
-        return await conn.fetch(
-            """
-            UPDATE action_effect SET attempts = attempts + 1,
-                   next_attempt_at = now() + make_interval(secs => $1)
-            WHERE id IN (
-                SELECT id FROM action_effect
-                WHERE done_at IS NULL AND attempts < $2 AND next_attempt_at <= now()
-                ORDER BY next_attempt_at
-                LIMIT $3
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING id, tenant_id, kind, payload, attempts
-            """,
-            _LEASE_SECONDS, MAX_ATTEMPTS, _BATCH,
+async def _claim(pool: asyncpg.Pool) -> Optional[asyncpg.Record]:
+    """Leases one due effect. Each is claimed just before it runs, so a lease
+    never expires while the effect waits behind others."""
+    return await pool.fetchrow(
+        """
+        UPDATE action_effect SET attempts = attempts + 1,
+               next_attempt_at = now() + make_interval(secs => $1)
+        WHERE id = (
+            SELECT id FROM action_effect
+            WHERE done_at IS NULL AND attempts < $2 AND next_attempt_at <= now()
+            ORDER BY next_attempt_at
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
         )
+        RETURNING id, tenant_id, kind, payload, attempts
+        """,
+        _LEASE_SECONDS, MAX_ATTEMPTS,
+    )
 
 
 async def run_due(pool: asyncpg.Pool) -> int:
-    """Runs the effects that are due; returns how many were attempted."""
-    claimed = await _claim(pool)
-    for effect in claimed:
+    """Runs the effects that are due, up to a batch; returns how many were attempted.
+    An outcome is recorded only by the lease that ran it (`attempts` unchanged)."""
+    attempted = 0
+    while attempted < _BATCH:
+        effect = await _claim(pool)
+        if effect is None:
+            break
+        attempted += 1
         payload = effect["payload"]
         if isinstance(payload, str):
             payload = json.loads(payload)
@@ -130,15 +136,19 @@ async def run_due(pool: asyncpg.Pool) -> int:
         except Exception as exc:
             backoff = min(2 ** effect["attempts"], 3600)
             await pool.execute(
-                "UPDATE action_effect SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3) WHERE id = $1",
-                effect["id"], f"{type(exc).__name__}: {exc}"[:2000], backoff,
+                "UPDATE action_effect SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3) "
+                "WHERE id = $1 AND attempts = $4 AND done_at IS NULL",
+                effect["id"], f"{type(exc).__name__}: {exc}"[:2000], backoff, effect["attempts"],
             )
             outcome = "effect_failed" if effect["attempts"] >= MAX_ATTEMPTS else "effect_retry"
             ACTION_EVENTS.labels(outcome, payload.get("action_name") or effect["kind"]).inc()
             logger.warning("action effect %s (%s) failed, attempt %s: %s", effect["id"], effect["kind"], effect["attempts"], exc)
             continue
-        await pool.execute("UPDATE action_effect SET done_at = now(), last_error = NULL WHERE id = $1", effect["id"])
-    return len(claimed)
+        await pool.execute(
+            "UPDATE action_effect SET done_at = now(), last_error = NULL WHERE id = $1 AND attempts = $2",
+            effect["id"], effect["attempts"],
+        )
+    return attempted
 
 
 async def run_forever(pool: asyncpg.Pool, poll_interval: float = 2.0) -> None:
