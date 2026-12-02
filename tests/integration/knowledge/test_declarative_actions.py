@@ -390,3 +390,17 @@ def test_a_referenced_instance_hidden_by_a_marking_reads_as_missing(msmith_token
             "POST", ontology_url(f"/objects/Supplier/{hidden}/markings"), token=msmith_token,
             body={"markings": []},
         )
+
+
+def test_an_action_webhook_cannot_point_inside_the_platform(msmith_token: str, jdoe_token: str) -> None:
+    object_type_name = _register_sync_and_create_object_type(msmith_token, jdoe_token)
+    for url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8000/hook", "http://spicedb:8443/x"):
+        status, body = _request(
+            "POST", ontology_url("/actionTypes"), token=msmith_token,
+            body={
+                "name": f"{object_type_name}.{_unique_name('hook')}", "target_object_type": object_type_name,
+                "required_permission": "write", "risk_level": "low", "description": "internal webhook",
+                "edits": [{"property": "touched", "source": "literal", "value": True}], "notify_webhook": url,
+            },
+        )
+        assert status == 400 and "notify_webhook" in body["detail"], (url, body)

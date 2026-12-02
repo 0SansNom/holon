@@ -100,6 +100,7 @@ test-knowledge-unit:
 		--cov=app.ontology.events \
 		--cov=app.glossary \
 		--cov=app.query_log \
+		--cov=app.webhook_guard \
 		--cov-report=term-missing --cov-fail-under=100
 
 # Identity rules with no live stack: claims, SAML/OIDC client, registry,

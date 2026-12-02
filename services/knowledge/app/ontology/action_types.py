@@ -210,6 +210,14 @@ async def create_action_type(
         if not notify_webhook.strip().startswith(("http://", "https://")):
             raise InvalidDefinition("notify_webhook must be an http(s) URL")
         notify_webhook = notify_webhook.strip()
+        from holon_common.connector_safety import ConnectorSafetyError
+
+        from ..webhook_guard import assert_webhook_allowed
+
+        try:
+            assert_webhook_allowed(notify_webhook, resolve=False)
+        except ConnectorSafetyError as exc:
+            raise InvalidDefinition(f"notify_webhook: {exc}") from exc
 
     classes = normalize_type_classes(type_classes)
     dep = normalize_deprecation_metadata(

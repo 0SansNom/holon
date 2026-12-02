@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 import httpx
 
+from ..webhook_guard import assert_webhook_allowed
+
 logger = logging.getLogger("knowledge.actions.notify")
 
 
@@ -29,7 +31,7 @@ async def deliver_action_notification(
         return
     body = {"event": event, **payload}
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        async with _client(url, timeout_seconds) as client:
             response = await client.post(url, json=body)
             response.raise_for_status()
     except Exception:
@@ -38,6 +40,18 @@ async def deliver_action_notification(
 
 async def post_notification(url: str, body: dict[str, Any], *, timeout_seconds: float = 5.0) -> None:
     """One delivery attempt; raises on failure so the caller can retry."""
-    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+    async with _client(url, timeout_seconds) as client:
         response = await client.post(url, json=body)
         response.raise_for_status()
+
+
+def _client(url: str, timeout_seconds: float) -> httpx.AsyncClient:
+    """Tenant webhooks are checked, then dialed at that checked address.
+    The operator's own fallback URL is not a tenant choice."""
+    assert_webhook_allowed(url)
+    operator = (os.environ.get("HOLON_ACTION_NOTIFY_WEBHOOK") or "").strip()
+    if url == operator:
+        return httpx.AsyncClient(timeout=timeout_seconds)
+    from holon_common.pinned_http import pinned_transport
+
+    return httpx.AsyncClient(transport=pinned_transport(), timeout=timeout_seconds)

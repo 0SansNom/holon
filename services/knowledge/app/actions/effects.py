@@ -134,6 +134,20 @@ async def run_due(pool: asyncpg.Pool) -> int:
             else:
                 await _run_webhook(payload)
         except Exception as exc:
+            from holon_common.connector_safety import ConnectorSafetyError
+
+            if isinstance(exc, ConnectorSafetyError):
+                await pool.execute(
+                    "UPDATE action_effect SET done_at = now(), last_error = $2 "
+                    "WHERE id = $1 AND attempts = $3 AND done_at IS NULL",
+                    effect["id"], f"{type(exc).__name__}: {exc}"[:2000], effect["attempts"],
+                )
+                ACTION_EVENTS.labels("effect_failed", payload.get("action_name") or effect["kind"]).inc()
+                logger.warning(
+                    "action effect %s (%s) refused, attempt %s: %s",
+                    effect["id"], effect["kind"], effect["attempts"], exc,
+                )
+                continue
             backoff = min(2 ** effect["attempts"], 3600)
             await pool.execute(
                 "UPDATE action_effect SET last_error = $2, next_attempt_at = now() + make_interval(secs => $3) "

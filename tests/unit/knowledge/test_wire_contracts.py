@@ -190,6 +190,8 @@ def test_action_wire_notify_and_event(monkeypatch):
         holder["client"] = _Client()
         return holder["client"]
 
+    checked: list[str] = []
+    monkeypatch.setattr(notify, "assert_webhook_allowed", lambda url, **kwargs: checked.append(url))
     monkeypatch.setattr(notify.httpx, "AsyncClient", _factory)
     _run(notify.deliver_action_notification(webhook_url=None, event="x", payload={}))
     _run(notify.deliver_action_notification(webhook_url="  ", event="x", payload={}))
@@ -215,6 +217,7 @@ def test_action_wire_notify_and_event(monkeypatch):
     monkeypatch.setattr(notify.httpx, "AsyncClient", lambda *a, **k: _Boom())
     with pytest.raises(RuntimeError):
         _run(notify.post_notification("http://queued", {"event": "applied"}))
+    assert checked == ["http://hook", "http://env-hook", "http://queued", "http://queued"]
 
     actor = Principal(urn="hl:acme:global:user:jdoe", type="user", tenant_id="acme", display_name="Jane")
     set_correlation_id("corr-1")
@@ -243,6 +246,19 @@ def test_action_wire_notify_and_event(monkeypatch):
 
     action_events = REGISTRY._names_to_collectors["holon_action_events"]
     assert action_events._name.startswith("holon_action_events")
+
+
+def test_a_tenant_webhook_cannot_target_the_platform(monkeypatch) -> None:
+    from holon_common.connector_safety import ConnectorSafetyError
+
+    from app import webhook_guard
+
+    for url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8000/x", "https://10.0.0.5/hook"):
+        with pytest.raises(ConnectorSafetyError):
+            webhook_guard.assert_webhook_allowed(url, resolve=False)
+    webhook_guard.assert_webhook_allowed("https://hooks.example.com/x", resolve=False)
+    monkeypatch.setenv("HOLON_ACTION_NOTIFY_WEBHOOK", "http://10.0.0.9/ops")
+    webhook_guard.assert_webhook_allowed("http://10.0.0.9/ops")
 
 
 class _Pool:
