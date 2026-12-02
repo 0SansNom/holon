@@ -10,6 +10,7 @@ import { ActionTypesTab } from "./ActionTypesTab";
 import { ObjectTypeGroupsTab } from "./ObjectTypeGroupsTab";
 import { ObjectSetsTab } from "./ObjectSetsTab";
 import { HealthCheckTab } from "./HealthCheckTab";
+import { OntologyHistoryTab } from "./OntologyHistoryTab";
 import { usePaletteIntentStore } from "../../store/paletteIntent";
 import { RegistryPage } from "../common/PageLayout";
 import { RegistryTabSkeleton } from "../common/Skeleton";
@@ -64,7 +65,7 @@ export function OntologyPage() {
       description="Define the types, relations, and actions that describe your business — no code required."
       actions={<OntologyChrome />}
     >
-      <Tabs id="ontology-tabs" selectedTabId={selectedTabId} onChange={selectTab} renderActiveTabPanelOnly>
+      <Tabs id="ontology-tabs" className="hl-ontology-tabs" selectedTabId={selectedTabId} onChange={selectTab} renderActiveTabPanelOnly>
         <Tab id="discover" title="Discover" panel={<Suspense fallback={TAB_SKELETON}><OntologyDiscoverTab /></Suspense>} />
         <Tab id="object-types" title="ObjectTypes" panel={<Suspense fallback={TAB_SKELETON}><ObjectTypesTab /></Suspense>} />
         <Tab id="interfaces" title="Interfaces" panel={<Suspense fallback={TAB_SKELETON}><InterfacesTab /></Suspense>} />
@@ -75,6 +76,7 @@ export function OntologyPage() {
         <Tab id="object-type-groups" title="Object Type Groups" panel={<Suspense fallback={TAB_SKELETON}><ObjectTypeGroupsTab /></Suspense>} />
         <Tab id="object-sets" title="Object Sets" panel={<Suspense fallback={TAB_SKELETON}><ObjectSetsTab /></Suspense>} />
         <Tab id="health-check" title="Health Check" panel={<HealthCheckTab />} />
+        <Tab id="history" title="History" panel={<Suspense fallback={TAB_SKELETON}><OntologyHistoryTab /></Suspense>} />
       </Tabs>
       {isPending && <div className="hl-mt-sm hl-skeleton" style={{ width: 120, height: 16 }} aria-hidden />}
     </RegistryPage>

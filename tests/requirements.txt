@@ -13,3 +13,5 @@ cryptography>=42
 httpx>=0.27
 paramiko==5.1.0
 google-auth==2.62.1
+numpy>=1.26
+duckdb>=1.1

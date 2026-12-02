@@ -9,6 +9,8 @@ import httpx
 
 from holon_common import Principal
 
+from .serving_store import instance_key
+
 from .search_constants import INDEX_NAME, POLICY_VERSION, _INDEX_MAPPING  # noqa: F401
 from .search_documents import (  # noqa: F401
     _is_property_searchable,
@@ -18,6 +20,8 @@ from .search_documents import (  # noqa: F401
     _principal_marking_tokens,
     _rebac_object_type_filter,
     _required_marking_tokens,
+    groups_from_meta,
+    disjunctive_holdings,
     _searchable_columns,
     _sortable_prop_values,
     _struct_field_text_fragments,
@@ -34,6 +38,24 @@ from .search_query import (  # noqa: F401
     present_search_hit,
     selectable_property_names,
 )
+
+
+async def delete_instance_documents(
+    base_url: str, password: str, *, object_type_name: str, tenant_id: str, instance_ids: list[str]
+) -> None:
+    """Remove the documents of specific instances (missing ones are ignored)."""
+    if not instance_ids:
+        return
+    lines = [
+        json.dumps({"delete": {"_index": INDEX_NAME, "_id": f"{object_type_name}:{tenant_id}:{instance_id}"}})
+        for instance_id in instance_ids
+    ]
+    async with httpx.AsyncClient(auth=("admin", password), timeout=10.0) as client:
+        response = await client.post(
+            f"{base_url}/_bulk", content="\n".join(lines) + "\n", headers={"Content-Type": "application/x-ndjson"}
+        )
+        response.raise_for_status()
+        await client.post(f"{base_url}/{INDEX_NAME}/_refresh", json={})
 
 
 async def delete_object_type_documents(
@@ -91,6 +113,12 @@ _MAPPING_ADDITIONS = {
                 "mapping": {"type": "keyword"},
             }
         },
+        {
+            "restricted_props_as_keyword": {
+                "path_match": "restricted_props.*",
+                "mapping": {"type": "keyword"},
+            }
+        },
     ],
     "properties": {
         "required_markings": {"type": "keyword"},
@@ -98,8 +126,16 @@ _MAPPING_ADDITIONS = {
         "policy_version": {"type": "integer"},
         "confidential_text": {"type": "text"},
         "confidential_props": {"type": "object", "dynamic": True},
+        "restricted_text": {"type": "text"},
+        "restricted_props": {"type": "object", "dynamic": True},
         "index_generation": {"type": "long"},
         "indexed_at": {"type": "double"},
+        "conj_markings": {"type": "keyword"},
+        "conj_count": {"type": "integer"},
+        "marking_groups": {"type": "object", "enabled": False},
+        "disj_categories": {"type": "keyword"},
+        "disj_count": {"type": "integer"},
+        "disj_tokens": {"type": "keyword"},
     },
 }
 
@@ -122,6 +158,18 @@ async def count_outside_policy(base_url: str, password: str) -> int:
         response.raise_for_status()
         return int(response.json().get("count", 0))
 
+async def marking_groups_by_instance(pool, tenant_id: str, instance_markings: dict[str, list[str]]) -> dict[str, list[dict]]:
+    """Category groups for each instance, used to index disjunctive markings."""
+    from .ontology.markings import marking_authz_meta
+
+    names = sorted({name for markings in instance_markings.values() for name in markings})
+    meta = await marking_authz_meta(pool, tenant_id, names) if names else []
+    return {
+        instance_id: groups_from_meta(markings, meta)
+        for instance_id, markings in instance_markings.items()
+    }
+
+
 async def index_rows(
     base_url: str,
     password: str,
@@ -135,6 +183,7 @@ async def index_rows(
     shared_property_types: dict | None = None,
     property_classifications: dict[str, str] | None = None,
     instance_markings: dict[str, list[str]] | None = None,
+    instance_marking_groups: dict[str, list[dict]] | None = None,
     index_generation: int | None = None,
     indexed_at: float | None = None,
 ) -> None:
@@ -153,7 +202,8 @@ async def index_rows(
             property_types=property_types,
             shared_property_types=shared_property_types,
             property_classifications=property_classifications,
-            instance_markings=(instance_markings or {}).get(str(row["id"])),
+            instance_markings=(instance_markings or {}).get(instance_key(row)),
+            marking_groups=(instance_marking_groups or {}).get(instance_key(row)),
         )
         document["index_generation"] = generation
         document["indexed_at"] = stamped_at
@@ -183,20 +233,22 @@ async def search(
     allow_regex: bool = False,
     allowed_object_types: Optional[list[str]] = None,
     held_markings: Optional[list[str]] = None,
+    disjunctive_held: Optional[dict[str, list[str]]] = None,
 ) -> dict[str, Any]:
     """Unified search with stable facet aggregations via ``post_filter``.
 
     Security filters: tenant, ``policy_version``, ReBAC object types, and
-    instance markings. Confidential text is included only when
-    ``policy.confidential_visible`` is true.
+    instance markings. A protected level's text is included only when
+    the principal may read that level (``policy.hidden_levels``).
     """
     from . import policy
 
-    include_confidential = await policy.confidential_visible(principal)
+    hidden = await policy.hidden_levels(principal)
+    visible_levels = tuple(level for level in policy.PROTECTED_LEVELS if level not in hidden)
     query = build_search_query(
         principal=principal,
         query_text=query_text,
-        include_confidential=include_confidential,
+        visible_levels=visible_levels,
         object_type=object_type,
         object_types=object_types,
         from_=from_,
@@ -207,23 +259,23 @@ async def search(
         allow_regex=allow_regex,
         allowed_object_types=allowed_object_types,
         held_markings=held_markings,
+        disjunctive_held=disjunctive_held,
     )
     async with httpx.AsyncClient(auth=("admin", password), timeout=10.0) as client:
         response = await client.post(f"{base_url}/{INDEX_NAME}/_search", json=query)
         response.raise_for_status()
         body = response.json()
 
-    hits = body["hits"]["hits"]
     aggregations = body.get("aggregations") or {}
     facet_buckets = aggregations.get("object_types", {}).get("buckets", [])
     return {
         "total": body["hits"]["total"]["value"],
         "results": [
-            present_search_hit(hit["_source"], include_confidential=include_confidential) for hit in hits
+            present_search_hit(hit["_source"], visible_levels=visible_levels) for hit in body["hits"]["hits"]
         ],
         "facets": {bucket["key"]: bucket["doc_count"] for bucket in facet_buckets},
         "property_facets": _merge_property_facets(
-            aggregations, list(selectable_props or []), include_confidential=include_confidential
+            aggregations, list(selectable_props or []), visible_levels=visible_levels
         ),
     }
 

@@ -43,6 +43,7 @@ from holon_common.service_runtime import (
 from . import (
     actions,
     catalog,
+    catalog_reindex,
     core,
     ontology,
     policy,
@@ -56,6 +57,9 @@ from .routers import objects as objects_router
 from .routers import ontology_admin as ontology_admin_router
 from .routers import plugins as plugins_router
 from .core import ICEBERG_CONFIG, TENANT_ID, WORKSPACE_ID
+from . import ontology_effects
+
+ontology_effects.register()
 
 SERVICE_NAME = "knowledge-platform"
 configure_json_logging(SERVICE_NAME)
@@ -76,12 +80,21 @@ OPA_URL = os.environ["HOLON_OPA_URL"]
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     assert_production_posture(service_name=SERVICE_NAME)
+    from .plugin_sandbox import protect_service_process
+
+    if not protect_service_process():
+        logger.warning("plugin isolation: could not make the service process non-dumpable")
     # Knowledge-owned tables live in app/migrations (0000_baseline + 0001–).
     # Shared holon_common helpers (audit/outbox) are included in 0000.
     await boot_postgres(
         app, db_url=DB_URL, migrations_dir=Path(__file__).parent / "migrations", deps_module=core
     )
     reset_durable_audit(app.state.pool)
+    from .ontology.registry import ensure_epoch_triggers
+
+    fixed = await ensure_epoch_triggers(app.state.pool)
+    if fixed:
+        logger.warning("ontology epoch trigger was missing on %s; created it", ", ".join(fixed))
     wire_authz(
         app,
         spicedb_url=SPICEDB_URL,
@@ -134,14 +147,22 @@ async def lifespan(app: FastAPI):
     )
 
     expiry_task = asyncio.create_task(actions.sweep_expired_approvals_forever(app.state.pool, WORKSPACE_ID))
+    effects_task = asyncio.create_task(actions.run_effects_forever(app.state.pool))
+    instance_index_task = asyncio.create_task(
+        catalog_reindex.drain_instance_reindex_queue_forever(app.state.pool, OPENSEARCH_URL, OPENSEARCH_PASSWORD)
+    )
     backfill_task = asyncio.create_task(catalog.backfill_join_links(app.state.pool, ICEBERG_CONFIG))
+    version_task = asyncio.create_task(ontology.reconcile_forever(app.state.pool))
 
     yield
 
     await stop_principal_status(status_handle)
     reindex_task.cancel()
     backfill_task.cancel()
+    version_task.cancel()
     expiry_task.cancel()
+    effects_task.cancel()
+    instance_index_task.cancel()
     ingest_task.cancel()
     await consumer.stop()
     await stop_outbox(outbox_handle)

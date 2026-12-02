@@ -137,7 +137,7 @@ def test_admin_can_create_with_side_metadata_and_delete(msmith_token: str, jdoe_
 
 def test_cannot_delete_active_relation_type(msmith_token: str) -> None:
     status, body = _request("DELETE", ontology_url("/linkTypes/Order.customer"), token=msmith_token)
-    assert status == 400, body
+    assert status == 409, body
     assert "active" in body["detail"], body
 
 

@@ -45,7 +45,7 @@ def test_creating_a_duplicate_branch_name_is_rejected(jdoe_token: str) -> None:
     status, body = _request(
         "POST", ontology_url("/objectTypes/Supplier/branches"), token=jdoe_token, body={"branch_name": branch_name}
     )
-    assert status == 400, body
+    assert status == 409, body
 
 
 def test_editor_cannot_review_their_own_branch(jdoe_token: str) -> None:
@@ -118,7 +118,7 @@ def test_approved_review_merges_through_the_real_publish_path(jdoe_token: str, m
         "POST", ontology_url(f"/objectTypes/Supplier/branches/{branch_name}/review"), token=msmith_token,
         body={"decision": "approved"},
     )
-    assert status == 400, second_review
+    assert status == 409, second_review
 
 
 def test_merge_still_enforces_implements_validation(jdoe_token: str, msmith_token: str) -> None:

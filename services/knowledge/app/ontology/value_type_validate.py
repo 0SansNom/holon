@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from holon_common.urn import InvalidURNError, parse as parse_urn
 
+from .errors import InvalidDefinition, UnknownReference
 from .lifecycle import REGISTRY_LIFECYCLE_STATUSES
 
 
@@ -42,22 +43,22 @@ def _validate_constraints(base_type: str, constraints: list) -> None:
     """
     for index, constraint in enumerate(constraints):
         if not isinstance(constraint, dict):
-            raise ValueError(f"constraint #{index} must be an object")
+            raise InvalidDefinition(f"constraint #{index} must be an object")
         kind = constraint.get("kind")
         if kind not in _ALLOWED_CONSTRAINT_KINDS:
-            raise ValueError(f"constraint #{index}: unknown kind {kind!r} (expected one of {sorted(_ALLOWED_CONSTRAINT_KINDS)})")
+            raise UnknownReference(f"constraint #{index}: unknown kind {kind!r} (expected one of {sorted(_ALLOWED_CONSTRAINT_KINDS)})")
         if kind == "enum":
             values = constraint.get("values")
             if not isinstance(values, list) or not values:
-                raise ValueError(f"constraint #{index}: 'enum' requires a non-empty 'values' list")
+                raise InvalidDefinition(f"constraint #{index}: 'enum' requires a non-empty 'values' list")
         elif kind == "range":
             if base_type not in _RANGE_APPLICABLE:
-                raise ValueError(f"constraint #{index}: 'range' isn't meaningful for base_type {base_type!r}")
+                raise InvalidDefinition(f"constraint #{index}: 'range' isn't meaningful for base_type {base_type!r}")
             if "min" not in constraint and "max" not in constraint:
-                raise ValueError(f"constraint #{index}: 'range' requires 'min' and/or 'max'")
+                raise InvalidDefinition(f"constraint #{index}: 'range' requires 'min' and/or 'max'")
         elif kind in ("rid", "uuid"):
             if base_type != "string":
-                raise ValueError(f"constraint #{index}: {kind!r} only applies to base_type='string'")
+                raise InvalidDefinition(f"constraint #{index}: {kind!r} only applies to base_type='string'")
 
 def _check_base_type(value: Any, base_type: str, name: str) -> Optional[str]:
     if base_type == "string":

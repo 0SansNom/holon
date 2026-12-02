@@ -14,7 +14,10 @@ from datetime import date, datetime
 import pytest
 
 from app.ontology import (
+    links,
     lifecycle,
+    object_sets,
+    properties,
     publishing_validate,
     publishing_validate_derived as derived,
     publishing_validate_formats as formats,
@@ -43,6 +46,8 @@ def test_urn_builders():
     assert urns.object_type_urn("acme", "main", "Customer") == "hl:acme:main:object-type:Customer"
     assert urns.relation_type_urn("acme", "main", "placed") == "hl:acme:main:relation-type:placed"
     assert urns.workspace_urn("acme", "main") == "hl:acme:global:workspace:main"
+    ot = urns.object_type_urn("acme", "sales", "Customer")
+    assert (urns.tenant_of(ot), urns.workspace_of(ot), urns.local_name(ot)) == ("acme", "sales", "Customer")
 
 
 # --- type classes ---
@@ -114,24 +119,48 @@ def test_render_hints_validation_and_facets():
     ) == {"allow_leading_wildcards": True, "allow_regex_queries": True}
 
 
+def test_property_value_follows_the_source_column_then_the_api_name():
+    row = {"amount": 12, "status": "legacy", "record_status": "open", "score": 3}
+    mapping = {"total": "amount", "status": "record_status", "legacy": "status"}
+    assert properties.resolve_property_value(row, "total", mapping) == 12
+    assert properties.resolve_property_value(row, "status", mapping) == "open"
+    assert properties.resolve_property_value(row, "legacy", mapping) == "legacy"
+    assert properties.resolve_property_value(row, "score", mapping) == 3
+    assert properties.resolve_property_value(row, "missing", mapping) is None
+    assert properties.resolve_property_value(None, "total", mapping) is None
+
+
+def test_object_set_any_matches_one_predicate():
+    mapping = {"status": "status", "tier": "tier"}
+    definition = {"any": [
+        {"property": "status", "op": "eq", "value": "shipped"},
+        {"property": "tier", "op": "eq", "value": "gold"},
+    ]}
+    object_sets.validate_definition(definition, mapping)
+    assert object_sets.matches_predicates({"status": "open", "tier": "gold"}, definition, mapping) is True
+    assert object_sets.matches_predicates({"status": "open", "tier": "silver"}, definition, mapping) is False
+    with pytest.raises(ValueError, match="exactly one"):
+        object_sets.validate_definition({"all": [], "any": []}, mapping)
+
+
 # --- lifecycle ---
 
 
 def test_lifecycle_status_and_deprecation():
     assert lifecycle.normalize_lifecycle_status("active") == "active"
     _raises(lambda: lifecycle.normalize_lifecycle_status("nope"), "invalid lifecycle_status")
-    _raises(lambda: lifecycle.assert_lifecycle_for_target("promoted", target="property"), "only valid on ObjectType")
-    _raises(lambda: lifecycle.assert_lifecycle_for_target("promoted", target="registry"), "only valid on ObjectType")
-    assert lifecycle.assert_lifecycle_for_target("promoted", target="object_type") == "promoted"
+    for retired in ("promoted", "example"):
+        _raises(lambda r=retired: lifecycle.assert_lifecycle_for_target(r, target="object_type"), "invalid lifecycle_status")
     assert lifecycle.assert_lifecycle_for_target("active", target="property") == "active"
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(lifecycle, "PROPERTY_LIFECYCLE_STATUSES", frozenset({"active"}))
-    monkeypatch.setattr(lifecycle, "REGISTRY_LIFECYCLE_STATUSES", frozenset({"active"}))
-    try:
-        _raises(lambda: lifecycle.assert_lifecycle_for_target("experimental", target="property"), "property lifecycle")
-        _raises(lambda: lifecycle.assert_lifecycle_for_target("experimental", target="registry"), "lifecycle_status must be")
-    finally:
-        monkeypatch.undo()
+    assert lifecycle.effective_lifecycle("active", "active") == "active"
+    assert lifecycle.effective_lifecycle("active", "experimental") == "experimental"
+    assert lifecycle.effective_lifecycle("active", "deprecated") == "deprecated"
+    assert lifecycle.effective_lifecycle("experimental", "active") == "experimental"
+    assert lifecycle.deprecation_blocks_use("active", date(2020, 1, 1)) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", date(2020, 1, 1)) is True
+    assert lifecycle.deprecation_blocks_use("deprecated", date(2099, 1, 1)) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", None) is False
+    assert lifecycle.deprecation_blocks_use("deprecated", "not-a-date") is False
 
     cleared = lifecycle.normalize_deprecation_metadata("active", deprecation_reason="stale", target="property")
     assert cleared["deprecation_reason"] is None
@@ -260,6 +289,11 @@ def test_relation_storage_and_side_metadata():
     assert relations._parse_jsonb('["a"]', default=[]) == ["a"]
     row = relations._row_to_dict({"type_classes": '["priority"]', "name": "placed"})
     assert row["type_classes"] == ["priority"]
+    capped = relations._row_to_dict({
+        "lifecycle_status": "active", "mid_object_type_urn": None,
+        "_source_status": "active", "_target_status": "experimental", "_mid_status": "deprecated",
+    })
+    assert capped["effective_lifecycle_status"] == "experimental"
     assert relations._local_accessor("Order.customer") == "customer"
     assert relations._local_accessor("customer") == "customer"
     assert relations._normalize_side_metadata(
@@ -285,6 +319,11 @@ def test_relation_storage_and_side_metadata():
         join_dataset_urn=None, join_source_column=None, join_target_column=None,
         mid_object_type_urn=None, mid_source_property=None, mid_target_property=None,
     )
+    _raises(lambda: relations._validate_storage(
+        storage_kind="foreign_key", cardinality="one_to_many", source_property="customer_id",
+        join_dataset_urn=None, join_source_column=None, join_target_column=None,
+        mid_object_type_urn=None, mid_source_property=None, mid_target_property=None,
+    ), "foreign_key storage")
     relations._validate_storage(
         storage_kind="join_dataset", cardinality="many_to_many", source_property="",
         join_dataset_urn="hl:acme:main:dataset:bridge", join_source_column="a", join_target_column="b",
@@ -572,7 +611,7 @@ def _patch_derived(monkeypatch, *, functions=None, rels=None, objects=None):
     rels = rels or []
     objects = objects or {}
 
-    async def find_active(_pool, name):
+    async def find_active(_pool, _tenant_id, name):
         return functions.get(name)
 
     async def list_relation_types(_pool, _tenant):
@@ -597,19 +636,19 @@ def _derived(monkeypatch, specs, **kwargs):
 
 
 def test_derived_property_rules(monkeypatch):
-    assert derived._link_aggregate_path({}) == []
-    assert derived._link_aggregate_path({"path": ["orders"]}) == ["orders"]
+    assert derived.link_aggregate_path({}) == []
+    assert derived.link_aggregate_path({"path": ["orders"]}) == ["orders"]
     order = "hl:acme:main:object-type:Order"
     placed = _rel("Customer", "Order", "orders", reverse="customer", target_property="customer")
-    assert derived._find_relation_by_link_name([placed], "Customer", "orders") is placed
-    assert derived._find_relation_by_link_name([placed], "Order", "customer") is placed
+    assert links.find_relation_by_link_name([placed], "Customer", "orders") is placed
+    assert links.find_relation_by_link_name([placed], "Order", "customer") is placed
     bare = dict(placed, source_api_name="", target_api_name="")
-    assert derived._find_relation_by_link_name([bare], "Customer", "orders") is bare
-    assert derived._find_relation_by_link_name([bare], "Order", "customer") is bare
-    assert derived._find_relation_by_link_name([placed], "Customer", "missing") is None
+    assert links.find_relation_by_link_name([bare], "Customer", "orders") is bare
+    assert links.find_relation_by_link_name([bare], "Order", "customer") is bare
+    assert links.find_relation_by_link_name([placed], "Customer", "missing") is None
     fallback = dict(placed, source_api_name="purchases", target_api_name="buyer", target_property="buyer_id")
-    assert derived._find_relation_by_link_name([fallback], "Customer", "orders") is fallback
-    assert derived._find_relation_by_link_name([fallback], "Order", "buyer_id") is fallback
+    assert links.find_relation_by_link_name([fallback], "Customer", "orders") is fallback
+    assert links.find_relation_by_link_name([fallback], "Order", "buyer_id") is fallback
 
     _derived(monkeypatch, {"score": "scoreFn"}, functions={"scoreFn": {"name": "scoreFn"}})
     _raises(lambda: _derived(monkeypatch, {"score": "missing"}), "not a registered")
@@ -674,3 +713,24 @@ def test_publishing_validate_reexports_the_checkers():
     assert publishing_validate._validate_property_formats is formats._validate_property_formats
     assert publishing_validate._validate_derived_properties is derived._validate_derived_properties
     assert callable(publishing_validate._validate_implements)
+
+
+def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
+    from app.ontology import publishing
+
+    calls = []
+
+    async def validate_project_scope(**kwargs):
+        calls.append(kwargs["project_urn"])
+
+    monkeypatch.setattr(publishing, "_validate_project_scope", validate_project_scope)
+    project = "hl:acme:global:project:analytics"
+    common = dict(
+        draft={"property_mapping": {"id": "id"}, "primary_key": "id"}, current=None, object_type_name="Thing",
+        implements=[], derived_properties={}, project_urn=project, markings=[], property_formats={},
+        conditional_formats={}, property_types={}, identity_url="http://identity", identity_token="t",
+    )
+    asyncio.run(publishing.run_publish_validations(None, checked_project_urn=project, **common))
+    assert calls == []
+    asyncio.run(publishing.run_publish_validations(None, checked_project_urn=None, **common))
+    assert calls == [project]

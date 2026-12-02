@@ -12,8 +12,7 @@ from .publishing_validate_derived import (  # noqa: F401
     _ALLOWED_STRUCT_REDUCERS,
     _FIELD_BASED_STRUCT_REDUCERS,
     _MAX_LINK_AGGREGATE_HOPS,
-    _find_relation_by_link_name,
-    _link_aggregate_path,
+    link_aggregate_path,
     _validate_derived_properties,
 )
 from .publishing_validate_formats import (  # noqa: F401

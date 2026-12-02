@@ -1,6 +1,8 @@
 """Interface contract validation, hierarchy, and effective merge."""
 from __future__ import annotations
 
+from .errors import InvalidDefinition, UnknownReference
+
 from typing import Optional
 
 import asyncpg
@@ -39,24 +41,24 @@ def resolve_interface_property_path(
     path = binding_path if isinstance(binding_path, str) and binding_path.strip() else interface_prop
     parts = [p for p in path.split(".") if p]
     if not parts or len(parts) > 2:
-        raise ValueError(
+        raise InvalidDefinition(
             f"interface property binding {path!r} must be a top-level name "
             f"or a one-level struct path (e.g. 'address.city')"
         )
     root = parts[0]
     if root not in property_mapping:
-        raise ValueError(f"missing property {root!r} for interface binding {path!r}")
+        raise InvalidDefinition(f"missing property {root!r} for interface binding {path!r}")
     if len(parts) == 1:
         return root, property_types.get(root)
     field = parts[1]
     root_rule = property_types.get(root)
     if not isinstance(root_rule, dict) or root_rule.get("kind") != "struct":
-        raise ValueError(
+        raise InvalidDefinition(
             f"interface property binding {path!r} requires {root!r} to be a struct-typed property"
         )
     nested = root_rule.get("properties") or {}
     if field not in nested:
-        raise ValueError(
+        raise InvalidDefinition(
             f"interface property binding {path!r}: struct {root!r} has no field {field!r}"
         )
     return root, nested.get(field)
@@ -73,7 +75,7 @@ async def validate_interface_property_types(
     shared_property_type leaf (no struct/array on the interface).
     """
     if not isinstance(property_types, dict):
-        raise ValueError("property_types must be an object")
+        raise InvalidDefinition("property_types must be an object")
 
     from . import shared_property_types as shared_property_types_module
     from . import value_types as value_types_module
@@ -82,25 +84,25 @@ async def validate_interface_property_types(
     normalized: dict[str, dict] = {}
     for property_name, rule in property_types.items():
         if property_name not in required:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"property_types entry {property_name!r} is not in required_properties"
             )
         if not isinstance(rule, dict):
-            raise ValueError(f"property_types entry for {property_name!r} must be an object")
+            raise InvalidDefinition(f"property_types entry for {property_name!r} must be an object")
         kind = rule.get("kind")
         if kind not in _INTERFACE_PROPERTY_TYPE_KINDS:
-            raise ValueError(
+            raise UnknownReference(
                 f"property_types entry for {property_name!r} has unknown kind {kind!r} "
                 f"(expected one of {sorted(_INTERFACE_PROPERTY_TYPE_KINDS)})"
             )
         if kind == "value_type":
             value_type_name = rule.get("value_type")
             if not isinstance(value_type_name, str) or not value_type_name:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"property_types entry for {property_name!r} requires value_type"
                 )
             if await value_types_module.get_value_type(pool, tenant_id, value_type_name) is None:
-                raise ValueError(
+                raise UnknownReference(
                     f"property_types entry for {property_name!r} names unknown "
                     f"value_type {value_type_name!r}"
                 )
@@ -108,11 +110,11 @@ async def validate_interface_property_types(
         else:
             spt_name = rule.get("shared_property_type")
             if not isinstance(spt_name, str) or not spt_name:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"property_types entry for {property_name!r} requires shared_property_type"
                 )
             if await shared_property_types_module.get_shared_property_type(pool, tenant_id, spt_name) is None:
-                raise ValueError(
+                raise UnknownReference(
                     f"property_types entry for {property_name!r} names unknown "
                     f"shared_property_type {spt_name!r}"
                 )
@@ -179,7 +181,7 @@ async def validate_link_constraints(
 ) -> list[dict]:
     """Normalize interface link constraints (interface link types)."""
     if not isinstance(link_constraints, list):
-        raise ValueError("link_constraints must be a list")
+        raise InvalidDefinition("link_constraints must be a list")
 
     from .interfaces import get_interface_type
     from .object_types import list_object_types
@@ -189,46 +191,46 @@ async def validate_link_constraints(
     normalized: list[dict] = []
     for index, raw in enumerate(link_constraints):
         if not isinstance(raw, dict):
-            raise ValueError(f"link_constraints[{index}] must be an object")
+            raise InvalidDefinition(f"link_constraints[{index}] must be an object")
         api_name = raw.get("api_name")
         if not isinstance(api_name, str) or not api_name.strip():
-            raise ValueError(f"link_constraints[{index}] requires api_name")
+            raise InvalidDefinition(f"link_constraints[{index}] requires api_name")
         api_name = api_name.strip()
         if api_name in seen:
-            raise ValueError(f"duplicate link_constraints api_name {api_name!r}")
+            raise InvalidDefinition(f"duplicate link_constraints api_name {api_name!r}")
         seen.add(api_name)
         target_kind = raw.get("target_kind")
         if target_kind not in _LINK_TARGET_KINDS:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"link_constraints[{api_name!r}] target_kind must be one of "
                 f"{sorted(_LINK_TARGET_KINDS)}"
             )
         target = raw.get("target")
         if not isinstance(target, str) or not target.strip():
-            raise ValueError(f"link_constraints[{api_name!r}] requires target")
+            raise InvalidDefinition(f"link_constraints[{api_name!r}] requires target")
         target = target.strip()
         if target_kind == "object_type":
             if target not in object_type_names:
-                raise ValueError(
+                raise UnknownReference(
                     f"link_constraints[{api_name!r}] names unknown object_type {target!r}"
                 )
         else:
             if await get_interface_type(pool, tenant_id, target) is None:
-                raise ValueError(
+                raise UnknownReference(
                     f"link_constraints[{api_name!r}] names unknown interface {target!r}"
                 )
         cardinality = raw.get("cardinality")
         if cardinality not in _LINK_CARDINALITIES:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"link_constraints[{api_name!r}] cardinality must be one of "
                 f"{sorted(_LINK_CARDINALITIES)}"
             )
         required = raw.get("required", False)
         if not isinstance(required, bool):
-            raise ValueError(f"link_constraints[{api_name!r}] required must be a boolean")
+            raise InvalidDefinition(f"link_constraints[{api_name!r}] required must be a boolean")
         description = raw.get("description") or ""
         if not isinstance(description, str):
-            raise ValueError(f"link_constraints[{api_name!r}] description must be a string")
+            raise InvalidDefinition(f"link_constraints[{api_name!r}] description must be a string")
         normalized.append(
             {
                 "api_name": api_name,
@@ -241,27 +243,37 @@ async def validate_link_constraints(
         )
     return normalized
 
-def outbound_cardinality_from_relation(relation: dict, implementer_name: str) -> Optional[str]:
-    """Map a concrete RelationType to interface cardinality `one`/`many`
-    looking outbound from the implementing ObjectType.
-    """
-    source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-    target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-    if implementer_name not in (source, target):
-        return None
-    card = relation.get("cardinality") or ""
-    if implementer_name == source:
+def _side_cardinality(card: str, *, from_source: bool) -> str:
+    if from_source:
         return "one" if card in ("one_to_one", "many_to_one") else "many"
     return "one" if card in ("one_to_one", "one_to_many") else "many"
 
-def relation_other_endpoint(relation: dict, implementer_name: str) -> Optional[str]:
-    source = relation["source_object_type_urn"].rsplit(":", 1)[-1]
-    target = relation["target_object_type_urn"].rsplit(":", 1)[-1]
-    if implementer_name == source:
-        return target
-    if implementer_name == target:
-        return source
-    return None
+
+def relation_traversals(relation: dict, implementer_urn: str) -> list[tuple[str, str]]:
+    """Every `(outbound cardinality, other endpoint URN)` this relation offers
+    the implementer — two entries for a self-relation (both directions)."""
+    source = relation["source_object_type_urn"]
+    target = relation["target_object_type_urn"]
+    card = relation.get("cardinality") or ""
+    traversals: list[tuple[str, str]] = []
+    if implementer_urn == source:
+        traversals.append((_side_cardinality(card, from_source=True), target))
+    if implementer_urn == target:
+        traversals.append((_side_cardinality(card, from_source=False), source))
+    return traversals
+
+
+def outbound_cardinality_from_relation(relation: dict, implementer_urn: str) -> Optional[str]:
+    """Map a concrete RelationType to interface cardinality `one`/`many`
+    looking outbound from the implementing ObjectType (source side first
+    for a self-relation)."""
+    traversals = relation_traversals(relation, implementer_urn)
+    return traversals[0][0] if traversals else None
+
+
+def relation_other_endpoint(relation: dict, implementer_urn: str) -> Optional[str]:
+    traversals = relation_traversals(relation, implementer_urn)
+    return traversals[0][1] if traversals else None
 
 async def validate_parent_interfaces(
     pool: asyncpg.Pool,
@@ -274,25 +286,25 @@ async def validate_parent_interfaces(
     from .interfaces import get_interface_type
 
     if not isinstance(parent_interfaces, list):
-        raise ValueError("parent_interfaces must be a list")
+        raise InvalidDefinition("parent_interfaces must be a list")
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in parent_interfaces:
         if not isinstance(raw, str) or not raw.strip():
-            raise ValueError("parent_interfaces entries must be non-empty strings")
+            raise InvalidDefinition("parent_interfaces entries must be non-empty strings")
         parent = raw.strip()
         if parent == interface_name:
-            raise ValueError(f"interface {interface_name!r} cannot extend itself")
+            raise InvalidDefinition(f"interface {interface_name!r} cannot extend itself")
         if parent in seen:
             continue
         seen.add(parent)
         parent_row = await get_interface_type(pool, tenant_id, parent)
         if parent_row is None:
-            raise ValueError(f"unknown parent interface: {parent!r}")
+            raise UnknownReference(f"unknown parent interface: {parent!r}")
         # Cycle: if parent (transitively) already extends this interface.
         ancestors = await ancestor_interface_names(pool, tenant_id, parent)
         if interface_name in ancestors:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"cycle detected: {parent!r} already extends {interface_name!r}"
             )
         normalized.append(parent)
@@ -364,7 +376,7 @@ def _merge_property_types(base: dict, overlay: dict, *, context: str) -> dict:
     merged = dict(base)
     for key, rule in overlay.items():
         if key in merged and property_type_binding_key(merged[key]) != property_type_binding_key(rule):
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{context}: conflicting property_types for {key!r} "
                 f"({property_type_binding_key(merged[key])} vs {property_type_binding_key(rule)})"
             )
@@ -376,7 +388,7 @@ def _merge_link_constraints(base: list, overlay: list, *, context: str) -> list:
     for constraint in overlay:
         api_name = constraint["api_name"]
         if api_name in by_api and link_constraint_identity(by_api[api_name]) != link_constraint_identity(constraint):
-            raise ValueError(
+            raise InvalidDefinition(
                 f"{context}: conflicting link_constraints for api_name {api_name!r}"
             )
         by_api[api_name] = constraint
@@ -403,7 +415,7 @@ async def effective_interface_contract(
     if local is None:
         local = await get_interface_type(pool, tenant_id, interface_name)
     if local is None:
-        raise ValueError(f"unknown interface: {interface_name!r}")
+        raise UnknownReference(f"unknown interface: {interface_name!r}")
 
     parents = list(local.get("parent_interfaces") or [])
     required_properties: list[str] = []

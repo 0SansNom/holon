@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal, build_urn
 
 from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_marking_administer,
     _authorize_ontology_governance,
@@ -55,7 +56,7 @@ async def create_marking_category(
             marking_type=request.marking_type,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument("MarkingCategoryValidationFailed", str(exc)) from exc
+        raise ontology_http_error(exc, 'MarkingCategoryValidationFailed') from exc
 
 
 @router.get("/marking-categories")
@@ -94,7 +95,7 @@ async def create_marking(
             category_id=request.category_id,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument("MarkingValidationFailed", str(exc)) from exc
+        raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
     marking_urn = build_urn(principal.tenant_id, "global", "marking", marking["name"])
     await core.authz.write_relationship(
         resource_type="marking",
@@ -196,5 +197,5 @@ async def set_instance_markings(
             markings=request.markings,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('MarkingValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
     return {"objectType": object_type, "instanceId": instance_id, "markings": markings}

@@ -7,16 +7,18 @@ from typing import Any
 from holon_common import Principal
 
 from . import core, ontology
+from .serving_store import instance_key
 from .struct_values import assemble_struct_value, parse_struct_or_array
 
 
 async def _mask_confidential_properties(
     object_type_urn: str, principal: Principal, rows: list[dict], *, key_prefix: str = ""
 ) -> list[dict]:
-    """Row/column security enforcement point. A confidential
-    property is replaced with `None` (and named in `_maskedFields`) rather
-    than the whole object being withheld. Visibility is
-    `policy.confidential_visible` — the same live OPA check search uses.
+    """Row/column security enforcement point. A property classified at a
+    level the principal may not read (`confidential`, `restricted`) is
+    replaced with `None` (and named in `_maskedFields`) rather than the whole
+    object being withheld. Visibility is `policy.hidden_levels` — the same
+    live OPA check search uses.
 
     `key_prefix`: `execute_plan`'s `join` operation returns rows
     with every column prefixed `s_`/`t_` to keep same-named columns from
@@ -27,10 +29,11 @@ async def _mask_confidential_properties(
     """
     from . import policy
 
-    if await policy.confidential_visible(principal):
+    hidden = await policy.hidden_levels(principal)
+    if not hidden:
         return rows
     property_classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
-    confidential_properties = {name for name, classification in property_classifications.items() if classification == "confidential"}
+    confidential_properties = {name for name, classification in property_classifications.items() if classification in hidden}
     if not confidential_properties:
         return rows
 
@@ -120,7 +123,7 @@ async def _filter_by_instance_markings(
     """
     if not rows:
         return rows
-    instance_ids = [str(row["id"]) for row in rows]
+    instance_ids = [instance_key(row) for row in rows]
     markings_by_instance = await ontology.get_instance_markings_bulk(
         core.pool, object_type_urn=object_type_urn, tenant_id=tenant_id, instance_ids=instance_ids
     )
@@ -128,7 +131,7 @@ async def _filter_by_instance_markings(
         return rows
     result = []
     for row in rows:
-        instance_markings = markings_by_instance.get(str(row["id"]))
+        instance_markings = markings_by_instance.get(instance_key(row))
         if instance_markings and not await core._authorize_markings(principal, instance_markings):
             continue
         result.append(row)

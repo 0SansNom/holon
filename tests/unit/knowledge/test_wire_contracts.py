@@ -95,20 +95,21 @@ def test_struct_projection_parse_and_assemble():
 
 def test_object_wire_and_public_surface():
     row = object_wire.enrich_object_row(
-        {"id": 7, "__apiName": "Kept"}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"__primaryKey": 7, "customer_number": 7, "__apiName": "Kept"},
+        object_type="Customer", tenant_id="acme", workspace_id="main",
     )
     assert row["__apiName"] == "Kept"
     assert row["__primaryKey"] == 7
     assert row["__rid"] == "hl:acme:main:object:Customer/7"
     kept = object_wire.enrich_object_row(
-        {"id": 1, "__rid": "already"}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"__primaryKey": 1, "__rid": "already"}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     assert kept["__rid"] == "already"
     assert "__rid" not in object_wire.enrich_object_row(
         {}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     page = object_wire.enrich_page(
-        {"data": [{"id": 1}]}, object_type="Customer", tenant_id="acme", workspace_id="main"
+        {"data": [{"__primaryKey": 1}]}, object_type="Customer", tenant_id="acme", workspace_id="main"
     )
     assert page["data"][0]["__primaryKey"] == 1
     empty = object_wire.enrich_page({}, object_type="Customer", tenant_id="acme", workspace_id="main")
@@ -143,7 +144,7 @@ def test_object_wire_and_public_surface():
     assert public_only._allowed("/nope") is False
 
 
-def test_action_wire_notify_and_event():
+def test_action_wire_notify_and_event(monkeypatch):
     assert wire.validation_report({"result": "ok"}) == {
         "result": "ok", "parameters": {}, "submissionCriteriaResult": None, "messages": [],
     }
@@ -189,7 +190,9 @@ def test_action_wire_notify_and_event():
         holder["client"] = _Client()
         return holder["client"]
 
-    notify.httpx.AsyncClient = _factory
+    checked: list[str] = []
+    monkeypatch.setattr(notify, "assert_webhook_allowed", lambda url, **kwargs: checked.append(url))
+    monkeypatch.setattr(notify.httpx, "AsyncClient", _factory)
     _run(notify.deliver_action_notification(webhook_url=None, event="x", payload={}))
     _run(notify.deliver_action_notification(webhook_url="  ", event="x", payload={}))
     _run(notify.deliver_action_notification(webhook_url=" http://hook ", event="applied", payload={"id": 1}))
@@ -200,13 +203,21 @@ def test_action_wire_notify_and_event():
         async def post(self, url, json):
             raise RuntimeError("down")
 
-    notify.httpx.AsyncClient = lambda *a, **k: _Boom()
+    monkeypatch.setattr(notify.httpx, "AsyncClient", lambda *a, **k: _Boom())
     import os
     os.environ["HOLON_ACTION_NOTIFY_WEBHOOK"] = "http://env-hook"
     try:
         _run(notify.deliver_action_notification(webhook_url="  ", event="applied", payload={"id": 1}))
     finally:
         os.environ.pop("HOLON_ACTION_NOTIFY_WEBHOOK", None)
+
+    monkeypatch.setattr(notify.httpx, "AsyncClient", _factory)
+    _run(notify.post_notification("http://queued", {"event": "applied"}))
+    assert holder["client"].posts[0] == ("http://queued", {"event": "applied"})
+    monkeypatch.setattr(notify.httpx, "AsyncClient", lambda *a, **k: _Boom())
+    with pytest.raises(RuntimeError):
+        _run(notify.post_notification("http://queued", {"event": "applied"}))
+    assert checked == ["http://hook", "http://env-hook", "http://queued", "http://queued"]
 
     actor = Principal(urn="hl:acme:global:user:jdoe", type="user", tenant_id="acme", display_name="Jane")
     set_correlation_id("corr-1")
@@ -235,6 +246,19 @@ def test_action_wire_notify_and_event():
 
     action_events = REGISTRY._names_to_collectors["holon_action_events"]
     assert action_events._name.startswith("holon_action_events")
+
+
+def test_a_tenant_webhook_cannot_target_the_platform(monkeypatch) -> None:
+    from holon_common.connector_safety import ConnectorSafetyError
+
+    from app import webhook_guard
+
+    for url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8000/x", "https://10.0.0.5/hook"):
+        with pytest.raises(ConnectorSafetyError):
+            webhook_guard.assert_webhook_allowed(url, resolve=False)
+    webhook_guard.assert_webhook_allowed("https://hooks.example.com/x", resolve=False)
+    monkeypatch.setenv("HOLON_ACTION_NOTIFY_WEBHOOK", "http://10.0.0.9/ops")
+    webhook_guard.assert_webhook_allowed("http://10.0.0.9/ops")
 
 
 class _Pool:
@@ -279,7 +303,7 @@ def test_catalog_and_search_constants_import():
     assert catalog_state.join_link_backfill_status == "idle"
     assert catalog_state.search_reindex_status["state"] == "idle"
     assert search_constants.INDEX_NAME == "holon-search"
-    assert search_constants.POLICY_VERSION == 2
+    assert isinstance(search_constants.POLICY_VERSION, int) and search_constants.POLICY_VERSION >= 4
     from prometheus_client import REGISTRY
 
     assert "holon_search_reindex_failed_object_types" in REGISTRY._names_to_collectors

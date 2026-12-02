@@ -9,13 +9,12 @@ specific route in `object_reads.py` if registered any earlier, including
 isn't one of the six boot-known types. Instance rows come from the
 serving store (`core._resolve_one` / `_resolve_many`); Iceberg is the
 warehouse behind catalog ingest, not a live read fallback.
-`_merge_declarative_edits` below overlays Action Type edits for every ObjectType.
+Action Type edits are laid over rows inside those reads, before masking.
 """
 
 from __future__ import annotations
 
 import functools
-import json
 import logging
 from datetime import datetime
 from typing import Optional
@@ -45,35 +44,6 @@ async def _generic_object_type_or_404(object_type: str, principal: Principal) ->
     raise HolonError.not_found("ObjectTypeNotFound", f"unknown ObjectType: {object_type}", object_type=object_type)
 
 
-async def _merge_declarative_edits(rows: list[dict], object_type: str, tenant_id: str) -> list[dict]:
-    """The generic read half of the `actions` package's
-    `object_instance_edit` overlay — a declarative Action Type's applied
-    edits become visible on the very next read, for every ObjectType.
-    """
-    if not rows:
-        return rows
-    instance_ids = [str(row["id"]) for row in rows]
-    edit_rows = await core.pool.fetch(
-        "SELECT instance_id, property_name, property_value FROM object_instance_edit "
-        "WHERE tenant_id = $1 AND object_type = $2 AND instance_id = ANY($3::text[])",
-        tenant_id, object_type, instance_ids,
-    )
-    if not edit_rows:
-        return rows
-    edits_by_instance: dict[str, dict] = {}
-    for edit in edit_rows:
-        value = edit["property_value"]
-        if isinstance(value, str):
-            value = json.loads(value)
-        edits_by_instance.setdefault(edit["instance_id"], {})[edit["property_name"]] = value
-    result = []
-    for row in rows:
-        row = dict(row)
-        row.update(edits_by_instance.get(str(row["id"]), {}))
-        result.append(row)
-    return result
-
-
 @router.get("/objects/{object_type}")
 async def list_generic_objects(
     object_type: str,
@@ -89,7 +59,6 @@ async def list_generic_objects(
         object_type, principal.tenant_id, fetch_fn, principal=principal,
         after_id=after_id_from_cursor(cursor), limit=page_size + 1,
     )
-    rows = await _merge_declarative_edits(rows, object_type, principal.tenant_id)
     for row in rows:
         row["title"] = ontology.title_of(row, definition)
     from ...api.object_wire import enrich_page
@@ -98,7 +67,7 @@ async def list_generic_objects(
         page_from_resolved(rows, page_size=page_size),
         object_type=object_type,
         tenant_id=principal.tenant_id,
-        workspace_id=core.WORKSPACE_ID,
+        workspace_id=ontology.workspace_of(definition["urn"]),
     )
 
 
@@ -120,23 +89,13 @@ async def get_generic_object(
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id, as_of=as_of)
     from ...api.object_wire import enrich_object_row
 
-    # Historical read reports the object's own state as of that time —
-    # applying *today's* Action-overlay edits to a past snapshot would mix
-    # two different points in time into one answer.
-    if as_of is not None:
-        return enrich_object_row(
-            row,
-            object_type=object_type,
-            tenant_id=principal.tenant_id,
-            workspace_id=core.WORKSPACE_ID,
-        )
-    merged = (await _merge_declarative_edits([row], object_type, principal.tenant_id))[0]
-    merged["title"] = ontology.title_of(merged, definition)
+    if as_of is None:
+        row = {**row, "title": ontology.title_of(row, definition)}
     return enrich_object_row(
-        merged,
+        row,
         object_type=object_type,
         tenant_id=principal.tenant_id,
-        workspace_id=core.WORKSPACE_ID,
+        workspace_id=ontology.workspace_of(definition["urn"]),
     )
 
 

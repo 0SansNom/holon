@@ -188,3 +188,68 @@ def test_instance_level_marking_excludes_only_that_row(msmith_token: str, jdoe_t
         _request(
             "POST", ontology_url(f"/objects/Supplier/{target_id}/markings"), token=msmith_token, body={"markings": []}
         )
+
+
+def _search_supplier(token: str, query: str) -> dict:
+    status, body = _request("GET", holon_url(f"/search?q={query}&object_type=Supplier"), token=token)
+    assert status == 200, body
+    return body
+
+
+def _search_until(token: str, query: str, done, deadline_seconds: float = 30.0) -> dict:
+    import time
+
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        body = _search_supplier(token, query)
+        if done(body) or time.monotonic() > deadline:
+            return body
+        time.sleep(1)
+
+
+def test_search_applies_disjunctive_instance_markings_in_the_index(msmith_token: str, kenji_token: str) -> None:
+    status, cat = _request(
+        "POST", holon_url("/marking-categories"), token=msmith_token,
+        body={"name": _unique_name("disj-search"), "category_type": "DISJUNCTIVE"},
+    )
+    assert status == 201, cat
+    m1, m2 = _unique_name("mark-eu"), _unique_name("mark-us")
+    for name in (m1, m2):
+        status, body = _request("POST", holon_url("/markings"), token=msmith_token, body={"name": name, "category_id": cat["id"]})
+        assert status == 201, body
+
+    status, rows = _request("GET", ontology_url("/objects/Supplier"), token=kenji_token)
+    assert status == 200, rows
+    target = rows[0]
+    term = next(
+        word for value in target.values() if isinstance(value, str)
+        for word in value.split() if word.isalpha() and len(word) > 3
+    )
+    urn_suffix = f":{target['id']}"
+
+    def hit(body: dict) -> bool:
+        return any(r["urn"].endswith(urn_suffix) for r in body["results"])
+
+    before = _search_until(kenji_token, term, hit)
+    assert hit(before), before
+
+    status, body = _request(
+        "POST", ontology_url(f"/objects/Supplier/{target['id']}/markings"), token=msmith_token,
+        body={"markings": [m1, m2]},
+    )
+    assert status == 200, body
+    try:
+        hidden = _search_until(kenji_token, term, lambda body: not hit(body))
+        assert not hit(hidden), hidden
+        assert hidden["total"] == before["total"] - 1, (before, hidden)
+        assert hidden["facets"].get("Supplier", 0) == before["facets"].get("Supplier", 0) - 1, (before, hidden)
+        assert "markingPageShort" not in hidden
+
+        _grant_marking(msmith_token, m2, f"hl:{TENANT_ID}:global:user:kenji")
+        shown = _search_until(kenji_token, term, hit)
+        assert hit(shown), shown
+        assert shown["total"] == before["total"], (before, shown)
+    finally:
+        _request(
+            "POST", ontology_url(f"/objects/Supplier/{target['id']}/markings"), token=msmith_token, body={"markings": []}
+        )

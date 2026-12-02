@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Optional
 
-from fastapi import Header, Query
+from fastapi import Depends, Header, Query
 
 from holon_common import HolonError, Principal, active_jwt, build_urn, make_principal_dependency, require_urn_tenant_match
 from holon_common.iceberg_env import iceberg_catalog_config_from_env
@@ -30,7 +30,6 @@ from .derived import (
     _apply_derived_properties as _apply_derived_properties,
     _compute_link_aggregate as _compute_link_aggregate,
     _compute_struct_reducer as _compute_struct_reducer,
-    _link_aggregate_path as _link_aggregate_path,
     _reduce_array as _reduce_array,
     _skip_derived_property as _skip_derived_property,
 )
@@ -42,7 +41,6 @@ from .masking import (
     _parse_struct_or_array as _parse_struct_or_array,
 )
 from .reads import (
-    _find_relation_by_link_name as _find_relation_by_link_name,
     _fk_filtered_fetch as _fk_filtered_fetch,
     _resolve_join_dataset_neighbors as _resolve_join_dataset_neighbors,
     _resolve_many as _resolve_many,
@@ -50,6 +48,7 @@ from .reads import (
     _resolve_object_backed_neighbors as _resolve_object_backed_neighbors,
     _resolve_one as _resolve_one,
     _resolve_relation_neighbors as _resolve_relation_neighbors,
+    _resolve_relation_neighbors_many as _resolve_relation_neighbors_many,
     instance_not_found as instance_not_found,
 )
 
@@ -72,15 +71,25 @@ ICEBERG_CONFIG = iceberg_catalog_config_from_env()
 def iceberg_kwargs(tenant_id: str) -> dict:
     return _iceberg_kwargs(tenant_id, config=ICEBERG_CONFIG)
 
-current_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
+_authenticated_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
+
+
+async def current_principal(principal: Principal = Depends(_authenticated_principal)) -> Principal:
+    """The caller, also recorded as the author of any ontology version its
+    governed writes produce."""
+    ontology.set_ontology_actor(principal.urn)
+    return principal
 
 
 async def current_workspace(
     workspace_id: Optional[str] = Query(None, alias="workspaceId"),
     x_holon_workspace_id: Optional[str] = Header(None, alias="X-Holon-Workspace-Id"),
 ) -> str:
-    """Resolve the target workspace ID from query params, header, or default."""
-    return workspace_id or x_holon_workspace_id or WORKSPACE_ID
+    """Resolve the target workspace ID from query params, header, or default.
+    Also the workspace the request's ontology writes attach new definitions to."""
+    resolved = workspace_id or x_holon_workspace_id or WORKSPACE_ID
+    ontology.set_ontology_workspace(resolved)
+    return resolved
 
 
 class _NotReady:
@@ -117,18 +126,17 @@ authz = _NotReady("authz")
 producer = None
 
 
-async def _object_type_urn_for(object_type: str, tenant_id: str = TENANT_ID, workspace_id: str = WORKSPACE_ID) -> str:
+async def _object_type_urn_for(object_type: str, tenant_id: str, workspace_id: Optional[str] = None) -> str:
     """Resolve ObjectType URN for this tenant/workspace, raising `KeyError`
     if no such ObjectType is catalogued.
     """
-    urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    row = await ontology.get_object_type(pool, urn)
-    if row is None:
+    urn = await ontology.resolve_object_type_urn(pool, tenant_id, object_type)
+    if urn is None:
         raise KeyError(object_type)
     return urn
 
 
-async def _type_handle(object_type: str, tenant_id: str = TENANT_ID, workspace_id: str = WORKSPACE_ID) -> Optional[dict]:
+async def _type_handle(object_type: str, tenant_id: str, workspace_id: Optional[str] = None) -> Optional[dict]:
     """Resolve any ObjectType (seeded or self-serve) to a fetch handle —
     ontology row → `functools.partial(resolver.fetch_generic, dataset)`
     with `id_kwarg="id_value"`. Built on `_object_type_urn_for`. Returns
@@ -188,17 +196,12 @@ async def held_marking_names(principal: Principal) -> list[str]:
             if spicedb_object_id(build_urn(principal.tenant_id, "global", "marking", row["name"])) in held_ids
         ]
     except Exception:
-        logger.exception("marking LookupResources failed; falling back to per-marking CheckPermission")
-        held: list[str] = []
-        for row in markings:
-            marking_urn = build_urn(principal.tenant_id, "global", "marking", row["name"])
-            if await authz.check_rebac(principal.urn, "marking", marking_urn, "hold"):
-                if principal.on_behalf_of and not await authz.check_rebac(
-                    principal.on_behalf_of, "marking", marking_urn, "hold"
-                ):
-                    continue
-                held.append(row["name"])
-        return held
+        logger.exception("marking LookupResources failed; falling back to one bulk CheckPermissions")
+        urns = {build_urn(principal.tenant_id, "global", "marking", row["name"]): row["name"] for row in markings}
+        held_urns = await authz.check_rebac_bulk(principal.urn, "marking", list(urns), "hold")
+        if principal.on_behalf_of:
+            held_urns &= await authz.check_rebac_bulk(principal.on_behalf_of, "marking", list(held_urns), "hold")
+        return [urns[urn] for urn in urns if urn in held_urns]
 
 
 async def readable_object_type_names(principal: Principal) -> list[str]:
@@ -222,15 +225,11 @@ async def readable_object_type_names(principal: Principal) -> list[str]:
             readable_ids &= mandant_ids
         candidates = [ot for ot in types if spicedb_object_id(ot["urn"]) in readable_ids]
     except Exception:
-        logger.exception("object_type LookupResources failed; falling back to per-type CheckPermission")
-        candidates = []
-        for ot in types:
-            if await authz.check_rebac(principal.urn, "object_type", ot["urn"], "read"):
-                if principal.on_behalf_of and not await authz.check_rebac(
-                    principal.on_behalf_of, "object_type", ot["urn"], "read"
-                ):
-                    continue
-                candidates.append(ot)
+        logger.exception("object_type LookupResources failed; falling back to one bulk CheckPermissions")
+        readable = await authz.check_rebac_bulk(principal.urn, "object_type", [ot["urn"] for ot in types], "read")
+        if principal.on_behalf_of:
+            readable &= await authz.check_rebac_bulk(principal.on_behalf_of, "object_type", list(readable), "read")
+        candidates = [ot for ot in types if ot["urn"] in readable]
 
     allowed: list[str] = []
     for ot in candidates:
@@ -304,5 +303,10 @@ async def _authorize_markings(principal: Principal, markings: list[str]) -> bool
     held: dict[str, bool] = {}
     for name in {m["name"] for m in meta}:
         marking_urn = build_urn(principal.tenant_id, "global", "marking", name)
-        held[name] = await authz.check_rebac(principal.urn, "marking", marking_urn, "hold")
+        agent_holds = await authz.check_rebac(principal.urn, "marking", marking_urn, "hold")
+        if agent_holds and principal.on_behalf_of:
+            agent_holds = await authz.check_rebac(
+                principal.on_behalf_of, "marking", marking_urn, "hold"
+            )
+        held[name] = agent_holds
     return ontology.category_groups_satisfied(meta, held)

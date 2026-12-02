@@ -144,6 +144,27 @@ def test_declarative_action_type_requires_high_risk_for_a_writeback_dataset(msmi
     assert "risk_level='high'" in result["detail"], result
 
 
+def test_an_unregistered_or_unusable_writeback_dataset_is_rejected_at_registration(
+    msmith_token: str, jdoe_token: str
+) -> None:
+    object_type_name = _register_sync_and_create_object_type(msmith_token, jdoe_token)
+    body = {
+        "name": f"{object_type_name}.badWriteback", "target_object_type": object_type_name,
+        "required_permission": "write", "risk_level": "high", "description": "should be rejected",
+        "edits": [{"property": "processingStatus", "source": "literal", "value": "x"}],
+        "writeback_dataset": _unique_name("never_registered"),
+    }
+    status, result = _request("POST", ontology_url("/actionTypes"), token=msmith_token, body=body)
+    assert status == 400, result
+    assert "not a registered Connectivity write target" in result["detail"], result
+
+    body["writeback_dataset"] = _register_write_target(jdoe_token)
+    body["edits"] = [{"property": "somethingElse", "source": "literal", "value": "x"}]
+    status, result = _request("POST", ontology_url("/actionTypes"), token=msmith_token, body=body)
+    assert status == 400, result
+    assert "would be written back" in result["detail"], result
+
+
 def test_an_edit_property_colliding_with_a_reserved_response_key_is_rejected(msmith_token: str, jdoe_token: str) -> None:
     """An edit literally named "status" (or any other control field the."""
     object_type_name = _register_sync_and_create_object_type(msmith_token, jdoe_token)
@@ -207,18 +228,20 @@ def test_declarative_writeback_completes_the_saga_end_to_end(msmith_token: str, 
 def test_declarative_writeback_failure_compensates_both_sides(msmith_token: str, jdoe_token: str, source_table) -> None:
     """No sentinel available for the generic path (unlike closeAccount's."""
     object_type_name = _register_sync_and_create_object_type(msmith_token, jdoe_token)
-    never_registered_dataset = _unique_name("never_registered_write_target")
+    removed_dataset = _register_write_target(jdoe_token)
     action_name = f"{object_type_name}.failingWriteback"
     status, action_type = _request(
         "POST", ontology_url("/actionTypes"), token=msmith_token,
         body={
             "name": action_name, "target_object_type": object_type_name, "required_permission": "write",
-            "risk_level": "high", "description": "writeback target intentionally never registered",
+            "risk_level": "high", "description": "writeback target removed after registration",
             "edits": [{"property": "processingStatus", "source": "literal", "value": "processed"}],
-            "writeback_dataset": never_registered_dataset,
+            "writeback_dataset": removed_dataset,
         },
     )
     assert status == 201, action_type
+    status, deleted = _request("DELETE", f"{CONNECTIVITY}/write-targets/{removed_dataset}", token=jdoe_token)
+    assert status == 200, deleted
 
     status, requested = _request(
         "POST", ontology_url(f"/objects/{object_type_name}/2/actions/{action_name}"), token=jdoe_token,

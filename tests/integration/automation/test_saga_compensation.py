@@ -82,9 +82,9 @@ def test_failed_external_write_compensates_the_local_mutation(jdoe_token: str, m
     deadline = time.monotonic() + 30
     customer, approval = {}, {}
     while time.monotonic() < deadline:
-        status, customer = _request("GET", ontology_url(f"/objects/Customer/{customer_id}"), token=jdoe_token)
-        assert status == 200
         status, approval = _request("GET", holon_url(f"/approvals/{approval_id}"), token=msmith_token)
+        assert status == 200
+        status, customer = _request("GET", ontology_url(f"/objects/Customer/{customer_id}"), token=jdoe_token)
         assert status == 200
         if approval["status"] == "failed":
             break
