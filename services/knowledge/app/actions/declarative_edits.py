@@ -232,6 +232,9 @@ async def _referenced_instance_for_principal(
         if exc.status_code in (403, 404):
             return None
         raise
+    row = await _load_serving_instance(pool, object_type, tenant_id, instance_id)
+    if row is None or not await core._filter_by_instance_markings(object_type_urn, tenant_id, principal, [row]):
+        return None
     return await _load_masked_instance(pool, object_type, tenant_id, workspace_id, instance_id, principal)
 
 

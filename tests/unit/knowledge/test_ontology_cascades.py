@@ -166,7 +166,7 @@ class _Registry:
         return [{"tenant_id": t} for t in self.others]
 
     async def execute(self, sql, *args):
-        self.executed.append(sql.split()[0])
+        self.executed.append("LOCK" if "advisory" in sql else sql.split()[0] + " " + sql.split()[2])
 
 
 @pytest.mark.parametrize(
@@ -187,22 +187,26 @@ def test_plugin_code_active_for_another_tenant_is_not_replaced(monkeypatch, chec
             "checksum": "same-code",
         }
 
-    async def enabled(pool, tenant_id, name, status):
-        pool.executed.append("ENABLE")
-
     async def registration(pool, tenant_id, name):
         return {"name": name}
 
     monkeypatch.setenv("HOLON_PLUGIN_ENTRY_PREFIXES", "plugins.")
     monkeypatch.setattr(plugin_sandbox, "describe", describe)
-    monkeypatch.setattr(plugin_tenancy, "set_tenant_status", enabled)
     monkeypatch.setattr(plugin_tenancy, "registration_for_tenant", registration)
     pool = _Registry(checksum, others)
     call = plugin_tenancy.register(pool, "acme", entry_point="plugins.score:Scorer", expected_plugin_type="function")
     if refused:
         with pytest.raises(PluginConflictError, match="another tenant"):
             asyncio.run(call)
-        assert pool.executed == []
+        assert pool.executed == ["LOCK"]
     else:
         assert asyncio.run(call) == {"name": "scorer"}
-        assert pool.executed == ["INSERT", "ENABLE"]
+        assert pool.executed == ["LOCK", "INSERT plugin_registration", "INSERT plugin_tenant"]
+
+
+def test_enabling_a_plugin_waits_for_its_registration() -> None:
+    from app import plugin_tenancy
+
+    pool = _Registry(None, [])
+    asyncio.run(plugin_tenancy.set_tenant_status(pool, "acme", "scorer", "active"))
+    assert pool.executed == ["LOCK", "INSERT plugin_tenant"]

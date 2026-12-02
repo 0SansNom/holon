@@ -22,14 +22,26 @@ def _parse(row: asyncpg.Record) -> dict:
     return result
 
 
-async def set_tenant_status(pool, tenant_id: str, name: str, status: str) -> None:
-    await pool.execute(
+async def _lock_name(conn, name: str) -> None:
+    """Registering code under a name and enabling it take turns, so a check
+    of who has it active still holds when the write lands."""
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"plugin:{name}")
+
+
+async def _set_status(conn, tenant_id: str, name: str, status: str) -> None:
+    await conn.execute(
         """
         INSERT INTO plugin_tenant (tenant_id, name, status) VALUES ($1, $2, $3)
         ON CONFLICT (tenant_id, name) DO UPDATE SET status = EXCLUDED.status, updated_at = now()
         """,
         tenant_id, name, status,
     )
+
+
+async def set_tenant_status(pool, tenant_id: str, name: str, status: str) -> None:
+    async with pool.acquire() as conn, conn.transaction():
+        await _lock_name(conn, name)
+        await _set_status(conn, tenant_id, name, status)
 
 
 async def registration_for_tenant(pool, tenant_id: str, name: str) -> Optional[dict]:
@@ -98,9 +110,8 @@ async def register(
             raise PluginConflictError(conflict)
     checksum = described["checksum"]
     async with pool.acquire() as conn, conn.transaction():
-        current = await conn.fetchval(
-            "SELECT checksum FROM plugin_registration WHERE name = $1 FOR UPDATE", manifest.name
-        )
+        await _lock_name(conn, manifest.name)
+        current = await conn.fetchval("SELECT checksum FROM plugin_registration WHERE name = $1", manifest.name)
         if current is not None and current != checksum:
             others = await conn.fetch(
                 "SELECT tenant_id FROM plugin_tenant WHERE name = $1 AND status = 'active' AND tenant_id <> $2",
@@ -121,5 +132,5 @@ async def register(
             """,
             manifest.name, manifest.plugin_type, manifest.version, manifest.model_dump_json(), checksum,
         )
-    await set_tenant_status(pool, tenant_id, manifest.name, "active")
+        await _set_status(conn, tenant_id, manifest.name, "active")
     return await registration_for_tenant(pool, tenant_id, manifest.name)

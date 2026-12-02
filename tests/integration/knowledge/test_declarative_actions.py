@@ -340,3 +340,53 @@ def test_ontology_preview_apply_and_batch_with_explicit_target(msmith_token: str
     assert batch["succeeded"] == 2, batch
     assert batch["results"][0]["ok"] is True, batch
     assert batch["results"][0]["result"]["status"] == "applied", batch
+
+
+def test_a_referenced_instance_hidden_by_a_marking_reads_as_missing(msmith_token: str, jdoe_token: str) -> None:
+    object_type_name = _register_sync_and_create_object_type(msmith_token, jdoe_token)
+    action_name = f"{object_type_name}.linkSupplier"
+    status, created = _request(
+        "POST", ontology_url("/actionTypes"), token=msmith_token,
+        body={
+            "name": action_name, "target_object_type": object_type_name, "required_permission": "write",
+            "risk_level": "low", "description": "references a supplier",
+            "parameters": [{"name": "supplier", "kind": "object_reference", "object_type": "Supplier", "required": True}],
+            "edits": [{"property": "touched", "source": "literal", "value": True}],
+        },
+    )
+    assert status == 201, created
+    status, marking = _request("POST", holon_url("/markings"), token=msmith_token, body={"name": _unique_name("ref-")})
+    assert status == 201, marking
+    status, granted = _request(
+        "POST", holon_url(f"/markings/{marking['name']}/principals/hl:acme:global:user:msmith/access/grant"),
+        token=msmith_token,
+    )
+    assert status == 200, granted
+    status, suppliers = _request("GET", ontology_url("/objects/Supplier"), token=jdoe_token)
+    assert status == 200 and suppliers, suppliers
+    hidden = str(suppliers[0]["id"])
+
+    def preview(token: str, supplier: str) -> dict:
+        status, body = _request(
+            "POST", ontology_url(f"/actions/{action_name}/preview"), token=token,
+            body={"target": {"primaryKey": "1"}, "parameters": {"supplier": supplier}},
+        )
+        assert status == 200, body
+        return body
+
+    status, body = _request(
+        "POST", ontology_url(f"/objects/Supplier/{hidden}/markings"), token=msmith_token,
+        body={"markings": [marking["name"]]},
+    )
+    assert status == 200, body
+    try:
+        assert preview(msmith_token, hidden)["result"] == "VALID"
+        as_jdoe = preview(jdoe_token, hidden)
+        missing = preview(jdoe_token, "no-such-supplier")
+        assert as_jdoe["result"] == missing["result"] == "INVALID", (as_jdoe, missing)
+        assert "does not exist" in str(as_jdoe), as_jdoe
+    finally:
+        _request(
+            "POST", ontology_url(f"/objects/Supplier/{hidden}/markings"), token=msmith_token,
+            body={"markings": []},
+        )
