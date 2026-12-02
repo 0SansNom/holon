@@ -140,6 +140,27 @@ def test_effects_are_claimed_one_at_a_time_and_closed_by_their_own_lease(monkeyp
     assert failed == "last_error" and failed_args[0] == 2 and failed_args[-1] == 1
 
 
+def test_a_blocked_webhook_stops_but_a_dns_failure_is_retried(monkeypatch) -> None:
+    from holon_common.connector_safety import ConnectorSafetyError
+
+    effects = _load_effects(monkeypatch)
+
+    async def webhook(payload):
+        if payload["url"] == "dns":
+            raise ConnectorSafetyError("host 'hooks.example' could not be resolved")
+        raise ConnectorSafetyError("host '127.0.0.1' is not allowed for connectors")
+
+    monkeypatch.setattr(effects, "_run_webhook", webhook)
+    pool = _EffectPool([
+        {"id": 1, "tenant_id": "acme", "kind": "webhook", "payload": {"url": "dns"}, "attempts": 1},
+        {"id": 2, "tenant_id": "acme", "kind": "webhook", "payload": {"url": "blocked"}, "attempts": 1},
+    ])
+    assert asyncio.run(effects.run_due(pool)) == 2
+    (dns, dns_args), (blocked, blocked_args) = pool.updates
+    assert dns == "last_error" and dns_args[0] == 1 and dns_args[-1] == 1
+    assert blocked == "done_at" and blocked_args[0] == 2 and blocked_args[-1] == 1
+
+
 class _Registry:
     def __init__(self, checksum, others):
         self.checksum, self.others, self.executed = checksum, others, []

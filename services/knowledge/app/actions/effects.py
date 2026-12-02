@@ -136,7 +136,7 @@ async def run_due(pool: asyncpg.Pool) -> int:
         except Exception as exc:
             from holon_common.connector_safety import ConnectorSafetyError
 
-            if isinstance(exc, ConnectorSafetyError):
+            if isinstance(exc, ConnectorSafetyError) and "could not be resolved" not in str(exc):
                 await pool.execute(
                     "UPDATE action_effect SET done_at = now(), last_error = $2 "
                     "WHERE id = $1 AND attempts = $3 AND done_at IS NULL",
