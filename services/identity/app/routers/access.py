@@ -6,20 +6,14 @@ from fastapi import APIRouter, Depends
 from holon_common import HolonError, Principal
 
 from .. import deps
+from ..access_ops import _apply_access_change, _require_grant_target
 from ..deps import (
     AccessRequest,
     CreateProjectRequest,
-    _access_listing,
-    _apply_access_change,
-    _authorize_project_governance,
     _fetch_principal,
-    _require_grant_target,
-    _resolve_workspace_governance,
-    _validate_project_relation,
-    _validate_relation,
     current_principal,
 )
-from ..seed import (
+from ..directory import (
     VALID_PROJECT_RELATIONS,
     VALID_WORKSPACE_RELATIONS,
     create_project,
@@ -27,6 +21,14 @@ from ..seed import (
     list_projects,
     project_urn,
     workspace_urn,
+)
+from ..governance import (
+    _access_listing,
+    _authorize_project_governance,
+    _resolve_workspace_governance,
+    _select_project,
+    _validate_project_relation,
+    _validate_relation,
 )
 
 
@@ -101,7 +103,7 @@ async def list_workspace_access(
 async def create_project_endpoint(request: CreateProjectRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Create a project within a workspace."""
     tid, wid = await _resolve_workspace_governance(
-        principal, tenant_id=principal.tenant_id, workspace_id=None
+        principal, tenant_id=principal.tenant_id, workspace_id=request.workspace_id
     )
     urn = project_urn(tid, wid, request.name)
     if await get_project(deps.pool, urn) is not None:
@@ -125,20 +127,22 @@ async def list_projects_endpoint(principal: Principal = Depends(current_principa
 
 
 @router.get("/projects/{name}")
-async def get_project_endpoint(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    projects = await list_projects(deps.pool, principal.tenant_id)
-    project = next((p for p in projects if p["name"] == name), None)
-    if project is None:
-        raise HolonError.not_found('ProjectNotFound', f"unknown project: {name}")
-    return project
+async def get_project_endpoint(
+    name: str, principal: Principal = Depends(current_principal), workspace_id: str | None = None
+) -> dict:
+    return await _select_project(principal, name, workspace_id)
 
 
 
 @router.post("/projects/{name}/principals/{principal_urn:path}/access/grant")
 async def grant_project_access(
-    name: str, principal_urn: str, request: AccessRequest, principal: Principal = Depends(current_principal)
+    name: str,
+    principal_urn: str,
+    request: AccessRequest,
+    principal: Principal = Depends(current_principal),
+    workspace_id: str | None = None,
 ) -> dict:
-    p_urn = await _authorize_project_governance(principal, name)
+    p_urn = await _authorize_project_governance(principal, name, workspace_id)
     _validate_project_relation(request.relation)
     target = await _require_grant_target(principal_urn, tenant_id=principal.tenant_id)
     await _apply_access_change(
@@ -156,9 +160,13 @@ async def grant_project_access(
 
 @router.post("/projects/{name}/principals/{principal_urn:path}/access/revoke")
 async def revoke_project_access(
-    name: str, principal_urn: str, request: AccessRequest, principal: Principal = Depends(current_principal)
+    name: str,
+    principal_urn: str,
+    request: AccessRequest,
+    principal: Principal = Depends(current_principal),
+    workspace_id: str | None = None,
 ) -> dict:
-    p_urn = await _authorize_project_governance(principal, name)
+    p_urn = await _authorize_project_governance(principal, name, workspace_id)
     _validate_project_relation(request.relation)
     target = await _require_grant_target(principal_urn, tenant_id=principal.tenant_id)
     await _apply_access_change(
@@ -175,8 +183,10 @@ async def revoke_project_access(
 
 
 @router.get("/projects/{name}/access")
-async def list_project_access(name: str, principal: Principal = Depends(current_principal)) -> list[dict]:
+async def list_project_access(
+    name: str, principal: Principal = Depends(current_principal), workspace_id: str | None = None
+) -> list[dict]:
     """List principals with direct grants on the project."""
-    p_urn = await _authorize_project_governance(principal, name)
+    p_urn = await _authorize_project_governance(principal, name, workspace_id)
     return await _access_listing("project", p_urn, VALID_PROJECT_RELATIONS)
 

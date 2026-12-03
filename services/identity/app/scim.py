@@ -13,7 +13,8 @@ from fastapi import APIRouter, Depends, Request
 
 from holon_common import HolonError, Principal, build_urn
 
-from .seed import insert_principal, tenant_urn
+from .access_ops import _apply_access_change, provision_principal
+from .deps import _principal_from_row
 from .status_events import enqueue_principal_status_event
 from .federation import urn_safe_local_name
 
@@ -172,13 +173,13 @@ async def create_user(request: Request, body: dict) -> dict:
     active = body.get("active", True)
 
     try:
-        created = await insert_principal(
-            pool,
+        created = await provision_principal(
             tenant_id=tenant_id,
             type="user",
             local_name=local_name,
             display_name=str(display_name),
             external_id=body.get("externalId"),
+            actor=_scim_actor(),
         )
     except asyncpg.UniqueViolationError as exc:
         raise _scim_error(409, "a User with this userName already exists") from exc
@@ -186,10 +187,6 @@ async def create_user(request: Request, body: dict) -> dict:
     if not active:
         await _set_status_or_fail(pool, created["urn"], "disabled")
         created["status"] = "disabled"
-
-    await request.app.state.authz.write_relationship(
-        resource_type="tenant", resource_urn=tenant_urn(tenant_id), relation="member", subject_urn=created["urn"],
-    )
     row = await _fetch_principal_row(pool, created["urn"])
     return _user_resource(row)
 
@@ -348,22 +345,27 @@ async def create_group(request: Request, body: dict) -> dict:
     local_name = urn_safe_local_name(display_name, fallback="scim-group")
 
     try:
-        created = await insert_principal(
-            pool, tenant_id=tenant_id, type="group", local_name=local_name,
+        created = await provision_principal(
+            tenant_id=tenant_id, type="group", local_name=local_name,
             display_name=str(display_name), external_id=body.get("externalId"),
+            actor=_scim_actor(),
         )
     except asyncpg.UniqueViolationError as exc:
         raise _scim_error(409, "a Group with this displayName already exists") from exc
 
-    await authz.write_relationship(
-        resource_type="tenant", resource_urn=tenant_urn(tenant_id), relation="member", subject_urn=created["urn"],
-    )
     for member in body.get("members", []) or []:
         member_urn = unquote(member.get("value", ""))
         member_row = await _fetch_principal_row(pool, member_urn) if member_urn else None
         if member_row is not None and member_row["tenant_id"] == tenant_id:
-            await authz.write_relationship(
-                resource_type="principal", resource_urn=created["urn"], relation="member", subject_urn=member_urn,
+            await _apply_access_change(
+                granted=True,
+                target=_principal_from_row(member_row),
+                resource_type="principal",
+                resource_urn=created["urn"],
+                relation="member",
+                actor=_scim_actor(),
+                tenant_id=tenant_id,
+                audit_action="identity.group.member_added",
             )
 
     row = await _fetch_principal_row(pool, created["urn"])
@@ -412,12 +414,26 @@ async def patch_group(request: Request, scim_id: str, body: dict) -> dict:
             if member_row is None or member_row["tenant_id"] != _scim_tenant_id():
                 continue
             if action == "add":
-                await authz.write_relationship(
-                    resource_type="principal", resource_urn=group_urn, relation="member", subject_urn=member_urn,
+                await _apply_access_change(
+                    granted=True,
+                    target=_principal_from_row(member_row),
+                    resource_type="principal",
+                    resource_urn=group_urn,
+                    relation="member",
+                    actor=_scim_actor(),
+                    tenant_id=_scim_tenant_id(),
+                    audit_action="identity.group.member_added",
                 )
             elif action == "remove":
-                await authz.delete_relationship(
-                    resource_type="principal", resource_urn=group_urn, relation="member", subject_urn=member_urn,
+                await _apply_access_change(
+                    granted=False,
+                    target=_principal_from_row(member_row),
+                    resource_type="principal",
+                    resource_urn=group_urn,
+                    relation="member",
+                    actor=_scim_actor(),
+                    tenant_id=_scim_tenant_id(),
+                    audit_action="identity.group.member_removed",
                 )
 
     row = await _fetch_principal_row(pool, group_urn)

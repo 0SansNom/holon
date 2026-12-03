@@ -5,39 +5,44 @@ import asyncpg
 from fastapi import APIRouter, Depends
 
 from holon_common import HolonError, Principal
-from holon_common.audit import emit_audit
 
 from .. import deps
+from ..access_ops import (
+    _apply_access_change,
+    _enqueue_principal_status_event,
+    _require_grant_target,
+    _require_group,
+    provision_principal,
+)
 from ..deps import (
     CreatePrincipalRequest,
     CreateTenantRequest,
     CreateWorkspaceRequest,
     GroupMemberRequest,
     StatusRequest,
-    _access_listing,
-    _authorize_bootstrap_governance,
-    _authorize_principal_governance,
-    _authorize_workspace_governance,
-    _enqueue_permission_event,
-    _enqueue_principal_status_event,
     _fetch_principal,
     _principal_from_row,
-    _require_grant_target,
-    _require_group,
     current_principal,
 )
-from ..seed import (
+from ..directory import (
     create_tenant,
     create_workspace,
     get_tenant,
     get_workspace,
-    insert_principal,
     list_tenants,
     list_workspaces,
+    list_workspaces_by_id,
     set_tenant_status,
     set_workspace_status,
     tenant_urn,
     workspace_urn,
+)
+from ..governance import (
+    _access_listing,
+    _authorize_bootstrap_governance,
+    _authorize_principal_governance,
+    _authorize_workspace_governance,
+    _delete_relationship_or_reraise,
 )
 
 
@@ -65,9 +70,23 @@ async def tenants_list(principal: Principal = Depends(current_principal)) -> lis
 async def tenants_create(request: CreateTenantRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Create a new tenant."""
     await _authorize_bootstrap_governance(principal)
-    if await get_tenant(deps.pool, request.tenant_id) is not None:
-        raise HolonError.conflict('TenantAlreadyExists', f"tenant already exists: {request.tenant_id}")
-    return await create_tenant(deps.pool, tenant_id=request.tenant_id, display_name=request.display_name)
+    t_urn = tenant_urn(request.tenant_id)
+    existing = await get_tenant(deps.pool, request.tenant_id)
+    if existing is not None:
+        admins = await deps.authz.read_relationships(
+            resource_type="tenant", resource_urn=t_urn, relation="admin",
+        )
+        if admins:
+            raise HolonError.conflict('TenantAlreadyExists', f"tenant already exists: {request.tenant_id}")
+        await _grant_new_tenant(request.tenant_id, t_urn, principal)
+        return existing
+    created = await create_tenant(deps.pool, tenant_id=request.tenant_id, display_name=request.display_name)
+    try:
+        await _grant_new_tenant(request.tenant_id, t_urn, principal)
+    except Exception:
+        await deps.pool.execute("DELETE FROM tenant WHERE tenant_id = $1", request.tenant_id)
+        raise
+    return created
 
 
 
@@ -110,7 +129,7 @@ async def workspaces_create(
     # Bootstrap admins may create the first workspace on a new filiale;
     # otherwise require approve on an existing workspace in that tenant.
     await _authorize_principal_governance(principal, request.tenant_id)
-    if await get_workspace(deps.pool, request.workspace_id) is not None:
+    if await get_workspace(deps.pool, request.tenant_id, request.workspace_id) is not None:
         raise HolonError.conflict('WorkspaceAlreadyExists', f"workspace already exists: {request.workspace_id}")
 
     # Never grant workspace admin to a principal from another tenant —
@@ -153,14 +172,75 @@ async def workspaces_create(
 
 @router.post("/workspaces/{workspace_id}/status")
 async def workspaces_set_status(
-    workspace_id: str, request: StatusRequest, principal: Principal = Depends(current_principal)
+    workspace_id: str,
+    request: StatusRequest,
+    principal: Principal = Depends(current_principal),
+    tenant_id: str | None = None,
 ) -> dict:
-    ws = await get_workspace(deps.pool, workspace_id)
+    if tenant_id is None:
+        own = await get_workspace(deps.pool, principal.tenant_id, workspace_id)
+        if own is not None:
+            tenant_id = principal.tenant_id
+        else:
+            matches = await list_workspaces_by_id(deps.pool, workspace_id)
+            if not matches:
+                raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
+            if len(matches) > 1:
+                raise HolonError.conflict(
+                    "WorkspaceIdAmbiguous",
+                    f"workspace {workspace_id!r} exists in several tenants; pass tenant_id",
+                )
+            tenant_id = matches[0]["tenant_id"]
+    ws = await get_workspace(deps.pool, tenant_id, workspace_id)
     if ws is None:
         raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
-    await _authorize_workspace_governance(principal, ws["tenant_id"], workspace_id)
-    updated = await set_workspace_status(deps.pool, workspace_id, request.status)
+    await _authorize_workspace_governance(principal, tenant_id, workspace_id)
+    updated = await set_workspace_status(deps.pool, tenant_id, workspace_id, request.status)
     return updated  # type: ignore[return-value]
+
+
+async def _grant_new_tenant(tenant_id: str, tenant_urn_value: str, principal: Principal) -> None:
+    """Grant tenant admin and membership, with the permission event and audit.
+
+    A failure revokes the relationships this call managed to write, with the
+    matching permission event and audit. If that revoke cannot be recorded,
+    the relationship is still removed.
+    """
+    granted: list[str] = []
+    try:
+        for relation in ("admin", "member"):
+            await _apply_access_change(
+                granted=True,
+                target=principal,
+                resource_type="tenant",
+                resource_urn=tenant_urn_value,
+                relation=relation,
+                actor=principal,
+                tenant_id=tenant_id,
+                optional_subject_relation=None,
+            )
+            granted.append(relation)
+    except Exception:
+        for relation in granted:
+            try:
+                await _apply_access_change(
+                    granted=False,
+                    target=principal,
+                    resource_type="tenant",
+                    resource_urn=tenant_urn_value,
+                    relation=relation,
+                    actor=principal,
+                    tenant_id=tenant_id,
+                    optional_subject_relation=None,
+                )
+            except Exception:
+                await _delete_relationship_or_reraise(
+                    resource_type="tenant",
+                    resource_urn=tenant_urn_value,
+                    relation=relation,
+                    subject_urn=principal.urn,
+                )
+        raise
 
 
 
@@ -175,8 +255,7 @@ async def principals_create(
     if request.type == "group" and request.on_behalf_of:
         raise HolonError.invalid_argument("GroupCannotDelegate", "a group cannot act on behalf of another principal")
     try:
-        row = await insert_principal(
-            deps.pool,
+        row = await provision_principal(
             tenant_id=request.tenant_id,
             type=request.type,
             local_name=request.local_name,
@@ -184,15 +263,10 @@ async def principals_create(
             country=request.country,
             on_behalf_of=request.on_behalf_of,
             client_secret=request.client_secret,
+            actor=principal,
         )
     except asyncpg.UniqueViolationError as exc:
         raise HolonError.conflict('PrincipalAlreadyExists', "principal already exists") from exc
-    await deps.authz.write_relationship(
-        resource_type="tenant",
-        resource_urn=tenant_urn(request.tenant_id),
-        relation="member",
-        subject_urn=row["urn"],
-    )
     # Never return client_secret in list form; include once at create for
     # service accounts / users. Groups cannot authenticate.
     payload = {
@@ -249,31 +323,15 @@ async def add_group_member(
         raise HolonError.invalid_argument("NestedGroupForbidden", "group membership is one level only")
     if member.urn == group.urn:
         raise HolonError.invalid_argument("GroupCannotContainSelf", "a group cannot contain itself")
-    await deps.authz.write_relationship(
-        resource_type="principal",
-        resource_urn=group.urn,
-        relation="member",
-        subject_urn=member.urn,
-    )
-    await _enqueue_permission_event(
-        event_type="identity.permission.granted",
-        target_principal_urn=member.urn,
+    await _apply_access_change(
+        granted=True,
+        target=member,
         resource_type="principal",
         resource_urn=group.urn,
         relation="member",
         actor=principal,
         tenant_id=group.tenant_id,
-    )
-    emit_audit(
-        category="identity",
-        action="identity.group.member_added",
-        outcome="success",
-        tenant_id=group.tenant_id,
-        actor_urn=principal.urn,
-        actor_type=principal.type,
-        resource_type="principal",
-        resource_urn=group.urn,
-        extra={"memberUrn": member.urn},
+        audit_action="identity.group.member_added",
     )
     return {"status": "added", "groupUrn": group.urn, "memberUrn": member.urn}
 
@@ -286,31 +344,15 @@ async def remove_group_member(
     group = await _require_group(group_urn)
     await _authorize_principal_governance(principal, group.tenant_id)
     member = await _require_grant_target(member_urn, tenant_id=group.tenant_id)
-    await deps.authz.delete_relationship(
-        resource_type="principal",
-        resource_urn=group.urn,
-        relation="member",
-        subject_urn=member.urn,
-    )
-    await _enqueue_permission_event(
-        event_type="identity.permission.revoked",
-        target_principal_urn=member.urn,
+    await _apply_access_change(
+        granted=False,
+        target=member,
         resource_type="principal",
         resource_urn=group.urn,
         relation="member",
         actor=principal,
         tenant_id=group.tenant_id,
-    )
-    emit_audit(
-        category="identity",
-        action="identity.group.member_removed",
-        outcome="success",
-        tenant_id=group.tenant_id,
-        actor_urn=principal.urn,
-        actor_type=principal.type,
-        resource_type="principal",
-        resource_urn=group.urn,
-        extra={"memberUrn": member.urn},
+        audit_action="identity.group.member_removed",
     )
     return {"status": "removed", "groupUrn": group.urn, "memberUrn": member.urn}
 
