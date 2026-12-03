@@ -87,7 +87,10 @@ async def enable_execution_adapter_plugin(
     registration = await execution_adapter_registry.get_execution_adapter_registration(core.pool, principal.tenant_id, name)
     if registration is None:
         raise HolonError.not_found('ExecutionAdapterPluginNotFound', f"no execution adapter plugin registered as {name!r}", name=name)
-    return await execution_adapter_registry.set_execution_adapter_status(core.pool, principal.tenant_id, name, "active")
+    try:
+        return await execution_adapter_registry.set_execution_adapter_status(core.pool, principal.tenant_id, name, "active")
+    except execution_adapter_registry.PluginConflictError as exc:
+        raise HolonError.conflict('PluginConflict', str(exc)) from exc
 
 
 class RegisterExportFormatPluginRequest(BaseModel):
@@ -145,7 +148,10 @@ async def enable_export_format_plugin(
     registration = await export_format_registry.get_export_format_registration(core.pool, principal.tenant_id, name)
     if registration is None:
         raise HolonError.not_found('ExportFormatPluginNotFound', f"no export format plugin registered as {name!r}", name=name)
-    return await export_format_registry.set_export_format_status(core.pool, principal.tenant_id, name, "active")
+    try:
+        return await export_format_registry.set_export_format_status(core.pool, principal.tenant_id, name, "active")
+    except export_format_registry.PluginConflictError as exc:
+        raise HolonError.conflict('PluginConflict', str(exc)) from exc
 
 
 class RegisterFunctionPluginRequest(BaseModel):
@@ -203,7 +209,10 @@ async def enable_function_plugin(
     registration = await function_registry.get_function_plugin_registration(core.pool, principal.tenant_id, name)
     if registration is None:
         raise HolonError.not_found('FunctionPluginNotFound', f"no function plugin registered as {name!r}", name=name)
-    return await function_registry.set_function_plugin_status(core.pool, principal.tenant_id, name, "active")
+    try:
+        return await function_registry.set_function_plugin_status(core.pool, principal.tenant_id, name, "active")
+    except function_registry.PluginConflictError as exc:
+        raise HolonError.conflict('PluginConflict', str(exc)) from exc
 
 
 class InvokeFunctionRequest(BaseModel):
