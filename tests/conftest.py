@@ -147,13 +147,28 @@ def _request(
     return status, payload
 
 
-def _token_for(principal_urn: str, *, deadline_seconds: float = 60) -> str:
+def _dotenv(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    env_path = Path(__file__).resolve().parents[1] / ".env"
+    if not env_path.exists():
+        return ""
+    prefix = f"{name}="
+    for line in env_path.read_text().splitlines():
+        if line.startswith(prefix):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _token_for(principal_urn: str, *, deadline_seconds: float = 60, client_secret: str | None = None) -> str:
     deadline = time.monotonic() + deadline_seconds
+    local_name = principal_urn.rsplit(":", 1)[-1]
+    secret = client_secret if client_secret is not None else f"{local_name}-dev-secret"
     while time.monotonic() < deadline:
-        local_name = principal_urn.rsplit(":", 1)[-1]
         status, body = _request(
             "POST", f"{IDENTITY}/token",
-            body={"principal_urn": principal_urn, "client_secret": f"{local_name}-dev-secret"},
+            body={"principal_urn": principal_urn, "client_secret": secret},
         )
         if status == 200:
             return body["access_token"]
@@ -263,6 +278,16 @@ def jdoe_token() -> str:
 @pytest.fixture(scope="session")
 def msmith_token() -> str:
     return _token_for(f"hl:{TENANT_ID}:global:user:msmith")
+
+
+@pytest.fixture(scope="session")
+def tenant_admin_token() -> str:
+    """Bootstrap principal. Creating people requires tenant#approve, which this account holds."""
+    local = _dotenv("HOLON_BOOTSTRAP_ADMIN_LOCAL_NAME") or "admin"
+    secret = _dotenv("HOLON_BOOTSTRAP_ADMIN_SECRET")
+    if not secret:
+        pytest.fail("HOLON_BOOTSTRAP_ADMIN_SECRET is required to act as tenant admin")
+    return _token_for(f"hl:{TENANT_ID}:global:user:{local}", client_secret=secret)
 
 
 @pytest.fixture(scope="session")

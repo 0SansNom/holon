@@ -17,7 +17,11 @@ _prom.generate_latest = lambda *a, **k: b""
 sys.modules.setdefault("prometheus_client", _prom)
 
 from holon_common.authz import _subject  # noqa: E402
-from holon_common.spicedb_id import index_by_spicedb_object_id, spicedb_object_id  # noqa: E402
+from holon_common.spicedb_id import (  # noqa: E402
+    index_by_spicedb_object_id,
+    spicedb_object_id,
+    urn_from_spicedb_object_id,
+)
 
 
 def test_spicedb_object_id_is_injective_for_dot_vs_underscore() -> None:
@@ -28,6 +32,11 @@ def test_spicedb_object_id_is_injective_for_dot_vs_underscore() -> None:
     assert spicedb_object_id("hl:acme:main:relation-type:Order.customer") == (
         "hl_cacme_cmain_crelation-type_cOrder_dcustomer"
     )
+
+
+def test_object_id_round_trips_to_the_urn() -> None:
+    urn = "hl:acme:global:user:jane.doe_smith"
+    assert urn_from_spicedb_object_id(spicedb_object_id(urn)) == urn
 
 
 def test_index_by_spicedb_object_id() -> None:

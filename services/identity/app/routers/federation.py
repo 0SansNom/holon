@@ -12,7 +12,8 @@ from holon_common.audit import emit_audit
 from .. import deps, federation
 from .. import oidc as oidc_client
 from .. import saml as saml_client
-from ..deps import TENANT_ID, _complete_federated_login
+from ..deps import TENANT_ID
+from ..federation_login import _complete_federated_login
 
 
 router = APIRouter()
