@@ -29,6 +29,9 @@ export const queryKeys = {
   objectTypeGroups: () => ["objectTypeGroups"] as const,
   objectSets: () => ["objectSets"] as const,
   ontologyHealthCheck: () => ["ontologyHealthCheck"] as const,
+  ontologyVersions: () => ["ontologyVersions"] as const,
+  ontologyRestorePlan: (version: number) => ["ontologyRestorePlan", version] as const,
+  ontologyVersionDiff: (from: number, to: number) => ["ontologyVersionDiff", from, to] as const,
   typeClasses: () => ["typeClasses"] as const,
 
   branches: (kind: string, resourceName: string) => ["branches", kind, resourceName] as const,

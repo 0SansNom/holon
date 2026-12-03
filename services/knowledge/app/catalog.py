@@ -1,4 +1,4 @@
-"""Catalog module — Dataset and DatasetVersion management and classification propagation."""
+"""Catalog module — Dataset and DatasetVersion management and serving-store ingest."""
 from __future__ import annotations
 
 import asyncio
@@ -7,10 +7,10 @@ import logging
 
 import asyncpg
 
-from holon_common import Classification, EventConsumer, most_restrictive
+from holon_common import EventConsumer
 
 from . import catalog_reindex as catalog_reindex
-from . import catalog_state, lineage, ontology, search, serving_store
+from . import catalog_state, lineage, ontology, resolver, serving_store
 from .catalog_errors import TransientCatalogError  # noqa: F401
 from .catalog_join_links import (  # noqa: F401
     _EVENT_ATTEMPTS,
@@ -135,35 +135,12 @@ async def _catalogue_sync(conn: asyncpg.Connection, tenant_id: str, workspace_id
         logger.info("dataset %r synced with no ObjectType mapping — catalogued, not yet an ObjectType", dataset_name)
         return
     object_type_urn = dynamic_type["urn"]
-    property_mapping = dynamic_type["property_mapping"]
-    column_classification = {
-        col: Classification(value)
-        for col, value in (dynamic_type.get("column_classification") or {}).items()
-    }
-
     await lineage.record_edge(conn, tenant_id, payload["dataset_version_urn"], object_type_urn, "maps_to")
-
-    effective_classification = {
-        source_col: column_classification.get(source_col, Classification.INTERNAL)
-        for source_col in property_mapping.values()
-    }
-
-    for prop_name, source_col in property_mapping.items():
-        col_cls = effective_classification[source_col]
+    for prop_name, source_col in dynamic_type["property_mapping"].items():
         await lineage.record_edge(
             conn, tenant_id, payload["dataset_version_urn"], object_type_urn, "maps_to",
             source_column=source_col, target_property=prop_name,
         )
-        await ontology.upsert_property_classification(conn, object_type_urn, source_col, col_cls.value)
-
-    overall_classification = (
-        most_restrictive(*effective_classification.values()) if effective_classification else Classification.INTERNAL
-    )
-    await conn.execute(
-        "UPDATE object_type SET classification = $1 WHERE urn = $2",
-        overall_classification.value,
-        object_type_urn,
-    )
 
 async def _materialize_sync(
     pool: asyncpg.Pool,
@@ -174,70 +151,68 @@ async def _materialize_sync(
     opensearch_url: str,
     opensearch_password: str,
 ) -> None:
-    """Materialize dataset rows to serving store and index into OpenSearch."""
+    """Materialize the dataset's current snapshot into the serving store,
+    batch by batch, then rebuild its search documents from the serving store.
+
+    The table's *current* snapshot is read, not the event's: a replayed or
+    out-of-order event re-reads the latest state instead of rolling the
+    serving store back to an older one.
+    """
     dataset_name = payload["dataset_name"]
     dynamic_type = await ontology.get_object_type_by_dataset(pool, tenant_id, payload["dataset_urn"])
     if dynamic_type is None:
         return
     object_type_name = dynamic_type["name"]
     object_type_urn = dynamic_type["urn"]
-    property_mapping = dynamic_type["property_mapping"]
+    pk_column = ontology.primary_key_column(dynamic_type)
     try:
-        rows = await _fetch_dataset_rows(dataset_name, tenant_id, iceberg_config)
+        snapshot_id, batches = await asyncio.to_thread(
+            resolver.current_snapshot_batches, dataset_name, **{**iceberg_config, "tenant_id": tenant_id}
+        )
     except Exception as exc:
         if _is_transient(exc):
             raise TransientCatalogError(str(exc)) from exc
         raise
-    async with pool.acquire() as conn, conn.transaction():
-        await serving_store.materialize(
-            conn,
-            object_type=object_type_name,
-            tenant_id=tenant_id,
-            snapshot_id=payload["snapshot_id"],
-            rows=rows,
-        )
+    if snapshot_id is None:
+        return
 
-    object_type = await ontology.get_object_type(pool, object_type_urn)
-    property_types = (object_type or {}).get("property_types") or {}
-    index_rows = rows
-    if property_types:
-        index_rows, _invalid = await ontology.partition_rows_by_property_types(
-            pool,
-            tenant_id,
-            property_mapping=property_mapping,
-            property_types=property_types,
-            rows=rows,
-        )
-        if _invalid:
-            logger.warning(
-                "object type %s: skipping %d/%d rows from search index (Value Type validation failed)",
-                object_type_name,
-                len(_invalid),
-                len(rows),
+    already = await serving_store.materialized_snapshot(pool, object_type_name, tenant_id)
+    if already != snapshot_id:
+        skipped = 0
+
+        async def _stamped():
+            nonlocal skipped
+            while True:
+                rows = await asyncio.to_thread(next, batches, None)
+                if rows is None:
+                    return
+                stamped, missing = serving_store.stamp_primary_keys(rows, pk_column)
+                skipped += missing
+                if stamped:
+                    yield stamped
+
+        async with pool.acquire() as conn, conn.transaction():
+            await serving_store.materialize_batches(
+                conn,
+                object_type=object_type_name,
+                tenant_id=tenant_id,
+                snapshot_id=snapshot_id,
+                batches=_stamped(),
             )
-    _record_skipped_invalid(tenant_id, object_type_urn, object_type_name, len(rows) - len(index_rows))
+        if skipped:
+            logger.warning(
+                "object type %s snapshot %s: skipped %d row(s) with no %r (primary key) value",
+                object_type_name, snapshot_id, skipped, pk_column,
+            )
 
-    shared_rows = await ontology.list_shared_property_types(pool, tenant_id)
-    shared_by_name = {row["api_name"]: row for row in shared_rows}
-    instance_markings = await ontology.get_instance_markings_bulk(
+    await catalog_reindex.reindex_object_type_search(
         pool,
+        object_type_name=object_type_name,
         object_type_urn=object_type_urn,
         tenant_id=tenant_id,
-        instance_ids=[str(row["id"]) for row in index_rows],
-    )
-    classifications = await ontology.get_property_classifications(pool, object_type_urn)
-    await search.index_rows(
-        opensearch_url,
-        opensearch_password,
-        object_type_name=object_type_name,
-        tenant_id=tenant_id,
-        classification=object_type["classification"],
-        property_mapping=property_mapping,
-        rows=index_rows,
-        property_types=property_types,
-        shared_property_types=shared_by_name,
-        property_classifications=classifications,
-        instance_markings=instance_markings,
+        opensearch_url=opensearch_url,
+        opensearch_password=opensearch_password,
+        purge_missing=True,
     )
 
 async def _process_sync_completed(

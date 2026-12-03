@@ -49,9 +49,9 @@ def _sort_key(instance_id: Any) -> tuple:
 
 
 def instance_id_of(row: dict) -> Any:
-    if "id" in row and row["id"] is not None:
-        return row["id"]
-    raise PagingError("row missing id — cannot page")
+    if row.get("__primaryKey") is not None:
+        return row["__primaryKey"]
+    raise PagingError("row missing its primary key — cannot page")
 
 
 def interface_instance_key(row: dict) -> str:

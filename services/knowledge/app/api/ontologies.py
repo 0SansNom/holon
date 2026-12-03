@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from holon_common import HolonError, Principal
 
 from .. import actions, core, ontology
+from .. import ontology as ontology_registry
 from ..actions import ActionValidationError
 from ..actions.wire import resolve_target, success_envelope, validation_report
 
@@ -18,32 +19,47 @@ router = APIRouter()
 APPLY_BATCH_MAX = 50
 
 
+async def _visible_ontologies(principal: Principal) -> list[str]:
+    """One ontology per workspace that owns definitions (plus the default
+    one), among those the caller may read."""
+    types = await ontology_registry.list_object_types(core.pool, principal.tenant_id)
+    workspaces = sorted({ontology_registry.workspace_of(t["urn"]) for t in types} | {core.WORKSPACE_ID})
+    visible = []
+    for workspace_id in workspaces:
+        decision = await core.authz.authorize(
+            principal,
+            resource_type="workspace",
+            resource_urn=ontology_registry.workspace_urn(principal.tenant_id, workspace_id),
+            permission="read",
+        )
+        if decision.allowed:
+            visible.append(workspace_id)
+    return visible
+
+
+def _ontology_body(tenant_id: str, workspace_id: str) -> dict:
+    return {
+        "apiName": workspace_id,
+        "displayName": workspace_id,
+        "rid": f"hl:{tenant_id}:{workspace_id}:ontology:{workspace_id}",
+    }
+
+
 @router.get("/api/ontologies")
 async def list_ontologies(principal: Principal = Depends(core.current_principal)) -> dict:
     """List ontologies visible to the caller (one apiName per workspace)."""
-    workspace_id = core.WORKSPACE_ID
     return {
-        "data": [
-            {
-                "apiName": workspace_id,
-                "displayName": workspace_id,
-                "rid": f"hl:{principal.tenant_id}:{workspace_id}:ontology:{workspace_id}",
-            }
-        ],
+        "data": [_ontology_body(principal.tenant_id, w) for w in await _visible_ontologies(principal)],
         "nextPageToken": None,
     }
 
 
 @router.get("/api/ontologies/{ontology}")
 async def get_ontology(ontology: str, principal: Principal = Depends(core.current_principal)) -> dict:
-    workspace_id = core.WORKSPACE_ID
-    if ontology not in {workspace_id, "main"}:
+    workspace_id = core.WORKSPACE_ID if ontology == "main" else ontology
+    if workspace_id not in await _visible_ontologies(principal):
         raise HolonError.not_found("OntologyNotFound", f"unknown ontology: {ontology}", ontology=ontology)
-    return {
-        "apiName": workspace_id,
-        "displayName": workspace_id,
-        "rid": f"hl:{principal.tenant_id}:{workspace_id}:ontology:{workspace_id}",
-    }
+    return _ontology_body(principal.tenant_id, workspace_id)
 
 
 class ActionTarget(BaseModel):

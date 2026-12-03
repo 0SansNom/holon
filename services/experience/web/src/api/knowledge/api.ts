@@ -44,10 +44,24 @@ import type {
   ActionApprovalStatus,
   TypeClassCatalogEntry,
   ObjectListPage,
+  OntologyChanges,
+  OntologyRestorePlan,
+  OntologyVersionDiff,
+  OntologyVersionSummary,
 } from "./types";
 
 export const knowledgeApi = {
   listObjectTypes: () => api.get<ObjectType[]>(`${ontologyUrl('/objectTypes')}`),
+  listOntologyVersions: (before?: number) =>
+    api.get<OntologyVersionSummary[]>(
+      `${ontologyUrl('/versions')}${before !== undefined ? `?before=${before}&limit=50` : '?limit=50'}`,
+    ),
+  getOntologyRestorePlan: (version: number) =>
+    api.get<OntologyRestorePlan>(`${ontologyUrl(`/versions/${version}/restore-plan`)}`),
+  restoreOntologyVersion: (version: number) =>
+    api.post<{ restored_from: number; changes: OntologyChanges }>(`${ontologyUrl(`/versions/${version}/restore`)}`),
+  diffOntologyVersions: (from: number, to: number) =>
+    api.get<OntologyVersionDiff>(`${ontologyUrl(`/versions/${from}/diff/${to}`)}`),
   getOntologyHealthCheck: () => api.get<HealthCheckFinding[]>(`${holonUrl('/ontology/health-check')}`),
   getObjectType: (name: string) => api.get<ObjectType>(`${ontologyUrl(`/objectTypes/${name}`)}`),
   listDatasets: () => api.get<CatalogDataset[]>(`${holonUrl('/catalog/datasets')}`),
@@ -129,6 +143,13 @@ export const knowledgeApi = {
   ) => api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${name}/versions`)}`, body),
   publishObjectTypeVersion: (name: string, version: number) =>
     api.post<ObjectType>(`${ontologyUrl(`/objectTypes/${name}/versions/${version}/publish`)}`),
+  rebaseObjectTypeVersion: (name: string, version: number) =>
+    api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${name}/versions/${version}/rebase`)}`),
+  renameObjectTypeProperty: (name: string, property: string, newName: string) =>
+    api.post<ObjectTypeVersion>(
+      `${ontologyUrl(`/objectTypes/${name}/properties/${encodeURIComponent(property)}/rename`)}`,
+      { new_name: newName },
+    ),
   reindexObjectTypeSearch: (name: string) =>
     api.post<{ object_type: string; indexed: number; skipped_invalid: number; materialized_total: number }>(
       `${holonUrl(`/ontology/${name}/reindex-search`)}`,

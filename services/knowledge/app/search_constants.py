@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 INDEX_NAME = "holon-search"
-POLICY_VERSION = 2
+POLICY_VERSION = 4
 
 _INDEX_MAPPING = {
     "mappings": {
@@ -16,6 +16,12 @@ _INDEX_MAPPING = {
             {
                 "confidential_props_as_keyword": {
                     "path_match": "confidential_props.*",
+                    "mapping": {"type": "keyword"},
+                }
+            },
+            {
+                "restricted_props_as_keyword": {
+                    "path_match": "restricted_props.*",
                     "mapping": {"type": "keyword"},
                 }
             },
@@ -33,8 +39,16 @@ _INDEX_MAPPING = {
             "confidential_text": {"type": "text"},
             "props": {"type": "object", "dynamic": True},
             "confidential_props": {"type": "object", "dynamic": True},
+            "restricted_text": {"type": "text"},
+            "restricted_props": {"type": "object", "dynamic": True},
             "index_generation": {"type": "long"},
             "indexed_at": {"type": "double"},
+            "conj_markings": {"type": "keyword"},
+            "conj_count": {"type": "integer"},
+            "marking_groups": {"type": "object", "enabled": False},
+            "disj_categories": {"type": "keyword"},
+            "disj_count": {"type": "integer"},
+            "disj_tokens": {"type": "keyword"},
         },
     }
 }

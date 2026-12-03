@@ -5,14 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Ruff
@@ -20,7 +25,7 @@ jobs:
           pip install ruff==0.16.2
           ruff check services libs cli tests
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
           cache: npm
@@ -34,9 +39,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -45,12 +52,20 @@ jobs:
       - name: Unit tests (no stack)
         run: python3 -m pytest -q -m unit tests
 
+      - name: Knowledge contract coverage
+        run: make test-knowledge-unit
+
+      - name: Identity contract coverage
+        run: make test-identity-unit
+
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: unit
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Black-box e2e over HTTP with the full stack.
       # .env is git-ignored; CI builds one from the example (CI-only values).
@@ -63,7 +78,7 @@ jobs:
       # `runsc-hostnet` (gVisor) back to plain `runc` — GitHub hosted runners
       # do not have gVisor installed.
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -149,36 +164,7 @@ jobs:
         # etc. already resolve.
         # Poll Knowledge /catalog/datasets until each sync converges
         # (async catalog consumer after connectivity.sync.completed).
-        run: |
-          TOKEN=$(curl -sf -X POST http://localhost:8001/token -H "Content-Type: application/json" \
-            -d '{"principal_urn":"hl:acme:global:user:jdoe","client_secret":"jdoe-dev-secret"}' \
-            | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
-
-          for dataset in customers orders support_tickets reviews suppliers; do
-            echo "Syncing $dataset..."
-            RESULT=$(curl -sf -X POST http://localhost:8002/sync -H "Authorization: Bearer $TOKEN" \
-              -H "Content-Type: application/json" -d "{\"dataset\": \"$dataset\"}")
-            echo "  -> $RESULT"
-            DATASET_URN=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['dataset_urn'])")
-            SNAPSHOT_ID=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['snapshot_id'])")
-
-            converged=false
-            for i in $(seq 1 30); do
-              MATCH=$(curl -sf "http://localhost:8003/api/holon/catalog/datasets" -H "Authorization: Bearer $TOKEN" \
-                | python3 -c "import sys,json; d=json.load(sys.stdin); print('yes' if any(x['urn']=='$DATASET_URN' and str(x['snapshot_id'])=='$SNAPSHOT_ID' for x in d) else 'no')")
-              if [ "$MATCH" = "yes" ]; then
-                echo "  -> catalogued"
-                converged=true
-                break
-              fi
-              sleep 1
-            done
-            if [ "$converged" != "true" ]; then
-              echo "  -> $dataset never converged in Knowledge's catalog within 30s"
-              exit 1
-            fi
-          done
-
+        run: make sync-test-datasets
       - name: Install test dependencies
         run: pip install -r tests/requirements.txt
 

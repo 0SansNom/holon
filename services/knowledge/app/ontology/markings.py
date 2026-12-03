@@ -21,6 +21,9 @@ from typing import Optional
 
 import asyncpg
 
+from .errors import InvalidDefinition, UnknownReference
+from .governance import governed
+
 DEFAULT_CATEGORY_NAME = "Default"
 
 
@@ -41,6 +44,7 @@ def _serialize_marking(row: asyncpg.Record | dict) -> dict:
     return d
 
 
+@governed
 async def create_marking_category(
     pool: asyncpg.Pool,
     *,
@@ -53,10 +57,15 @@ async def create_marking_category(
     category_type = category_type.upper()
     marking_type = marking_type.upper()
     if category_type not in ("CONJUNCTIVE", "DISJUNCTIVE"):
-        raise ValueError(f"category_type must be CONJUNCTIVE or DISJUNCTIVE, got {category_type!r}")
+        raise InvalidDefinition(f"category_type must be CONJUNCTIVE or DISJUNCTIVE, got {category_type!r}")
     if marking_type != "MANDATORY":
-        raise ValueError(f"marking_type must be MANDATORY, got {marking_type!r}")
+        raise InvalidDefinition(f"marking_type must be MANDATORY, got {marking_type!r}")
     cat_id = uuid.uuid4()
+    await _insert_marking_category(pool, cat_id, tenant_id, name, description, category_type, marking_type)
+    return await get_marking_category(pool, tenant_id, str(cat_id))
+
+
+async def _insert_marking_category(pool, cat_id, tenant_id, name, description, category_type, marking_type) -> None:
     await pool.execute(
         """
         INSERT INTO marking_category (id, tenant_id, name, description, category_type, marking_type)
@@ -69,7 +78,6 @@ async def create_marking_category(
         category_type,
         marking_type,
     )
-    return await get_marking_category(pool, tenant_id, str(cat_id))
 
 
 async def get_marking_category(pool: asyncpg.Pool, tenant_id: str, category_ref: str) -> Optional[dict]:
@@ -112,6 +120,7 @@ async def ensure_default_category(pool: asyncpg.Pool, tenant_id: str) -> dict:
         return found
 
 
+@governed
 async def create_marking(
     pool: asyncpg.Pool,
     *,
@@ -126,10 +135,15 @@ async def create_marking(
     else:
         category = await get_marking_category(pool, tenant_id, category_id)
         if category is None:
-            raise ValueError(f"unknown marking category: {category_id}")
+            raise UnknownReference(f"unknown marking category: {category_id}")
         category_id = category["id"]
 
     marking_id = uuid.uuid4()
+    await _insert_marking(pool, marking_id, tenant_id, name, description, category_id)
+    return await get_marking(pool, tenant_id, name)
+
+
+async def _insert_marking(pool, marking_id, tenant_id, name, description, category_id) -> None:
     await pool.execute(
         """
         INSERT INTO marking (id, tenant_id, name, description, category_id)
@@ -141,7 +155,6 @@ async def create_marking(
         description,
         category_id,
     )
-    return await get_marking(pool, tenant_id, name)
 
 
 async def get_marking(pool: asyncpg.Pool, tenant_id: str, marking_ref: str) -> Optional[dict]:
@@ -260,7 +273,7 @@ async def _validate_markings(pool: asyncpg.Pool, *, tenant_id: str, markings: li
     found = {row["name"] for row in rows}
     missing = [m for m in markings if m not in found]
     if missing:
-        raise ValueError(f"unknown marking{'s' if len(missing) > 1 else ''}: {missing!r}")
+        raise UnknownReference(f"unknown marking{'s' if len(missing) > 1 else ''}: {missing!r}")
 
 
 async def set_instance_markings(

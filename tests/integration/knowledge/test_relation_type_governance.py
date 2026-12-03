@@ -2,25 +2,8 @@
 
 from __future__ import annotations
 
-import time
 
-import pytest
-from conftest import IDENTITY, _request, ontology_url
-
-
-def _token_for(principal_urn: str) -> str:
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        local_name = principal_urn.rsplit(":", 1)[-1]
-        status, body = _request(
-            "POST",
-            f"{IDENTITY}/token",
-            body={"principal_urn": principal_urn, "client_secret": f"{local_name}-dev-secret"},
-        )
-        if status == 200:
-            return body["access_token"]
-        time.sleep(1.5)
-    pytest.fail(f"could not mint a token for {principal_urn}")
+from conftest import _request, ontology_url
 
 
 def test_seeded_relation_types_are_listed(jdoe_token: str) -> None:
@@ -45,11 +28,11 @@ def test_admin_can_register_a_new_relation_type(jdoe_token: str, msmith_token: s
         ontology_url("/linkTypes"),
         token=msmith_token,
         body={
-            "name": "SupportTicket.order",
+            "name": "SupportTicket.requester",
             "source_object_type": "SupportTicket",
-            "target_object_type": "Order",
-            "source_property": "orderId",
-            "target_property": "supportTickets",
+            "target_object_type": "Customer",
+            "source_property": "customerId",
+            "target_property": "requestedTickets",
             "cardinality": "many_to_one",
         },
     )
@@ -59,7 +42,7 @@ def test_admin_can_register_a_new_relation_type(jdoe_token: str, msmith_token: s
 
     status, relations = _request("GET", ontology_url("/linkTypes"), token=jdoe_token)
     assert status == 200
-    assert any(r["name"] == "SupportTicket.order" for r in relations), relations
+    assert any(r["name"] == "SupportTicket.requester" for r in relations), relations
 
 
 def test_editor_cannot_register_a_relation_type(jdoe_token: str) -> None:

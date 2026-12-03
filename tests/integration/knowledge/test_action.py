@@ -2,25 +2,8 @@
 
 from __future__ import annotations
 
-import time
 
-import pytest
-from conftest import IDENTITY, _request, ontology_url, holon_url
-
-
-def _token_for(principal_urn: str) -> str:
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        local_name = principal_urn.rsplit(":", 1)[-1]
-        status, body = _request(
-            "POST",
-            f"{IDENTITY}/token",
-            body={"principal_urn": principal_urn, "client_secret": f"{local_name}-dev-secret"},
-        )
-        if status == 200:
-            return body["access_token"]
-        time.sleep(1.5)
-    pytest.fail(f"could not mint a token for {principal_urn}")
+from conftest import _request, holon_url, ontology_url
 
 
 def _put_on_hold(token: str, customer_id: int, reason: str = "test"):
@@ -67,9 +50,7 @@ def test_put_on_credit_hold_rejects_already_closed_account(
     jdoe_token: str, msmith_token: str
 ) -> None:
     """Semantic layer (submission_criteria), not the LLM / Pydantic schema."""
-    # Exclusive from HITL's permanent close on customer 4; may already be
-    # closed by saga's happy path — either way criteria must refuse hold.
-    customer_id = 10  # Halcyon Pharma
+    customer_id = 11  # Lumen Archive — closed here, used by no other test
     status, customer = _request("GET", ontology_url(f"/objects/Customer/{customer_id}"), token=jdoe_token)
     assert status == 200, customer
     if customer.get("account_closed") is not True:

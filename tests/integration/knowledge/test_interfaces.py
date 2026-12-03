@@ -5,23 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 
-import pytest
-from conftest import CONNECTIVITY, IDENTITY, _request, ontology_url, holon_url, resync_and_wait_for_instance
-
-
-def _token_for(principal_urn: str) -> str:
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        local_name = principal_urn.rsplit(":", 1)[-1]
-        status, body = _request(
-            "POST",
-            f"{IDENTITY}/token",
-            body={"principal_urn": principal_urn, "client_secret": f"{local_name}-dev-secret"},
-        )
-        if status == 200:
-            return body["access_token"]
-        time.sleep(1.5)
-    pytest.fail(f"could not mint a token for {principal_urn}")
+from conftest import CONNECTIVITY, _request, ontology_url, holon_url, resync_and_wait_for_instance
 
 
 def _unique_name(prefix: str) -> str:
@@ -710,7 +694,7 @@ def test_delete_interface_blocked_by_implementer_and_succeeds_when_clear(msmith_
     assert status == 200, published
 
     status, body = _request("DELETE", ontology_url(f"/interfaceTypes/{iface}"), token=msmith_token)
-    assert status == 400, body
+    assert status == 409, body
     assert "implementer" in body["detail"], body
 
     status, clear = _request(

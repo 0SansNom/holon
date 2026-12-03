@@ -62,7 +62,7 @@ def synced(token: str) -> dict:
 
 def test_sync_lands_a_new_dataset_version(synced: dict) -> None:
     assert synced["dataset_urn"] == f"hl:{TENANT_ID}:{WORKSPACE_ID}:dataset:customers"
-    assert synced["row_count"] == 10
+    assert synced["row_count"] == 11
 
 
 def test_dataset_is_catalogued(token: str, synced: dict) -> None:

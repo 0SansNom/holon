@@ -39,6 +39,11 @@ INSERT INTO customers (name, email, country, segment, lifetime_value) VALUES
     ('Cedar & Finch',        'orders@cedarfinch.example',       'FR', 'smb',        8900.00),
     ('Halcyon Pharma',       'procurement@halcyonpharma.example','BE', 'enterprise', 312750.00);
 
+-- Customer 11 belongs to the test that closes an account to check the
+-- closed-account criteria, so no other test loses an open account to it.
+INSERT INTO customers (name, email, country, segment, lifetime_value) VALUES
+    ('Lumen Archive',        'records@lumenarchive.example',    'LU', 'smb',        0.00);
+
 INSERT INTO orders (customer_id, product, amount, status, ordered_at) VALUES
     (1,  'Industrial Robot Arm X200',    45000.00, 'delivered', '2026-05-10T09:00:00Z'),
     (1,  'Robot Arm Maintenance Kit',     1200.00, 'delivered', '2026-06-02T11:30:00Z'),

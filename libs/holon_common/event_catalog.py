@@ -76,6 +76,8 @@ class KnowledgeActionCompensatedV1(_Payload):
     instance_urn: str
     approval_id: int
     error: str
+    restored_properties: list[str] = []
+    skipped_properties: list[str] = []
 
 
 @register("knowledge.action.rejected", version=1)

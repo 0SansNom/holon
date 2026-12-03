@@ -2692,3 +2692,11 @@ body,
   padding: var(--hl-space-3);
   border-bottom: 1px solid var(--hl-border);
 }
+
+/* Ontology tabs outgrow narrow content areas: scroll the tab strip itself
+   instead of the page, which otherwise shifts sideways to reveal the tab. */
+.hl-ontology-tabs > .bp6-tab-list {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}

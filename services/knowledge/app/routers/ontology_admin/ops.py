@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal
 
 from ... import actions, glossary, ontology, query_log
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
 )
@@ -55,7 +56,7 @@ async def list_audit_events(
     try:
         page_size = clamp_page_size(pageSize)
     except PagingError as exc:
-        raise HolonError.invalid_argument("InvalidPageSize", str(exc)) from exc
+        raise ontology_http_error(exc, 'InvalidPageSize') from exc
     after_id = None
     if pageToken:
         try:
@@ -127,8 +128,8 @@ async def create_glossary_term(
 
     related_urn = None
     if request.related_object_type is not None:
-        related_urn = ontology.object_type_urn(principal.tenant_id, workspace_id, request.related_object_type)
-        if await ontology.get_object_type(core.pool, related_urn) is None:
+        related_urn = await ontology.resolve_object_type_urn(core.pool, principal.tenant_id, request.related_object_type)
+        if related_urn is None:
             raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {request.related_object_type}")
 
     return await glossary.create_term(

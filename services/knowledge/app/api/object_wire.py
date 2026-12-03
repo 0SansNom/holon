@@ -6,6 +6,8 @@ from typing import Any
 
 from holon_common import build_urn
 
+from ..serving_store import PK_KEY
+
 
 def enrich_object_row(
     row: dict,
@@ -15,9 +17,8 @@ def enrich_object_row(
     workspace_id: str,
 ) -> dict:
     out = dict(row)
-    pk: Any = out.get("id")
+    pk: Any = out.get(PK_KEY)
     out.setdefault("__apiName", object_type)
-    out.setdefault("__primaryKey", pk)
     if "__rid" not in out and pk is not None:
         out["__rid"] = build_urn(tenant_id, workspace_id, "object", f"{object_type}/{pk}")
     return out

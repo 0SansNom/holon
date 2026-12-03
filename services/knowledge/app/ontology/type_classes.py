@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .errors import InvalidDefinition
+
 import re
 from typing import Optional
 
@@ -50,9 +52,9 @@ KNOWN_TYPE_CLASSES: dict[str, dict[str, str]] = {
 def normalize_type_class(raw: str) -> str:
     cleaned = (raw or "").strip()
     if not cleaned:
-        raise ValueError("type class must be a non-empty string")
+        raise InvalidDefinition("type class must be a non-empty string")
     if not _TYPE_CLASS_RE.match(cleaned):
-        raise ValueError(
+        raise InvalidDefinition(
             f"invalid type class {cleaned!r} — expected a bare tag (e.g. 'priority') "
             f"or namespaced 'kind:name' (e.g. 'display:media_url', 'hierarchy:parent')"
         )
@@ -63,7 +65,7 @@ def normalize_type_classes(type_classes: Optional[list[str]]) -> list[str]:
     if type_classes is None:
         return []
     if not isinstance(type_classes, list) or not all(isinstance(c, str) for c in type_classes):
-        raise ValueError("type_classes must be a list of strings")
+        raise InvalidDefinition("type_classes must be a list of strings")
     return [normalize_type_class(c) for c in type_classes]
 
 

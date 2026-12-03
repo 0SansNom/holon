@@ -329,6 +329,46 @@ class PermissionClient:
         response = await self._rebac_breaker.call(_do, counts_as_failure=_upstream_failure)
         return response.json().get("permissionship") == "PERMISSIONSHIP_HAS_PERMISSION"
 
+    async def check_rebac_bulk(
+        self, principal_urn: str, resource_type: str, resource_urns: list[str], permission: str
+    ) -> set[str]:
+        """SpiceDB CheckBulkPermissions: the subset of `resource_urns` on which
+        `principal_urn` has `permission`, in one round-trip per 100. An item
+        that errors counts as denied."""
+        allowed: set[str] = set()
+        subject = {"object": {"objectType": "principal", "objectId": spicedb_object_id(principal_urn)}}
+        for offset in range(0, len(resource_urns), 100):
+            chunk = resource_urns[offset : offset + 100]
+            by_id = {spicedb_object_id(urn): urn for urn in chunk}
+            body = {
+                "consistency": {"fullyConsistent": True},
+                "items": [
+                    {
+                        "resource": {"objectType": resource_type, "objectId": object_id},
+                        "permission": permission,
+                        "subject": subject,
+                    }
+                    for object_id in by_id
+                ],
+            }
+
+            async def _do(body=body) -> httpx.Response:
+                response = await self._client.post(
+                    f"{self._spicedb_url}/v1/permissions/checkbulk", headers=self._spicedb_headers, json=body
+                )
+                response.raise_for_status()
+                return response
+
+            response = await self._rebac_breaker.call(_do, counts_as_failure=_upstream_failure)
+            for pair in response.json().get("pairs") or []:
+                item = pair.get("item") or {}
+                if item.get("permissionship") != "PERMISSIONSHIP_HAS_PERMISSION":
+                    continue
+                object_id = ((pair.get("request") or {}).get("resource") or {}).get("objectId")
+                if object_id in by_id:
+                    allowed.add(by_id[object_id])
+        return allowed
+
     async def check_abac(self, principal: Principal, resource: dict) -> bool:
         async def _do() -> httpx.Response:
             response = await self._client.post(

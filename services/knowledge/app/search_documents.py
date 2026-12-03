@@ -4,7 +4,20 @@ from __future__ import annotations
 from typing import Any
 
 from .search_constants import POLICY_VERSION
+from .serving_store import instance_key
 from .struct_values import assemble_struct_value
+
+
+def _shared_property_view(rule: dict, shared_property_types: dict | None) -> dict | None:
+    """The shared property as pinned at publish, filled out with the live
+    row only for fields the pin does not carry."""
+    live = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+    pin = rule.get("shared_property_pin")
+    if not isinstance(pin, dict):
+        return live if isinstance(live, dict) else None
+    merged = dict(live) if isinstance(live, dict) else {}
+    merged.update({key: value for key, value in pin.items() if value is not None})
+    return merged
 
 
 def _is_property_searchable(
@@ -15,7 +28,7 @@ def _is_property_searchable(
     rule = (property_types or {}).get(prop_name) or {}
     hints = rule.get("render_hints")
     if hints is None and rule.get("kind") == "shared_property_type":
-        spt = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+        spt = _shared_property_view(rule, shared_property_types)
         if isinstance(spt, dict):
             hints = spt.get("render_hints")
     return hints is None or "searchable" in hints
@@ -47,24 +60,11 @@ def _struct_field_text_fragments(
     shared_property_types: dict | None = None,
 ) -> list[str]:
     """Leaf values from searchable struct properties (search by struct values)."""
-    fragments: list[str] = []
-    for prop_name, column in property_mapping.items():
-        rule = (property_types or {}).get(prop_name) or {}
-        if rule.get("kind") != "struct":
-            continue
-        if not _is_property_searchable(prop_name, property_types, shared_property_types):
-            continue
-        container = _struct_container_from_row(row, column, rule)
-        if not container:
-            continue
-        for field_name, field_rule in (rule.get("properties") or {}).items():
-            if not isinstance(field_rule, dict):
-                continue
-            value = container.get(field_name)
-            if value is None:
-                continue
-            fragments.append(str(value))
-    return fragments
+    return [
+        fragment
+        for prop_name, column in property_mapping.items()
+        for fragment in _struct_fragments_for_property(row, prop_name, column, property_types, shared_property_types)
+    ]
 
 def _ontology_alias_terms(
     property_mapping: dict,
@@ -82,7 +82,7 @@ def _ontology_alias_terms(
             continue
         if not isinstance(rule, dict) or rule.get("kind") != "shared_property_type":
             continue
-        spt = (shared_property_types or {}).get(rule.get("shared_property_type") or "")
+        spt = _shared_property_view(rule, shared_property_types)
         if not isinstance(spt, dict):
             continue
         candidates = [prop_name, spt.get("api_name"), spt.get("display_name"), *(spt.get("aliases") or [])]
@@ -136,9 +136,37 @@ def _keyword_prop_values(row: dict, property_mapping: dict, property_types: dict
 _sortable_prop_values = _keyword_prop_values
 
 
-def _is_confidential_property(prop_name: str, column: str, classifications: dict[str, str]) -> bool:
+PROTECTED_LEVELS = ("confidential", "restricted")
+
+
+def _protected_level(prop_name: str, column: str, classifications: dict[str, str]) -> str | None:
     """Classifications are keyed by source column (catalog) or API name."""
-    return classifications.get(column) == "confidential" or classifications.get(prop_name) == "confidential"
+    for level in ("restricted", "confidential"):
+        if classifications.get(column) == level or classifications.get(prop_name) == level:
+            return level
+    return None
+
+
+def protected_property_levels(
+    property_mapping: dict,
+    classifications: dict[str, str] | None,
+    *,
+    object_classification: str | None = None,
+) -> dict[str, str]:
+    """`{property name: level}` for every property whose stored value is
+    protected. A property with no classification row inherits a protected
+    object rollup; an explicit public or internal one stays public."""
+    classified = classifications or {}
+    levels: dict[str, str] = {}
+    for prop, column in property_mapping.items():
+        level = _protected_level(prop, column, classified)
+        if level is None and object_classification in PROTECTED_LEVELS:
+            if prop not in classified and column not in classified:
+                level = object_classification
+        if level is not None:
+            levels[prop] = level
+    return levels
+
 
 def confidential_property_names(
     property_mapping: dict,
@@ -146,22 +174,9 @@ def confidential_property_names(
     *,
     object_classification: str | None = None,
 ) -> set[str]:
-    """Ontology property names whose stored value is confidential.
+    """Ontology property names whose stored value is protected (any level)."""
+    return set(protected_property_levels(property_mapping, classifications, object_classification=object_classification))
 
-    A property with no classification row inherits a confidential object
-    rollup. An explicit public or internal classification stays public.
-    """
-    classified = classifications or {}
-    names = {
-        prop
-        for prop, column in property_mapping.items()
-        if _is_confidential_property(prop, column, classified)
-    }
-    if object_classification == "confidential":
-        for prop, column in property_mapping.items():
-            if prop not in classified and column not in classified:
-                names.add(prop)
-    return names
 
 def _struct_fragments_for_property(
     row: dict,
@@ -199,34 +214,31 @@ def build_search_document(
     shared_property_types: dict | None = None,
     property_classifications: dict[str, str] | None = None,
     instance_markings: list[str] | None = None,
+    marking_groups: list[dict] | None = None,
 ) -> dict[str, Any]:
-    """One OpenSearch document. Confidential values never enter ``text`` or ``props``."""
+    """One OpenSearch document. Protected values never enter ``text`` or
+    ``props``: each level has its own ``{level}_text`` / ``{level}_props``."""
     classifications = property_classifications or {}
-    secret_names = confidential_property_names(
+    levels = protected_property_levels(
         property_mapping, classifications, object_classification=classification
     )
     public_parts: list[str] = []
-    secret_parts: list[str] = []
+    secret_parts: dict[str, list[str]] = {level: [] for level in PROTECTED_LEVELS}
     for prop_name, column in property_mapping.items():
+        bucket = secret_parts[levels[prop_name]] if prop_name in levels else public_parts
         if _is_property_searchable(prop_name, property_types, shared_property_types):
             raw = row.get(column, "")
             if raw not in (None, ""):
-                bucket = secret_parts if prop_name in secret_names else public_parts
                 bucket.append(str(raw))
-        fragments = _struct_fragments_for_property(
+        bucket.extend(_struct_fragments_for_property(
             row, prop_name, column, property_types, shared_property_types
-        )
-        if prop_name in secret_names:
-            secret_parts.extend(fragments)
-        else:
-            public_parts.extend(fragments)
+        ))
 
     alias_terms = _ontology_alias_terms(property_mapping, property_types, shared_property_types)
     alias_suffix = (" " + " ".join(alias_terms)) if alias_terms else ""
     text = " ".join(part for part in public_parts if part) + alias_suffix
-    confidential_text = " ".join(part for part in secret_parts if part)
 
-    instance_id = row["id"]
+    instance_id = instance_key(row)
     document: dict[str, Any] = {
         "urn": f"{object_type_name}:{tenant_id}:{instance_id}",
         "object_type": object_type_name,
@@ -235,20 +247,78 @@ def build_search_document(
         "policy_version": POLICY_VERSION,
         "text": text,
     }
-    if confidential_text:
-        document["confidential_text"] = confidential_text
+    for level, parts in secret_parts.items():
+        joined = " ".join(part for part in parts if part)
+        if joined:
+            document[f"{level}_text"] = joined
     required = _required_marking_tokens(instance_markings)
     if required:
         document["required_markings"] = required
         document["required_marking_count"] = len(required)
+    if required and not marking_groups:
+        marking_groups = groups_from_meta(list(instance_markings or []), [])
+    if marking_groups:
+        conjunctive = [
+            name
+            for group in marking_groups
+            if group.get("category_type") != "DISJUNCTIVE"
+            for name in group.get("names") or []
+        ]
+        disjunctive = [group for group in marking_groups if group.get("category_type") == "DISJUNCTIVE"]
+        document["conj_markings"] = [f"mark:{name}" for name in conjunctive]
+        document["conj_count"] = len(conjunctive)
+        document["disj_categories"] = [group["category_id"] for group in disjunctive]
+        document["disj_count"] = len(disjunctive)
+        document["disj_tokens"] = [
+            _disjunctive_token(group["category_id"], name)
+            for group in disjunctive
+            for name in group.get("names") or []
+        ]
     props = _keyword_prop_values(row, property_mapping, property_types)
-    public_props = {key: value for key, value in props.items() if key not in secret_names}
-    secret_props = {key: value for key, value in props.items() if key in secret_names}
+    public_props = {key: value for key, value in props.items() if key not in levels}
     if public_props:
         document["props"] = public_props
-    if secret_props:
-        document["confidential_props"] = secret_props
+    for level in PROTECTED_LEVELS:
+        secret_props = {key: value for key, value in props.items() if levels.get(key) == level}
+        if secret_props:
+            document[f"{level}_props"] = secret_props
     return document
+
+def groups_from_meta(names: list[str], meta: list[dict]) -> list[dict]:
+    """Group applied marking names by category for the search document.
+
+    A name missing from the registry is its own conjunctive group, so a
+    principal who does not hold it cannot see the document.
+    """
+    by_name = {item["name"]: item for item in meta}
+    grouped: dict[str, dict] = {}
+    for name in names:
+        item = by_name.get(name) or {
+            "name": name,
+            "category_id": f"unknown:{name}",
+            "category_type": "CONJUNCTIVE",
+        }
+        category_id = item["category_id"]
+        bucket = grouped.setdefault(
+            category_id,
+            {"category_id": category_id, "category_type": item["category_type"], "names": []},
+        )
+        bucket["names"].append(name)
+    return list(grouped.values())
+
+
+def _disjunctive_token(category_id: str, name: str) -> str:
+    return f"{category_id}|{name}"
+
+
+def disjunctive_holdings(meta: list[dict]) -> dict[str, list[str]]:
+    """Held markings of disjunctive categories, by category id."""
+    held: dict[str, list[str]] = {}
+    for item in meta:
+        if item["category_type"] == "DISJUNCTIVE":
+            held.setdefault(item["category_id"], []).append(item["name"])
+    return held
+
 
 def _required_marking_tokens(markings: list[str] | None) -> list[str]:
     return [f"mark:{name}" for name in (markings or []) if name]
@@ -260,22 +330,70 @@ def _principal_marking_tokens(held_markings: list[str] | None) -> list[str]:
 def _rebac_object_type_filter(allowed_object_types: list[str]) -> dict[str, Any]:
     return {"terms": {"object_type": list(allowed_object_types)}}
 
-def _marking_filter(held_marking_tokens: list[str]) -> dict[str, Any]:
-    """Unmarked documents stay visible. Marked documents require the
-    principal to hold every `required_markings` token (terms_set).
+def _marking_filter(held_marking_tokens: list[str], disjunctive_held: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """Same category rules as object reads, evaluated by OpenSearch.
+
+    Unmarked documents stay visible. A marked document needs every
+    conjunctive marking, and for each disjunctive category it carries, one
+    held marking of that category: its categories must all be ones the
+    principal holds something in, and none of them may be one where the
+    document's markings and the principal's are disjoint.
     """
+    held = disjunctive_held or {}
+    conjunctive = {
+        "bool": {
+            "should": [
+                {"term": {"conj_count": 0}},
+                {
+                    "terms_set": {
+                        "conj_markings": {
+                            "terms": held_marking_tokens,
+                            "minimum_should_match_field": "conj_count",
+                        }
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+    disjunctive = {
+        "bool": {
+            "should": [
+                {"term": {"disj_count": 0}},
+                {
+                    "bool": {
+                        "must": [
+                            {
+                                "terms_set": {
+                                    "disj_categories": {
+                                        "terms": sorted(held) or ["__none__"],
+                                        "minimum_should_match_field": "disj_count",
+                                    }
+                                }
+                            }
+                        ],
+                        "must_not": [
+                            {
+                                "bool": {
+                                    "must": [{"term": {"disj_categories": category}}],
+                                    "must_not": [
+                                        {"terms": {"disj_tokens": [_disjunctive_token(category, name) for name in names]}}
+                                    ],
+                                }
+                            }
+                            for category, names in sorted(held.items())
+                        ],
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
     return {
         "bool": {
             "should": [
                 {"bool": {"must_not": {"exists": {"field": "required_markings"}}}},
-                {
-                    "terms_set": {
-                        "required_markings": {
-                            "terms": held_marking_tokens,
-                            "minimum_should_match_field": "required_marking_count",
-                        }
-                    }
-                },
+                {"bool": {"must": [{"exists": {"field": "disj_count"}}, conjunctive, disjunctive]}},
             ],
             "minimum_should_match": 1,
         }

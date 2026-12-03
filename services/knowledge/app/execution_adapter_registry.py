@@ -12,14 +12,12 @@ import asyncpg
 from holon_common.plugin import (
     PluginConflictError,
     find_active_by_manifest_field,
-    get_registration,
-    load_entry_point,
-    register as _shared_register,
-    set_status,
 )
 
+from . import plugin_tenancy
 
-async def register_execution_adapter_plugin(pool: asyncpg.Pool, *, entry_point: str) -> dict:
+
+async def register_execution_adapter_plugin(pool: asyncpg.Pool, tenant_id: str, *, entry_point: str) -> dict:
     async def _conflict_check(pool: asyncpg.Pool, manifest) -> Optional[str]:
         if not manifest.adapter_object_type:
             return "execution_adapter plugin manifest must declare adapter_object_type"
@@ -33,28 +31,29 @@ async def register_execution_adapter_plugin(pool: asyncpg.Pool, *, entry_point: 
             )
         return None
 
-    return await _shared_register(
-        pool, entry_point=entry_point, expected_plugin_type="execution_adapter", conflict_check=_conflict_check
+    return await plugin_tenancy.register(
+        pool, tenant_id, entry_point=entry_point, expected_plugin_type="execution_adapter", conflict_check=_conflict_check
     )
 
 
-async def get_execution_adapter_registration(pool: asyncpg.Pool, name: str) -> Optional[dict]:
-    return await get_registration(pool, name)
+async def get_execution_adapter_registration(pool: asyncpg.Pool, tenant_id: str, name: str) -> Optional[dict]:
+    return await plugin_tenancy.registration_for_tenant(pool, tenant_id, name)
 
 
-async def set_execution_adapter_status(pool: asyncpg.Pool, name: str, status: str) -> Optional[dict]:
-    return await set_status(pool, name, status)
+async def set_execution_adapter_status(pool: asyncpg.Pool, tenant_id: str, name: str, status: str) -> Optional[dict]:
+    await plugin_tenancy.set_tenant_status(pool, tenant_id, name, status)
+    return await plugin_tenancy.registration_for_tenant(pool, tenant_id, name)
 
 
-async def find_active_adapter_for_object_type(pool: asyncpg.Pool, object_type: str):
-    """Returns a loaded, ready-to-call adapter instance, or `None` if the
-    ObjectType has no active adapter override — the caller (`execution.py`)
-    falls back to the built-in DuckDB adapter in that case.
+async def find_active_adapter_for_object_type(pool: asyncpg.Pool, tenant_id: str, object_type: str) -> Optional[str]:
+    """The entry point of the ObjectType's active adapter for this tenant, or
+    `None` — the caller (`execution.py`) then uses the built-in DuckDB
+    adapter. Adapters run in the plugin sandbox.
     """
-    registration = await find_active_by_manifest_field(pool, "execution_adapter", "adapter_object_type", object_type)
+    registration = await plugin_tenancy.find_active(pool, tenant_id, "execution_adapter", "adapter_object_type", object_type)
     if registration is None:
         return None
-    return load_entry_point(registration["manifest"]["entry_point"])
+    return registration["manifest"]["entry_point"]
 
 
 __all__ = [
