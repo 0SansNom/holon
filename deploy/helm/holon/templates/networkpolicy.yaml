@@ -46,6 +46,14 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: holon
+    # The plugin host (its own policy admits only Knowledge)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: knowledge-plugins
+      ports:
+        - protocol: TCP
+          port: 8000
     # Data-plane egress CIDRs
     {{- $cidrs := .Values.networkPolicy.dataPlaneCidrs | default list }}
     {{- if $cidrs }}

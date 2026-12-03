@@ -10,6 +10,10 @@ Each operation runs `plugin_runner` in a fresh process with:
 - on Linux, an unprivileged user when the service runs as root, while the
   service process itself is made non-dumpable (`protect_service_process`),
   so a plugin cannot read its environment or memory through /proc.
+
+With `HOLON_PLUGIN_HOST_URL` set, that process starts in the plugin host
+(`plugin_host`), a container of its own that holds none of the service's
+secrets; production requires it.
 """
 
 from __future__ import annotations
@@ -51,14 +55,14 @@ def _plugin_token(tenant_id: str) -> str:
     return issue_token(principal, core.JWT_SECRET, ttl_seconds=120, kid=core.JWT_ACTIVE_KID, secrets=core.JWT_SECRETS)
 
 
-def _environment(tenant_id: str, *, database_url: str | None = None) -> dict[str, str]:
+def _environment(tenant_id: str, token: str, *, database_url: str | None = None) -> dict[str, str]:
     env = {key: os.environ[key] for key in _PASSED_ENV if key in os.environ}
     paths = [str(_SERVICE_ROOT), *[p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]]
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
     if sys.platform.startswith("linux") and os.geteuid() == 0:
         env["HOME"] = tempfile.gettempdir()
     env["HOLON_TENANT_ID"] = tenant_id
-    env["HOLON_PLUGIN_TOKEN"] = _plugin_token(tenant_id)
+    env["HOLON_PLUGIN_TOKEN"] = token
     if database_url:
         env["HOLON_PLUGIN_DB_URL"] = database_url
     return env
@@ -94,23 +98,23 @@ def _limits(timeout: float):
     return apply if sys.platform.startswith("linux") else None
 
 
-async def run(
-    kind: str, entry_point: str, payload: dict, *, tenant_id: str,
-    timeout: float = PLUGIN_TIMEOUT_SECONDS, database_url: str | None = None,
+async def spawn(
+    request: dict, *, tenant_id: str, token: str, timeout: float, database_url: str | None = None
 ) -> Any:
-    request = json.dumps({"entry_point": entry_point, "kind": kind, "payload": payload}, default=_default).encode()
+    """Runs one plugin operation in a fresh process on this host."""
+    entry_point = request["entry_point"]
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "app.plugin_runner",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(_SERVICE_ROOT),
-        env=_environment(tenant_id, database_url=database_url),
+        env=_environment(tenant_id, token, database_url=database_url),
         preexec_fn=_limits(timeout),
         start_new_session=True,
     )
     try:
-        out, err = await asyncio.wait_for(process.communicate(request), timeout)
+        out, err = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), timeout)
     except asyncio.TimeoutError as exc:
         process.kill()
         await process.wait()
@@ -123,6 +127,51 @@ async def run(
     if "error" in response:
         raise PluginError(f"plugin {entry_point!r} failed: {response['error']}")
     return response["result"]
+
+
+def _host_client(timeout: float):
+    import httpx
+
+    return httpx.AsyncClient(timeout=timeout + 10)
+
+
+async def _remote(host: str, body: dict, *, timeout: float) -> Any:
+    import httpx
+
+    headers = {
+        "Authorization": f"Bearer {os.environ.get('HOLON_PLUGIN_HOST_TOKEN', '')}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with _host_client(timeout) as client:
+            response = await client.post(f"{host.rstrip('/')}/run", content=json.dumps(body), headers=headers)
+    except httpx.HTTPError as exc:
+        raise PluginError(f"plugin host unreachable: {type(exc).__name__}") from exc
+    if response.status_code == 504:
+        raise TimeoutError(response.json()["detail"])
+    if response.status_code != 200:
+        try:
+            detail = response.json()["detail"]
+        except (ValueError, KeyError, TypeError):
+            detail = f"plugin host answered {response.status_code}"
+        raise PluginError(detail)
+    return response.json()["result"]
+
+
+async def run(
+    kind: str, entry_point: str, payload: dict, *, tenant_id: str,
+    timeout: float = PLUGIN_TIMEOUT_SECONDS, database_url: str | None = None,
+) -> Any:
+    request = json.loads(json.dumps({"entry_point": entry_point, "kind": kind, "payload": payload}, default=_default))
+    token = _plugin_token(tenant_id)
+    host = (os.environ.get("HOLON_PLUGIN_HOST_URL") or "").strip()
+    if host:
+        body = {
+            "request": request, "tenant_id": tenant_id, "token": token,
+            "database_url": database_url, "timeout": timeout,
+        }
+        return await _remote(host, body, timeout=timeout)
+    return await spawn(request, tenant_id=tenant_id, token=token, timeout=timeout, database_url=database_url)
 
 
 def _default(value):

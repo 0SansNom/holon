@@ -9,30 +9,19 @@ from typing import Optional
 
 import asyncpg
 
-from holon_common.plugin import (
-    PluginConflictError,
-    find_active_by_manifest_field,
-)
+from holon_common.plugin import PluginConflictError
 
 from . import plugin_tenancy
 
 
 async def register_execution_adapter_plugin(pool: asyncpg.Pool, tenant_id: str, *, entry_point: str) -> dict:
-    async def _conflict_check(pool: asyncpg.Pool, manifest) -> Optional[str]:
+    def _validate(manifest) -> Optional[str]:
         if not manifest.adapter_object_type:
             return "execution_adapter plugin manifest must declare adapter_object_type"
-        existing = await find_active_by_manifest_field(
-            pool, "execution_adapter", "adapter_object_type", manifest.adapter_object_type
-        )
-        if existing is not None and existing["name"] != manifest.name:
-            return (
-                f"ObjectType {manifest.adapter_object_type!r} already has an active adapter "
-                f"{existing['name']!r} registered"
-            )
         return None
 
     return await plugin_tenancy.register(
-        pool, tenant_id, entry_point=entry_point, expected_plugin_type="execution_adapter", conflict_check=_conflict_check
+        pool, tenant_id, entry_point=entry_point, expected_plugin_type="execution_adapter", validate=_validate
     )
 
 

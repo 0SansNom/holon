@@ -162,8 +162,8 @@ def test_a_blocked_webhook_stops_but_a_dns_failure_is_retried(monkeypatch) -> No
 
 
 class _Registry:
-    def __init__(self, checksum, others):
-        self.checksum, self.others, self.executed = checksum, others, []
+    def __init__(self, holder, row=None):
+        self.holder, self.row, self.executed, self.claims = holder, row, [], []
 
     def acquire(self):
         registry = self
@@ -180,21 +180,19 @@ class _Registry:
     def transaction(self):
         return self.acquire()
 
-    async def fetchval(self, sql, name):
-        return self.checksum
+    async def fetchval(self, sql, *args):
+        self.claims.append(args)
+        return self.holder
 
-    async def fetch(self, sql, name, tenant_id):
-        return [{"tenant_id": t} for t in self.others]
+    async def fetchrow(self, sql, *args):
+        return self.row
 
     async def execute(self, sql, *args):
         self.executed.append("LOCK" if "advisory" in sql else sql.split()[0] + " " + sql.split()[2])
 
 
-@pytest.mark.parametrize(
-    ("checksum", "others", "refused"),
-    [("other-code", ["globex"], True), ("same-code", ["globex"], False), ("other-code", [], False), (None, [], False)],
-)
-def test_plugin_code_active_for_another_tenant_is_not_replaced(monkeypatch, checksum, others, refused) -> None:
+@pytest.mark.parametrize("holder", ["other-scorer", None])
+def test_a_plugin_claims_its_function_name_only_within_its_tenant(monkeypatch, holder) -> None:
     from holon_common.plugin import PluginConflictError
 
     from app import plugin_sandbox, plugin_tenancy
@@ -205,7 +203,7 @@ def test_plugin_code_active_for_another_tenant_is_not_replaced(monkeypatch, chec
                 "name": "scorer", "version": "1.0.0", "plugin_type": "function", "function_name": "score",
                 "entry_point": entry_point,
             },
-            "checksum": "same-code",
+            "checksum": "code",
         }
 
     async def registration(pool, tenant_id, name):
@@ -214,20 +212,39 @@ def test_plugin_code_active_for_another_tenant_is_not_replaced(monkeypatch, chec
     monkeypatch.setenv("HOLON_PLUGIN_ENTRY_PREFIXES", "plugins.")
     monkeypatch.setattr(plugin_sandbox, "describe", describe)
     monkeypatch.setattr(plugin_tenancy, "registration_for_tenant", registration)
-    pool = _Registry(checksum, others)
+    pool = _Registry(holder)
     call = plugin_tenancy.register(pool, "acme", entry_point="plugins.score:Scorer", expected_plugin_type="function")
-    if refused:
-        with pytest.raises(PluginConflictError, match="another tenant"):
+    if holder:
+        with pytest.raises(PluginConflictError, match="already claimed by active plugin 'other-scorer'"):
             asyncio.run(call)
         assert pool.executed == ["LOCK"]
     else:
         assert asyncio.run(call) == {"name": "scorer"}
-        assert pool.executed == ["LOCK", "INSERT plugin_registration", "INSERT plugin_tenant"]
+        assert pool.executed == ["LOCK", "INSERT plugin_tenant"]
+    assert pool.claims == [("acme", "function", "function_name", "score", "scorer")]
 
 
-def test_enabling_a_plugin_waits_for_its_registration() -> None:
+@pytest.mark.parametrize(("status", "refused"), [("active", True), ("disabled", False)])
+def test_enabling_a_plugin_checks_its_claim(status, refused) -> None:
+    from holon_common.plugin import PluginConflictError
+
     from app import plugin_tenancy
 
-    pool = _Registry(None, [])
+    row = {"plugin_type": "function", "manifest": '{"function_name": "score"}'}
+    pool = _Registry("other-scorer", row)
+    call = plugin_tenancy.set_tenant_status(pool, "acme", "scorer", status)
+    if refused:
+        with pytest.raises(PluginConflictError):
+            asyncio.run(call)
+        assert pool.executed == ["LOCK"]
+    else:
+        asyncio.run(call)
+        assert pool.executed == ["LOCK", "UPDATE SET"]
+
+
+def test_a_status_change_for_an_unregistered_plugin_does_nothing() -> None:
+    from app import plugin_tenancy
+
+    pool = _Registry(None, None)
     asyncio.run(plugin_tenancy.set_tenant_status(pool, "acme", "scorer", "active"))
-    assert pool.executed == ["LOCK", "INSERT plugin_tenant"]
+    assert pool.executed == ["LOCK"]

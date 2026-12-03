@@ -26,6 +26,9 @@ data:
   HOLON_KNOWLEDGE_URL: "http://holon-knowledge:{{ .Values.services.knowledge.port }}"
   HOLON_AUTOMATION_URL: "http://holon-automation:{{ .Values.services.automation.port }}"
   HOLON_INTELLIGENCE_URL: "http://holon-intelligence:{{ .Values.services.intelligence.port }}"
+  {{- if .Values.pluginHost.enabled }}
+  HOLON_PLUGIN_HOST_URL: "http://holon-knowledge-plugins:{{ .Values.pluginHost.port }}"
+  {{- end }}
   # Optional connector backend URLs — set connectorBackends.* only when you
   # register matching plugins via POST /plugins. Omit in production.
   {{- if .Values.connectorBackends.sourceDbUrl }}
