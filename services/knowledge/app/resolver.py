@@ -76,7 +76,7 @@ def _scan_arrow(table, *, equal_column: Optional[str] = None, equal_value=None):
 def _duck_select(arrow_table, sql: str, params: Optional[list] = None) -> list[dict]:
     con = duckdb.connect()
     con.register("t", arrow_table)
-    rows = con.execute(sql, params or []).fetch_arrow_table()
+    rows = con.execute(sql, params or []).to_arrow_table()
     return rows.to_pylist()
 
 

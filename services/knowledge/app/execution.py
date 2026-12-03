@@ -259,9 +259,9 @@ def _execute_duckdb_operation(
     if operation == "group_by":
         agg_expr = "COUNT(*)" if aggregate_function == "count" else f"{aggregate_function.upper()}({quote_identifier(aggregate_source_column)})"
         query = f"SELECT {src} AS group_value, {agg_expr} AS aggregate_value FROM t GROUP BY {src} ORDER BY {src}"
-        rows = con.execute(query).fetch_arrow_table().to_pylist()
+        rows = con.execute(query).to_arrow_table().to_pylist()
         return [{"group": row["group_value"], "aggregate": row["aggregate_value"]} for row in rows]
-    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL", [filter_value]).fetch_arrow_table().to_pylist()
+    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL", [filter_value]).to_arrow_table().to_pylist()
 
 
 def _execute_duckdb_join(
@@ -292,7 +292,7 @@ def _execute_duckdb_join(
         f"JOIN t ON s.{quote_identifier(source_join_column)} = t.{quote_identifier(target_id_column)} "
         "ORDER BY ALL"
     )
-    return con.execute(query).fetch_arrow_table().to_pylist()
+    return con.execute(query).to_arrow_table().to_pylist()
 
 
 def _execute_duckdb_bridged_join(
@@ -335,7 +335,7 @@ def _execute_duckdb_bridged_join(
         f"JOIN t ON j.{quote_identifier(bridge_target_column)} = t.{quote_identifier(target_id_column)} "
         "ORDER BY ALL"
     )
-    return con.execute(query).fetch_arrow_table().to_pylist()
+    return con.execute(query).to_arrow_table().to_pylist()
 
 
 def _dataset_name(dataset_urn: str) -> str:
