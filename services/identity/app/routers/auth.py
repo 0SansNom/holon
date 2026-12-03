@@ -20,9 +20,9 @@ from ..deps import (
     _rate_limit_auth,
     _reject_group_authentication,
     _require_active_principal_row,
-    _resolve_workspace_governance,
     current_principal,
 )
+from ..governance import _resolve_workspace_governance
 from ..seed import verify_and_migrate_secret
 
 

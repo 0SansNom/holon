@@ -1,4 +1,7 @@
-"""Identity database schema, tenant/workspace/project registry, and principal provisioning."""
+"""Bootstrap of the instance tenant and client-secret hashing.
+
+The registry (tenants, workspaces, projects, principals) lives in ``directory``.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +9,59 @@ import base64
 import hashlib
 import os
 import secrets
-from typing import Optional
 
 import asyncpg
 
 from holon_common import build_urn
-from holon_common.spicedb_id import index_by_spicedb_object_id
+from holon_common.audit import emit_audit
+from holon_common.spicedb_id import index_by_spicedb_object_id, urn_from_spicedb_object_id
+
+from .directory import (
+    VALID_PROJECT_RELATIONS,
+    VALID_WORKSPACE_RELATIONS,
+    create_project,
+    create_tenant,
+    create_workspace,
+    get_principal,
+    get_project,
+    get_tenant,
+    get_workspace,
+    insert_principal,
+    list_projects,
+    list_tenants,
+    list_workspaces,
+    project_urn,
+    set_tenant_status,
+    set_workspace_status,
+    tenant_urn,
+    workspace_urn,
+    write_principal_status,
+)
+
+__all__ = [
+    "VALID_PROJECT_RELATIONS",
+    "VALID_WORKSPACE_RELATIONS",
+    "create_project",
+    "create_tenant",
+    "create_workspace",
+    "get_principal",
+    "get_project",
+    "get_tenant",
+    "get_workspace",
+    "insert_principal",
+    "list_projects",
+    "list_tenants",
+    "list_workspaces",
+    "project_urn",
+    "set_tenant_status",
+    "set_workspace_status",
+    "tenant_urn",
+    "workspace_urn",
+    "write_principal_status",
+    "ensure_instance_bootstrap",
+    "hash_client_secret",
+    "verify_and_migrate_secret",
+]
 
 # hashlib.scrypt needs an OpenSSL build with scrypt support — absent on
 # e.g. macOS's LibreSSL-linked system Python. pbkdf2_hmac has no such gap
@@ -58,22 +108,6 @@ async def verify_and_migrate_secret(pool: asyncpg.Pool, row: asyncpg.Record, can
     return True
 
 
-def tenant_urn(tenant_id: str) -> str:
-    return build_urn(tenant_id, "global", "tenant", tenant_id)
-
-
-def workspace_urn(tenant_id: str, workspace_id: str) -> str:
-    return build_urn(tenant_id, "global", "workspace", workspace_id)
-
-
-def project_urn(tenant_id: str, workspace_id: str, name: str) -> str:
-    return build_urn(tenant_id, workspace_id, "project", name)
-
-
-VALID_WORKSPACE_RELATIONS = {"viewer", "editor", "admin"}
-VALID_PROJECT_RELATIONS = {"viewer", "editor", "admin"}
-
-
 async def ensure_instance_bootstrap(
     pool: asyncpg.Pool,
     authz,
@@ -109,6 +143,7 @@ async def ensure_instance_bootstrap(
         await authz.write_relationship(
             resource_type="workspace", resource_urn=w_urn, relation="admin", subject_urn=admin_urn,
         )
+        await _grant_tenant_admin(authz, tenant_urn_value=t_urn, subject_urn=admin_urn)
     elif _truthy("HOLON_BOOTSTRAP_ADMIN_RESET_SECRET"):
         secret = _require_bootstrap_admin_secret()
         updated = await pool.execute(
@@ -124,6 +159,14 @@ async def ensure_instance_bootstrap(
             await authz.write_relationship(
                 resource_type="workspace", resource_urn=w_urn, relation="admin", subject_urn=admin_urn,
             )
+            await _grant_tenant_admin(authz, tenant_urn_value=t_urn, subject_urn=admin_urn)
+
+    await _backfill_tenant_admins(pool, authz)
+    admin_row = await pool.fetchrow(
+        "SELECT urn FROM principal WHERE urn = $1 AND status = 'active'", admin_urn
+    )
+    if admin_row is not None:
+        await _grant_tenant_admin(authz, tenant_urn_value=t_urn, subject_urn=admin_urn)
 
 
 def _truthy(name: str) -> bool:
@@ -146,7 +189,7 @@ async def _ensure_bootstrap_tenant_row(pool: asyncpg.Pool, tenant_id: str) -> No
     if existing is not None:
         return
     await pool.execute(
-        "INSERT INTO tenant (tenant_id, display_name, status) VALUES ($1, $2, 'active')",
+        "INSERT INTO tenant (tenant_id, display_name, status, admin_backfill_done) VALUES ($1, $2, 'active', true)",
         tenant_id,
         os.environ.get("HOLON_BOOTSTRAP_TENANT_DISPLAY_NAME", tenant_id),
     )
@@ -155,13 +198,8 @@ async def _ensure_bootstrap_tenant_row(pool: asyncpg.Pool, tenant_id: str) -> No
 async def _ensure_bootstrap_workspace_row(
     pool: asyncpg.Pool, tenant_id: str, workspace_id: str
 ) -> None:
-    existing = await get_workspace(pool, workspace_id)
+    existing = await get_workspace(pool, tenant_id, workspace_id)
     if existing is not None:
-        if existing["tenant_id"] != tenant_id:
-            raise RuntimeError(
-                f"workspace {workspace_id!r} belongs to tenant {existing['tenant_id']!r}, "
-                f"expected bootstrap tenant {tenant_id!r}"
-            )
         return
     await pool.execute(
         "INSERT INTO workspace (workspace_id, tenant_id, display_name, status) VALUES ($1, $2, $3, 'active')",
@@ -220,129 +258,76 @@ async def _ensure_bootstrap_admin_principal(
     )
 
 
-async def create_project(pool: asyncpg.Pool, *, tenant_id: str, workspace_id: str, name: str) -> dict:
-    urn = project_urn(tenant_id, workspace_id, name)
-    await pool.execute(
-        "INSERT INTO project (urn, tenant_id, workspace_id, name) VALUES ($1, $2, $3, $4)",
-        urn, tenant_id, workspace_id, name,
+async def _grant_tenant_admin(authz, *, tenant_urn_value: str, subject_urn: str) -> None:
+    await authz.write_relationship(
+        resource_type="tenant",
+        resource_urn=tenant_urn_value,
+        relation="admin",
+        subject_urn=subject_urn,
     )
-    return await get_project(pool, urn)
 
 
-async def get_project(pool: asyncpg.Pool, urn: str) -> Optional[dict]:
-    row = await pool.fetchrow("SELECT * FROM project WHERE urn = $1", urn)
-    return dict(row) if row else None
+async def _backfill_tenant_admins(pool: asyncpg.Pool, authz) -> None:
+    """Copy first-workspace admins once, for tenants that predate tenant admin.
 
-
-async def list_projects(pool: asyncpg.Pool, tenant_id: str) -> list[dict]:
-    rows = await pool.fetch("SELECT * FROM project WHERE tenant_id = $1 ORDER BY name", tenant_id)
-    return [dict(row) for row in rows]
-
-
-async def create_tenant(pool: asyncpg.Pool, *, tenant_id: str, display_name: str) -> dict:
-    await pool.execute(
-        """
-        INSERT INTO tenant (tenant_id, display_name, status)
-        VALUES ($1, $2, 'active')
-        """,
-        tenant_id,
-        display_name,
-    )
-    return await get_tenant(pool, tenant_id)
-
-
-async def get_tenant(pool: asyncpg.Pool, tenant_id: str) -> Optional[dict]:
-    row = await pool.fetchrow("SELECT * FROM tenant WHERE tenant_id = $1", tenant_id)
-    return dict(row) if row else None
-
-
-async def list_tenants(pool: asyncpg.Pool) -> list[dict]:
-    rows = await pool.fetch("SELECT * FROM tenant ORDER BY tenant_id")
-    return [dict(row) for row in rows]
-
-
-async def set_tenant_status(pool: asyncpg.Pool, tenant_id: str, status: str) -> Optional[dict]:
-    await pool.execute("UPDATE tenant SET status = $2 WHERE tenant_id = $1", tenant_id, status)
-    return await get_tenant(pool, tenant_id)
-
-
-async def create_workspace(
-    pool: asyncpg.Pool, *, tenant_id: str, workspace_id: str, display_name: str
-) -> dict:
-    await pool.execute(
-        """
-        INSERT INTO workspace (workspace_id, tenant_id, display_name, status)
-        VALUES ($1, $2, $3, 'active')
-        """,
-        workspace_id,
-        tenant_id,
-        display_name,
-    )
-    return await get_workspace(pool, workspace_id)
-
-
-async def get_workspace(pool: asyncpg.Pool, workspace_id: str) -> Optional[dict]:
-    row = await pool.fetchrow("SELECT * FROM workspace WHERE workspace_id = $1", workspace_id)
-    return dict(row) if row else None
-
-
-async def list_workspaces(pool: asyncpg.Pool, tenant_id: Optional[str] = None) -> list[dict]:
-    if tenant_id is None:
-        rows = await pool.fetch("SELECT * FROM workspace ORDER BY tenant_id, workspace_id")
-    else:
-        rows = await pool.fetch(
-            "SELECT * FROM workspace WHERE tenant_id = $1 ORDER BY workspace_id", tenant_id
+    The marker is set after the tenant has been considered, including when it
+    already has an admin or has nothing to copy. Removing every tenant admin
+    afterwards stays removed. A group admin is stored as principal#member, so
+    leaving the group drops the right. A direct workspace admin is copied once.
+    """
+    pending = await pool.fetch("SELECT tenant_id FROM tenant WHERE admin_backfill_done = false")
+    for tenant in pending:
+        t_urn = tenant_urn(tenant["tenant_id"])
+        existing = await authz.read_relationships(
+            resource_type="tenant", resource_urn=t_urn, relation="admin",
         )
-    return [dict(row) for row in rows]
+        if not existing:
+            workspaces = await list_workspaces(pool, tenant["tenant_id"])
+            if workspaces:
+                await _copy_workspace_admins(authz, tenant["tenant_id"], t_urn, workspaces[0]["workspace_id"])
+        await pool.execute(
+            "UPDATE tenant SET admin_backfill_done = true WHERE tenant_id = $1",
+            tenant["tenant_id"],
+        )
 
 
-async def set_workspace_status(pool: asyncpg.Pool, workspace_id: str, status: str) -> Optional[dict]:
-    await pool.execute(
-        "UPDATE workspace SET status = $2 WHERE workspace_id = $1", workspace_id, status
+async def _copy_workspace_admins(authz, tenant_id: str, t_urn: str, workspace_id: str) -> None:
+    w_urn = workspace_urn(tenant_id, workspace_id)
+    admins = await authz.read_relationships(
+        resource_type="workspace", resource_urn=w_urn, relation="admin",
     )
-    return await get_workspace(pool, workspace_id)
-
-
-async def insert_principal(
-    pool: asyncpg.Pool,
-    *,
-    tenant_id: str,
-    type: str,
-    local_name: str,
-    display_name: str,
-    country: Optional[str] = None,
-    on_behalf_of: Optional[str] = None,
-    client_secret: Optional[str] = None,
-    oidc_sub: Optional[str] = None,
-    external_id: Optional[str] = None,
-) -> dict:
-    type_segment = {"service_account": "service-account", "service-account": "service-account"}.get(type, type)
-    urn = build_urn(tenant_id, "global", type_segment, local_name)
-    secret = client_secret if client_secret is not None else secrets.token_urlsafe(32)
-    db_type = "service_account" if type in ("service_account", "service-account") else type
-    await pool.execute(
-        """
-        INSERT INTO principal (urn, type, tenant_id, display_name, on_behalf_of, country, client_secret, client_secret_hash, status, oidc_sub, external_id)
-        VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, 'active', $8, $9)
-        """,
-        urn,
-        db_type,
-        tenant_id,
-        display_name,
-        on_behalf_of,
-        country,
-        hash_client_secret(secret),
-        oidc_sub,
-        external_id,
-    )
-    row = await pool.fetchrow("SELECT * FROM principal WHERE urn = $1", urn)
-    result = dict(row)
-    result["client_secret"] = secret
-    return result
-
-
-async def set_principal_status(pool: asyncpg.Pool, urn: str, status: str) -> Optional[dict]:
-    await pool.execute("UPDATE principal SET status = $2 WHERE urn = $1", urn, status)
-    row = await pool.fetchrow("SELECT * FROM principal WHERE urn = $1", urn)
-    return dict(row) if row else None
-
+    for rel in admins:
+        subject = rel.get("subject") or {}
+        obj = subject.get("object") or {}
+        if obj.get("objectType") != "principal":
+            continue
+        object_id = obj.get("objectId") or ""
+        if not object_id:
+            continue
+        subject_urn = urn_from_spicedb_object_id(object_id)
+        # A group admin stays a userset. Removing a member drops tenant
+        # approve immediately. A direct workspace admin is copied once:
+        # tenant admin is then its own right, not the first workspace.
+        optional = subject.get("optionalRelation")
+        if optional not in (None, "member"):
+            continue
+        await authz.write_relationship(
+            resource_type="tenant",
+            resource_urn=t_urn,
+            relation="admin",
+            subject_urn=subject_urn,
+            optional_subject_relation=optional,
+        )
+        emit_audit(
+            category="identity",
+            action="identity.permission.granted",
+            outcome="success",
+            tenant_id=tenant_id,
+            actor_urn="system:bootstrap",
+            actor_type="service_account",
+            resource_type="tenant",
+            resource_urn=t_urn,
+            permission="admin",
+            reason="backfill tenant admin from the first workspace",
+            extra={"subjectUrn": subject_urn, "subjectRelation": optional},
+        )
