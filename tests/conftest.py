@@ -229,6 +229,47 @@ def pytest_runtest_setup(item) -> None:
         sys.modules.update(snapshot)
 
 
+_DB_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "holon12345")
+_ACTION_FIXTURE_PROPERTIES = ["account_closed", "account_closed_reason"]
+
+
+async def _reopen_fixture_customers() -> None:
+    import asyncpg
+
+    source = await asyncpg.connect(f"postgresql://holon:{_DB_PASSWORD}@localhost:5432/source_erp")
+    try:
+        await source.execute("UPDATE customers SET account_closed = false WHERE account_closed")
+    finally:
+        await source.close()
+    knowledge = await asyncpg.connect(f"postgresql://holon:{_DB_PASSWORD}@localhost:5432/holon_knowledge")
+    try:
+        async with knowledge.transaction():
+            await knowledge.execute(
+                "DELETE FROM object_instance_edit WHERE tenant_id = $1 AND object_type = 'Customer' "
+                "AND property_name = ANY($2::text[])",
+                TENANT_ID, _ACTION_FIXTURE_PROPERTIES,
+            )
+            await knowledge.execute(
+                "UPDATE object_instance SET data = jsonb_set(data, '{account_closed}', 'false') "
+                "WHERE tenant_id = $1 AND object_type = 'Customer' AND data->'account_closed' = 'true'::jsonb",
+                TENANT_ID,
+            )
+    finally:
+        await knowledge.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def reopen_fixture_customers(request) -> None:
+    """closeAccount tests close fixed seed customers for good, in Knowledge
+    and in the source ERP. Reopen them first, so the suite also passes on a
+    stack it has already run against."""
+    if not any("integration" in item.path.parts for item in request.session.items):
+        return
+    import asyncio
+
+    asyncio.run(_reopen_fixture_customers())
+
+
 @pytest.fixture(scope="session")
 def jdoe_token() -> str:
     return _token_for(f"hl:{TENANT_ID}:global:user:jdoe")

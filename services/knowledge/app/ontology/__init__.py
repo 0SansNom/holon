@@ -1,24 +1,20 @@
-"""Conceptual ontology — self-serve ObjectTypes and RelationTypes.
+"""The ontology: definitions, their governance and their history.
 
-Split into this package, one submodule per sub-domain (`urns`,
-`object_types`, `interfaces`, `markings`, `publishing`, `branching`,
-`relation_types`, `authz_seed`). This `__init__.py` re-exports the entire
-public surface so every `ontology.X(...)`-style call (module-qualified,
-not `from .ontology import X`) elsewhere in this service works
-byte-for-byte regardless of which submodule actually defines it.
+Every definition write goes through `governance.governed`: one tenant lock,
+one transaction on the lock's connection, and the new ontology version
+recorded in that same transaction. The live `object_type` row is written by
+publication (`publish_object_type_version`, which a branch merge also goes
+through), by restoring an ontology version, and by the classification
+sync after ingest; nothing else changes it.
 
-**Ontology lifecycle** (versioning/publication) governs every change:
-`propose_object_type_version` creates a `draft` in `object_type_version`
-(its own append-only history, one row per version);
-`publish_object_type_version` is the only thing that ever updates the
-live `object_type` row everything else reads (`resolver.py`/
-`serving_store.py`/`search.py`/every endpoint) — same draft-then-promote
-discipline as Application Builder's own versioning, and the same
-workspace-`approve` governance gate `create_relation_type` already uses.
+Refusals are typed (`errors`); routers translate them with
+`ontology_http.ontology_http_error`. Link names resolve in one place
+(`links`). This module lists what the rest of the service may call.
 """
 
 from __future__ import annotations
 
+from .properties import primary_key_column
 from .urns import (
     object_type_urn,
     relation_type_urn,
@@ -30,6 +26,8 @@ from .object_types import (
     create_object_type,
     delete_object_type,
     get_object_type,
+    get_object_type_by_name,
+    resolve_object_type_urn,
     get_object_type_by_dataset,
     get_object_type_version,
     get_property_classifications,
@@ -39,7 +37,7 @@ from .object_types import (
     upsert_property_classification,
     validate_ot_metadata,
 )
-from .lifecycle import VALID_LIFECYCLE_STATUSES
+from .lifecycle import VALID_LIFECYCLE_STATUSES, effective_lifecycle
 from .interfaces import (
     create_interface_type,
     delete_interface_type,
@@ -69,10 +67,12 @@ from .value_types import (
     deprecate_value_type,
     get_value_type,
     list_value_type_revisions,
+    get_value_type_revision,
     list_value_types,
     update_value_type,
     validate_value,
     value_type_urn,
+    value_type_usage,
 )
 from .shared_property_types import (
     create_shared_property_type,
@@ -98,14 +98,42 @@ from .typed_values import (
     validate_value_type_casts,
 )
 from .action_types import create_action_type, get_action_type, list_action_types
-from .publishing import propose_object_type_version, publish_object_type_version
-from .branching import create_branch, get_branch, list_branch_reviews, list_branches, review_branch, update_branch_draft
+from .links import find_relation_by_link_name, far_end_urn, walk_link_path
+from .publishing_validate_derived import link_aggregate_path
+from .governance import OntologyBusyError, ontology_write_lock, set_ontology_actor, set_ontology_workspace
+from .urns import local_name, tenant_of, workspace_of
+from .versions import (
+    OntologyVersionNotFound,
+    diff_ontology_versions,
+    get_ontology_version,
+    list_ontology_versions,
+    plan_restore,
+    reconcile_forever,
+    restore_ontology_version,
+)
+from .publishing import (
+    propose_object_type_version,
+    propose_property_rename,
+    publish_object_type_version,
+    rebase_object_type_version,
+)
+from .branching import (
+    create_branch,
+    get_branch,
+    list_branch_reviews,
+    list_branches,
+    rebase_branch,
+    review_branch,
+    update_branch_draft,
+)
 from .relation_types import (
     VALID_CARDINALITIES,
     VALID_STORAGE_KINDS,
     create_relation_type,
     delete_relation_type,
     get_relation_type,
+    get_relation_type_by_name,
+    resolve_relation_type_urn,
     list_join_dataset_relation_types,
     list_relation_types,
     list_relation_types_for_join_dataset,
@@ -121,6 +149,7 @@ from .object_type_groups import (
 from .object_sets import (
     create_object_set,
     get_object_set,
+    get_object_set_by_name,
     list_object_sets,
     matches_predicates,
     object_set_urn,
@@ -138,6 +167,7 @@ from .resource_branching import (
 )
 
 __all__ = [
+    "primary_key_column",
     "INITIAL_CLASSIFICATION",
     "VALID_CARDINALITIES",
     "VALID_STORAGE_KINDS",
@@ -152,6 +182,8 @@ __all__ = [
     "delete_object_type",
     "get_object_type_by_dataset",
     "get_object_type",
+    "get_object_type_by_name",
+    "resolve_object_type_urn",
     "list_object_type_versions",
     "get_object_type_version",
     "create_interface_type",
@@ -200,10 +232,34 @@ __all__ = [
     "shared_property_type_urn",
     "update_shared_property_type",
     "create_action_type",
+    "find_relation_by_link_name",
+    "far_end_urn",
+    "walk_link_path",
+    "link_aggregate_path",
     "get_action_type",
     "list_action_types",
     "propose_object_type_version",
     "publish_object_type_version",
+    "rebase_object_type_version",
+    "propose_property_rename",
+    "OntologyVersionNotFound",
+    "diff_ontology_versions",
+    "get_ontology_version",
+    "list_ontology_versions",
+    "plan_restore",
+    "reconcile_forever",
+    "restore_ontology_version",
+    "OntologyBusyError",
+    "set_ontology_actor",
+    "set_ontology_workspace",
+    "ontology_write_lock",
+    "local_name",
+    "tenant_of",
+    "workspace_of",
+    "rebase_branch",
+    "effective_lifecycle",
+    "get_value_type_revision",
+    "value_type_usage",
     "get_branch",
     "list_branches",
     "create_branch",
@@ -213,6 +269,8 @@ __all__ = [
     "upsert_property_classification",
     "get_property_classifications",
     "get_relation_type",
+    "get_relation_type_by_name",
+    "resolve_relation_type_urn",
     "list_object_types",
     "list_relation_types",
     "list_join_dataset_relation_types",
@@ -227,6 +285,7 @@ __all__ = [
     "delete_object_type_group",
     "create_object_set",
     "get_object_set",
+    "get_object_set_by_name",
     "list_object_sets",
     "update_object_set",
     "object_set_urn",

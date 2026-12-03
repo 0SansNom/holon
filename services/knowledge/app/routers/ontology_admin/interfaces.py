@@ -14,6 +14,7 @@ from ... import ontology
 from ... import core
 from ...paging import interface_instance_key
 from ..objects.paging_deps import page_response, paging_query
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
 )
@@ -63,7 +64,7 @@ async def create_interface_type(request: InterfaceTypeRequest, principal: Princi
             parent_interfaces=request.parent_interfaces,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('InterfaceValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'InterfaceValidationFailed') from exc
 
 
 @router.get("/interfaces")
@@ -122,7 +123,7 @@ async def update_interface_type(
             parent_interfaces=request.parent_interfaces,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('InterfaceValidationFailed', str(exc)) from exc
+        raise ontology_http_error(exc, 'InterfaceValidationFailed') from exc
 
 
 @router.delete("/interfaces/{name}")
@@ -141,9 +142,7 @@ async def delete_interface_type(
             core.pool, tenant_id=principal.tenant_id, name=name,
         )
     except ValueError as exc:
-        detail = str(exc)
-        status = 404 if detail.startswith("unknown") else 400
-        raise HolonError.from_http(status, detail, error_name='InterfaceValidationFailed') from exc
+        raise ontology_http_error(exc, "InterfaceValidationFailed") from exc
     return deleted
 
 

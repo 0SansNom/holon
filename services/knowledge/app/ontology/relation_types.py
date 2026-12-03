@@ -6,8 +6,11 @@ from typing import Optional
 
 import asyncpg
 
+from .errors import AlreadyExists, InvalidDefinition, NotFound, StateConflict, UnknownReference
+from .events import emits
+from .governance import governed
 from .lifecycle import normalize_deprecation_metadata
-from .object_types import get_object_type
+from .object_types import get_object_type, resolve_object_type_urn
 from .relation_type_validate import (  # noqa: F401
     VALID_CARDINALITIES,
     VALID_STORAGE_KINDS,
@@ -18,15 +21,40 @@ from .relation_type_validate import (  # noqa: F401
     _row_to_dict,
     _validate_storage,
 )
-from .urns import object_type_urn, relation_type_urn
+from .urns import relation_type_urn, validate_definition_name
+
+
+# Endpoint statuses ride along so `effective_lifecycle_status` is computed
+# on every read instead of being cascaded into the stored status.
+_SELECT = """
+    SELECT rt.*,
+           s.lifecycle_status AS _source_status,
+           t.lifecycle_status AS _target_status,
+           m.lifecycle_status AS _mid_status
+    FROM relation_type rt
+    LEFT JOIN object_type s ON s.urn = rt.source_object_type_urn
+    LEFT JOIN object_type t ON t.urn = rt.target_object_type_urn
+    LEFT JOIN object_type m ON m.urn = rt.mid_object_type_urn
+"""
+
+
+async def resolve_relation_type_urn(pool, tenant_id: str, name: str) -> Optional[str]:
+    return await pool.fetchval(
+        "SELECT urn FROM relation_type WHERE tenant_id = $1 AND name = $2", tenant_id, name
+    )
+
+
+async def get_relation_type_by_name(pool, tenant_id: str, name: str) -> dict | None:
+    urn = await resolve_relation_type_urn(pool, tenant_id, name)
+    return await get_relation_type(pool, urn) if urn else None
 
 
 async def get_relation_type(pool: asyncpg.Pool, urn: str) -> dict | None:
-    row = await pool.fetchrow("SELECT * FROM relation_type WHERE urn = $1", urn)
+    row = await pool.fetchrow(f"{_SELECT} WHERE rt.urn = $1", urn)
     return _row_to_dict(row) if row else None
 
 async def list_relation_types(pool: asyncpg.Pool, tenant_id: str) -> list[dict]:
-    rows = await pool.fetch("SELECT * FROM relation_type WHERE tenant_id = $1 ORDER BY name", tenant_id)
+    rows = await pool.fetch(f"{_SELECT} WHERE rt.tenant_id = $1 ORDER BY rt.name", tenant_id)
     return [_row_to_dict(row) for row in rows]
 
 async def list_relation_types_for_join_dataset(
@@ -34,11 +62,7 @@ async def list_relation_types_for_join_dataset(
 ) -> list[dict]:
     """RelationTypes whose M:N bridge is this dataset — used at catalog ingest."""
     rows = await pool.fetch(
-        """
-        SELECT * FROM relation_type
-        WHERE tenant_id = $1 AND join_dataset_urn = $2
-        ORDER BY name
-        """,
+        f"{_SELECT} WHERE rt.tenant_id = $1 AND rt.join_dataset_urn = $2 ORDER BY rt.name",
         tenant_id,
         join_dataset_urn,
     )
@@ -47,14 +71,63 @@ async def list_relation_types_for_join_dataset(
 async def list_join_dataset_relation_types(pool: asyncpg.Pool) -> list[dict]:
     """Every join_dataset RelationType — used to backfill `relation_link` after migrate."""
     rows = await pool.fetch(
-        """
-        SELECT * FROM relation_type
-        WHERE storage_kind = 'join_dataset'
-        ORDER BY tenant_id, name
-        """
+        f"{_SELECT} WHERE rt.storage_kind = 'join_dataset' ORDER BY rt.tenant_id, rt.name"
     )
     return [_row_to_dict(row) for row in rows]
 
+def _require_property(object_type: dict, prop: Optional[str], *, role: str) -> None:
+    if prop and prop not in (object_type.get("property_mapping") or {}):
+        raise InvalidDefinition(
+            f"{role} {prop!r} is not a property of ObjectType {object_type['name']!r} "
+            f"(known: {sorted(object_type.get('property_mapping') or {})})"
+        )
+
+
+def _validate_endpoint_properties(
+    *,
+    storage_kind: str,
+    source: dict,
+    source_property: Optional[str],
+    mid: Optional[dict],
+    mid_source_property: Optional[str],
+    mid_target_property: Optional[str],
+) -> None:
+    if storage_kind == "foreign_key":
+        _require_property(source, source_property, role="source_property")
+    elif storage_kind == "object_backed" and mid is not None:
+        _require_property(mid, mid_source_property, role="mid_source_property")
+        _require_property(mid, mid_target_property, role="mid_target_property")
+
+
+async def _has_links(pool: asyncpg.Pool, tenant_id: str, urn: str) -> bool:
+    return bool(await pool.fetchval(
+        """
+        SELECT EXISTS (SELECT 1 FROM relation_link WHERE tenant_id = $1 AND relation_urn = $2)
+            OR EXISTS (SELECT 1 FROM relation_link_overlay WHERE tenant_id = $1 AND relation_urn = $2)
+        """,
+        tenant_id, urn,
+    ))
+
+
+async def _binding_object_types(pool: asyncpg.Pool, tenant_id: str, relation_name: str) -> list[str]:
+    """ObjectTypes whose interface link bindings point at this relation."""
+    from .object_types import list_object_types
+
+    names = []
+    for ot in await list_object_types(pool, tenant_id):
+        for bindings in (ot.get("link_constraint_bindings") or {}).values():
+            if isinstance(bindings, dict) and relation_name in bindings.values():
+                names.append(ot["name"])
+                break
+    return names
+
+
+async def _previous_relation(arguments: dict) -> Optional[dict]:
+    return await get_relation_type_by_name(arguments["pool"], arguments["tenant_id"], arguments["name"])
+
+
+@governed
+@emits("relation_types", "created")
 async def create_relation_type(
     pool: asyncpg.Pool,
     *,
@@ -89,9 +162,9 @@ async def create_relation_type(
     replacement_urn: Optional[str] = None,
 ) -> dict:
     if cardinality not in VALID_CARDINALITIES:
-        raise ValueError(f"invalid cardinality: {cardinality!r} (must be one of {sorted(VALID_CARDINALITIES)})")
+        raise InvalidDefinition(f"invalid cardinality: {cardinality!r} (must be one of {sorted(VALID_CARDINALITIES)})")
     if not target_property:
-        raise ValueError("target_property is required — the reverse-direction accessor name")
+        raise InvalidDefinition("target_property is required — the reverse-direction accessor name")
     dep = normalize_deprecation_metadata(
         lifecycle_status,
         deprecation_reason=deprecation_reason,
@@ -99,19 +172,26 @@ async def create_relation_type(
         replacement_urn=replacement_urn,
     )
 
-    source_urn = object_type_urn(tenant_id, workspace_id, source_object_type)
-    if await get_object_type(pool, source_urn) is None:
-        raise ValueError(f"source_object_type does not exist: {source_object_type}")
+    validate_definition_name(name, kind="RelationType")
+    if await resolve_relation_type_urn(pool, tenant_id, name) is not None:
+        raise AlreadyExists(f"a RelationType named {name!r} already exists")
 
-    target_urn = object_type_urn(tenant_id, workspace_id, target_object_type)
-    if await get_object_type(pool, target_urn) is None:
-        raise ValueError(f"target_object_type does not exist: {target_object_type}")
+    source_urn = await resolve_object_type_urn(pool, tenant_id, source_object_type)
+    source_ot = await get_object_type(pool, source_urn) if source_urn else None
+    if source_ot is None:
+        raise UnknownReference(f"source_object_type does not exist: {source_object_type}")
+
+    target_urn = await resolve_object_type_urn(pool, tenant_id, target_object_type)
+    if target_urn is None:
+        raise UnknownReference(f"target_object_type does not exist: {target_object_type}")
 
     mid_urn = None
+    mid_ot = None
     if mid_object_type:
-        mid_urn = object_type_urn(tenant_id, workspace_id, mid_object_type)
-        if await get_object_type(pool, mid_urn) is None:
-            raise ValueError(f"mid_object_type does not exist: {mid_object_type}")
+        mid_urn = await resolve_object_type_urn(pool, tenant_id, mid_object_type)
+        mid_ot = await get_object_type(pool, mid_urn) if mid_urn else None
+        if mid_ot is None:
+            raise UnknownReference(f"mid_object_type does not exist: {mid_object_type}")
 
     _validate_storage(
         storage_kind=storage_kind,
@@ -121,6 +201,15 @@ async def create_relation_type(
         join_source_column=join_source_column,
         join_target_column=join_target_column,
         mid_object_type_urn=mid_urn,
+        mid_source_property=mid_source_property,
+        mid_target_property=mid_target_property,
+    )
+
+    _validate_endpoint_properties(
+        storage_kind=storage_kind,
+        source=source_ot,
+        source_property=source_property,
+        mid=mid_ot,
         mid_source_property=mid_source_property,
         mid_target_property=mid_target_property,
     )
@@ -198,6 +287,8 @@ async def create_relation_type(
     )
     return await get_relation_type(pool, urn)
 
+@governed
+@emits("relation_types", "updated", previous=_previous_relation)
 async def update_relation_type(
     pool: asyncpg.Pool,
     *,
@@ -230,12 +321,14 @@ async def update_relation_type(
     replacement_urn: Optional[str] = None,
 ) -> dict:
     """Partial update. Source/target ObjectType and `source_property` are
-    structural identity and are not accepted here.
+    structural identity and are not accepted here. Storage wiring can only
+    change while no link rows exist, and a cardinality change must keep
+    every interface binding on this relation satisfied.
     """
-    urn = relation_type_urn(tenant_id, workspace_id, name)
-    current = await get_relation_type(pool, urn)
+    urn = await resolve_relation_type_urn(pool, tenant_id, name)
+    current = await get_relation_type(pool, urn) if urn else None
     if current is None:
-        raise ValueError(f"unknown RelationType: {name!r}")
+        raise NotFound(f"unknown RelationType: {name!r}")
 
     new_target_property = current["target_property"] if target_property is None else target_property
     new_cardinality = current["cardinality"] if cardinality is None else cardinality
@@ -249,14 +342,15 @@ async def update_relation_type(
     new_mid_tgt = current.get("mid_target_property") if mid_target_property is None else mid_target_property
     new_mid_urn = current.get("mid_object_type_urn")
     if mid_object_type is not None:
-        new_mid_urn = object_type_urn(tenant_id, workspace_id, mid_object_type)
-        if await get_object_type(pool, new_mid_urn) is None:
-            raise ValueError(f"mid_object_type does not exist: {mid_object_type}")
+        new_mid_urn = await resolve_object_type_urn(pool, tenant_id, mid_object_type)
+        if new_mid_urn is None:
+            raise UnknownReference(f"mid_object_type does not exist: {mid_object_type}")
+    new_mid_ot = await get_object_type(pool, new_mid_urn) if new_mid_urn else None
 
     if not new_target_property:
-        raise ValueError("target_property is required — the reverse-direction accessor name")
+        raise InvalidDefinition("target_property is required — the reverse-direction accessor name")
     if new_cardinality not in VALID_CARDINALITIES:
-        raise ValueError(f"invalid cardinality: {new_cardinality!r} (must be one of {sorted(VALID_CARDINALITIES)})")
+        raise InvalidDefinition(f"invalid cardinality: {new_cardinality!r} (must be one of {sorted(VALID_CARDINALITIES)})")
 
     _validate_storage(
         storage_kind=new_storage,
@@ -269,6 +363,37 @@ async def update_relation_type(
         mid_source_property=new_mid_src,
         mid_target_property=new_mid_tgt,
     )
+    if new_storage == "object_backed":
+        _validate_endpoint_properties(
+            storage_kind=new_storage,
+            source={},
+            source_property=None,
+            mid=new_mid_ot,
+            mid_source_property=new_mid_src,
+            mid_target_property=new_mid_tgt,
+        )
+
+    wiring_changed = (
+        new_storage != (current.get("storage_kind") or "foreign_key")
+        or new_join_urn != current.get("join_dataset_urn")
+        or new_join_src != current.get("join_source_column")
+        or new_join_tgt != current.get("join_target_column")
+        or new_mid_urn != current.get("mid_object_type_urn")
+        or new_mid_src != current.get("mid_source_property")
+        or new_mid_tgt != current.get("mid_target_property")
+    )
+    if wiring_changed and await _has_links(pool, tenant_id, urn):
+        raise StateConflict(
+            f"cannot change the storage of RelationType {name!r} while it has links — "
+            f"existing link rows were written for the current storage"
+        )
+    if new_cardinality != current["cardinality"]:
+        from .publishing_validate_implements import revalidate_relation_bindings
+
+        await revalidate_relation_bindings(
+            pool, tenant_id=tenant_id, relation_name=name,
+            relation_override={**current, "cardinality": new_cardinality},
+        )
 
     src_disp, src_plural, src_api, src_vis = _normalize_side_metadata(
         display_name=current.get("source_display_name") or "" if source_display_name is None else source_display_name,
@@ -369,20 +494,21 @@ async def update_relation_type(
     )
     return await get_relation_type(pool, urn)
 
-async def delete_relation_type(
-    pool: asyncpg.Pool,
-    *,
-    tenant_id: str,
-    workspace_id: str,
-    name: str,
-) -> None:
-    urn = relation_type_urn(tenant_id, workspace_id, name)
-    current = await get_relation_type(pool, urn)
+@governed
+@emits("relation_types", "deleted", previous=_previous_relation)
+async def delete_relation_type(pool: asyncpg.Pool, *, tenant_id: str, workspace_id: str, name: str) -> None:
+    urn = await resolve_relation_type_urn(pool, tenant_id, name)
+    current = await get_relation_type(pool, urn) if urn else None
     if current is None:
-        raise ValueError(f"unknown RelationType: {name!r}")
+        raise NotFound(f"unknown RelationType: {name!r}")
     if (current.get("lifecycle_status") or "experimental") == "active":
-        raise ValueError(
+        raise StateConflict(
             "cannot delete an active RelationType — set lifecycle_status to deprecated (or experimental) first"
+        )
+    binders = await _binding_object_types(pool, tenant_id, name)
+    if binders:
+        raise StateConflict(
+            f"cannot delete RelationType {name!r}: interface link bindings on {binders} still use it"
         )
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
@@ -401,52 +527,3 @@ async def delete_relation_type(
             urn,
         )
         await conn.execute("DELETE FROM relation_type WHERE urn = $1", urn)
-
-async def cascade_lifecycle_from_object_type(
-    conn: asyncpg.Connection,
-    *,
-    object_type_urn: str,
-    lifecycle_status: str,
-) -> int:
-    """Cascade lifecycle status updates from ObjectType to linked RelationTypes."""
-    if lifecycle_status not in ("experimental", "deprecated", "example"):
-        return 0
-    if lifecycle_status in ("experimental", "example"):
-        result = await conn.execute(
-            """
-            UPDATE relation_type SET
-                lifecycle_status = $2,
-                deprecation_reason = NULL,
-                deprecation_deadline = NULL,
-                replacement_urn = NULL
-            WHERE (source_object_type_urn = $1 OR target_object_type_urn = $1
-                   OR mid_object_type_urn = $1)
-              AND lifecycle_status NOT IN ('experimental', 'deprecated', 'example')
-            """,
-            object_type_urn,
-            lifecycle_status,
-        )
-    else:
-        result = await conn.execute(
-            """
-            UPDATE relation_type SET
-                lifecycle_status = 'deprecated',
-                deprecation_reason = COALESCE(
-                    NULLIF(deprecation_reason, ''),
-                    'Cascaded from linked ObjectType deprecation'
-                ),
-                deprecation_deadline = COALESCE(
-                    deprecation_deadline,
-                    (CURRENT_DATE + INTERVAL '90 days')::date
-                )
-            WHERE (source_object_type_urn = $1 OR target_object_type_urn = $1
-                   OR mid_object_type_urn = $1)
-              AND lifecycle_status <> 'deprecated'
-            """,
-            object_type_urn,
-        )
-    try:
-        return int(str(result).split()[-1])
-    except (ValueError, IndexError):
-        return 0
-

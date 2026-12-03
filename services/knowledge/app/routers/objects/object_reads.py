@@ -21,11 +21,11 @@ from pydantic import BaseModel
 
 from holon_common import HolonError, Principal, build_urn
 
-from ... import export_format_registry, ontology
+from ... import export_format_registry, ontology, plugin_sandbox
 from ... import core
 from ...actions import list_instance_timeline
 from ...actions.declarative import _write_instance_edits
-from .generic import _merge_declarative_edits
+from ...serving_store import instance_key
 from .paging_deps import page_response, paging_query
 from ...paging import MAX_WALK_ITEMS
 
@@ -36,7 +36,7 @@ DEFAULT_HOPS = 2
 MAX_NODES = 200
 
 
-async def _require_handle(object_type: str, tenant_id: str = core.TENANT_ID) -> dict:
+async def _require_handle(object_type: str, tenant_id: str) -> dict:
     handle = await core._type_handle(object_type, tenant_id)
     if handle is None:
         raise HolonError.internal('ObjectTypeNotCatalogued', f"ObjectType {object_type} is not catalogued")
@@ -69,11 +69,16 @@ async def export_objects(
     if format == "json":
         return JSONResponse(content=jsonable_encoder(rows))
 
-    found = await export_format_registry.find_active_format(core.pool, format)
+    found = await export_format_registry.find_active_format(core.pool, principal.tenant_id, format)
     if found is None:
         raise HolonError.invalid_argument('UnknownExportFormat', f"unknown export format {format!r}", format=format)
-    plugin, content_type = found
-    body = plugin.serialize(jsonable_encoder(rows))
+    entry_point, content_type = found
+    try:
+        body = await plugin_sandbox.serialize(entry_point, jsonable_encoder(rows), tenant_id=principal.tenant_id)
+    except TimeoutError as exc:
+        raise HolonError.unavailable("ExportTimeout", str(exc)) from exc
+    except plugin_sandbox.PluginError as exc:
+        raise HolonError.unavailable("ExportFailed", str(exc)) from exc
     return Response(content=body, media_type=content_type)
 
 
@@ -150,7 +155,7 @@ async def _traverse_neighborhood(
                     if len(nodes) >= MAX_NODES:
                         truncated = True
                         break
-                    neighbor_id = neighbor_row["id"]
+                    neighbor_id = instance_key(neighbor_row)
                     n_id = node_id(neighbor_type, neighbor_id)
                     edges.append({
                         "id": f"e{len(edges)}",
@@ -182,7 +187,7 @@ async def get_object_graph(
     service already applies to bad-but-not-malicious input.
     """
     hops = max(1, min(hops, MAX_HOPS))
-    handle = await core._type_handle(object_type)
+    handle = await core._type_handle(object_type, principal.tenant_id)
     if handle is None:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
@@ -194,7 +199,7 @@ async def get_object_graph(
     if root_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
-    return await _traverse_neighborhood(object_type, root_row["id"], root_row, hops, principal)
+    return await _traverse_neighborhood(object_type, instance_key(root_row), root_row, hops, principal)
 
 
 async def _read_object_link(
@@ -207,7 +212,7 @@ async def _read_object_link(
     cursor: Optional[str],
 ) -> dict:
     """Shared link read used by the GET route and post-mutation refresh."""
-    handle = await core._type_handle(object_type)
+    handle = await core._type_handle(object_type, principal.tenant_id)
     if handle is None:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
@@ -219,20 +224,12 @@ async def _read_object_link(
     if current_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
-    # Overlay FK edits (link write/unlink) onto the row before traversal so
-    # a freshly-written link is visible on the next GET without Iceberg sync.
-    current_row = (await _merge_declarative_edits([current_row], object_type, principal.tenant_id))[0]
-
     relation_types = await ontology.list_relation_types(core.pool, principal.tenant_id)
-    matched = core._find_relation_by_link_name(relation_types, object_type, link_name)
+    matched = ontology.find_relation_by_link_name(relation_types, object_type, link_name)
     if matched is None:
         raise HolonError.not_found('LinkNotFound', f"unknown link {link_name!r} on {object_type!r}", link_name=link_name, object_type=object_type)
 
-    instance_pk = current_row.get("id")
-    ot_def = await ontology.get_object_type(core.pool, handle["urn"])
-    if ot_def and ot_def.get("primary_key"):
-        pk = ot_def["primary_key"]
-        instance_pk = current_row.get(pk, current_row.get(ot_def["property_mapping"].get(pk, "id"), instance_pk))
+    instance_pk = instance_key(current_row)
 
     result = await core._resolve_relation_neighbors(
         matched, object_type, instance_pk, current_row, principal,
@@ -249,9 +246,7 @@ async def _read_object_link(
             "pageSize": page_size,
         }
     neighbor_type, neighbor_rows, direction = result
-    neighbor_ot = await ontology.get_object_type(
-        core.pool, ontology.object_type_urn(principal.tenant_id, core.WORKSPACE_ID, neighbor_type)
-    )
+    neighbor_ot = await ontology.get_object_type_by_name(core.pool, principal.tenant_id, neighbor_type)
     items = []
     link_objects = []
     for row in neighbor_rows:
@@ -290,7 +285,7 @@ async def get_object_link(
     """The named single-link accessor — `customer.orders`/
     `order.customer` access pattern, distinct from `get_object_graph`'s
     N-hop visualization: exactly one RelationType's related instance(s),
-    addressed by name instead of walked (`core._find_relation_by_link_name`
+    addressed by name instead of walked (`ontology.find_relation_by_link_name`
     resolves `link_name`). Works for any ObjectType via `core._type_handle`,
     same as the graph endpoint above.
     """
@@ -321,7 +316,7 @@ async def _mutate_link(
     """
     from ... import link_overlays
 
-    handle = await core._type_handle(object_type)
+    handle = await core._type_handle(object_type, principal.tenant_id)
     if handle is None:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "write")
@@ -334,7 +329,7 @@ async def _mutate_link(
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
     relation_types = await ontology.list_relation_types(core.pool, principal.tenant_id)
-    matched = core._find_relation_by_link_name(relation_types, object_type, link_name)
+    matched = ontology.find_relation_by_link_name(relation_types, object_type, link_name)
     if matched is None:
         raise HolonError.not_found('LinkNotFound', f"unknown link {link_name!r} on {object_type!r}", link_name=link_name, object_type=object_type)
 
@@ -343,7 +338,8 @@ async def _mutate_link(
     target_name = matched["target_object_type_urn"].rsplit(":", 1)[-1]
     at = datetime.now(timezone.utc)
     action_urn = build_urn(
-        principal.tenant_id, core.WORKSPACE_ID, "action", f"{'unlink' if unlink else 'link'}.{matched['name']}"
+        principal.tenant_id, ontology.workspace_of(handle["urn"]), "action",
+        f"{'unlink' if unlink else 'link'}.{matched['name']}",
     )
 
     if storage == "foreign_key":
@@ -476,7 +472,7 @@ async def get_object_timeline(
     ObjectType via `core._type_handle`, same as the graph/links endpoints
     above.
     """
-    handle = await core._type_handle(object_type)
+    handle = await core._type_handle(object_type, principal.tenant_id)
     if handle is None:
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
@@ -488,5 +484,7 @@ async def get_object_timeline(
     if current_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
 
-    instance_urn = build_urn(principal.tenant_id, core.WORKSPACE_ID, "instance", f"{object_type}/{instance_id}")
+    instance_urn = build_urn(
+        principal.tenant_id, ontology.workspace_of(handle["urn"]), "instance", f"{object_type}/{instance_id}"
+    )
     return await list_instance_timeline(core.pool, principal.tenant_id, instance_urn)

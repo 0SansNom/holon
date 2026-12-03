@@ -20,6 +20,157 @@ logger = logging.getLogger("knowledge.catalog")
 _INDEX_METADATA_KEYS = frozenset({"materializedAt", "sourceLagSeconds", "degraded", "_maskedFields", "asOf"})
 _REINDEX_PAGE = 500
 
+async def _index_serving_rows(
+    pool: asyncpg.Pool,
+    batch: list[dict],
+    *,
+    object_type: dict,
+    object_type_name: str,
+    object_type_urn: str,
+    tenant_id: str,
+    shared_by_name: dict,
+    classifications: dict,
+    opensearch_url: str,
+    opensearch_password: str,
+    generation: int,
+    indexed_at: float,
+) -> tuple[list[str], int]:
+    """Index serving-store rows as reads see them (pending Action edits laid
+    over). Returns the ids written and how many failed Value Type checks."""
+    property_mapping = object_type["property_mapping"]
+    property_types = object_type.get("property_types") or {}
+    edits = await serving_store.load_edits(
+        pool, object_type_name, tenant_id, [serving_store.instance_key(row) for row in batch]
+    )
+    rows = [
+        serving_store.overlay_edits(
+            {k: v for k, v in row.items() if k not in _INDEX_METADATA_KEYS},
+            edits.get(serving_store.instance_key(row), {}),
+            property_mapping,
+        )
+        for row in batch
+    ]
+    index_rows, skipped = rows, 0
+    if property_types:
+        index_rows, invalid = await ontology.partition_rows_by_property_types(
+            pool,
+            tenant_id,
+            property_mapping=property_mapping,
+            property_types=property_types,
+            rows=rows,
+        )
+        skipped = len(invalid)
+    if not index_rows:
+        return [], skipped
+    ids = [serving_store.instance_key(row) for row in index_rows]
+    instance_markings = await ontology.get_instance_markings_bulk(
+        pool, object_type_urn=object_type_urn, tenant_id=tenant_id, instance_ids=ids,
+    )
+    marking_groups = await search.marking_groups_by_instance(pool, tenant_id, instance_markings)
+    await search.index_rows(
+        opensearch_url,
+        opensearch_password,
+        object_type_name=object_type_name,
+        tenant_id=tenant_id,
+        classification=object_type["classification"],
+        property_mapping=property_mapping,
+        rows=index_rows,
+        property_types=property_types,
+        shared_property_types=shared_by_name,
+        property_classifications=classifications,
+        instance_markings=instance_markings,
+        instance_marking_groups=marking_groups,
+        index_generation=generation,
+        indexed_at=indexed_at,
+    )
+    return ids, skipped
+
+
+async def reindex_instances(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    object_type_name: str,
+    instance_ids: list[str],
+    opensearch_url: str,
+    opensearch_password: str,
+) -> None:
+    """Rewrite the search documents of a few instances after a change that
+    is not a sync — an Action edit, a link write, a deletion, a marking.
+    An instance that no longer reads (deleted, invalid) loses its document."""
+    object_type = await ontology.get_object_type_by_name(pool, tenant_id, object_type_name)
+    written: list[str] = []
+    if object_type is not None:
+        rows = await serving_store.get_instances(pool, object_type_name, tenant_id, instance_ids)
+        shared_rows = await ontology.list_shared_property_types(pool, tenant_id)
+        written, _skipped = await _index_serving_rows(
+            pool,
+            rows,
+            object_type=object_type,
+            object_type_name=object_type_name,
+            object_type_urn=object_type["urn"],
+            tenant_id=tenant_id,
+            shared_by_name={row["api_name"]: row for row in shared_rows},
+            classifications=await ontology.get_property_classifications(pool, object_type["urn"]),
+            opensearch_url=opensearch_url,
+            opensearch_password=opensearch_password,
+            generation=time.time_ns(),
+            indexed_at=time.time(),
+        )
+    gone = [i for i in instance_ids if i not in set(written)]
+    if gone:
+        await search.delete_instance_documents(
+            opensearch_url, opensearch_password, object_type_name=object_type_name, tenant_id=tenant_id, instance_ids=gone,
+        )
+
+
+_QUEUE_BATCH = 200
+
+
+async def drain_instance_reindex_queue(pool: asyncpg.Pool, opensearch_url: str, opensearch_password: str) -> int:
+    """Reindexes queued instances (see migration 0020's triggers). A row
+    re-queued while it was being indexed stays queued for the next pass."""
+    async with pool.acquire() as conn, conn.transaction():
+        claimed = await conn.fetch(
+            """
+            SELECT tenant_id, object_type, instance_id, queued_at FROM search_reindex_queue
+            ORDER BY queued_at LIMIT $1 FOR UPDATE SKIP LOCKED
+            """,
+            _QUEUE_BATCH,
+        )
+        groups: dict[tuple[str, str], list[str]] = {}
+        for row in claimed:
+            groups.setdefault((row["tenant_id"], row["object_type"]), []).append(row["instance_id"])
+        for (tenant_id, object_type_name), ids in groups.items():
+            await reindex_instances(
+                pool,
+                tenant_id=tenant_id,
+                object_type_name=object_type_name,
+                instance_ids=ids,
+                opensearch_url=opensearch_url,
+                opensearch_password=opensearch_password,
+            )
+        for row in claimed:
+            await conn.execute(
+                "DELETE FROM search_reindex_queue WHERE tenant_id = $1 AND object_type = $2 "
+                "AND instance_id = $3 AND queued_at <= $4",
+                row["tenant_id"], row["object_type"], row["instance_id"], row["queued_at"],
+            )
+    return len(claimed)
+
+
+async def drain_instance_reindex_queue_forever(
+    pool: asyncpg.Pool, opensearch_url: str, opensearch_password: str, poll_interval: float = 1.0
+) -> None:
+    while True:
+        try:
+            while await drain_instance_reindex_queue(pool, opensearch_url, opensearch_password):
+                pass
+        except Exception:
+            logger.exception("instance search reindex failed, retrying in %ss", poll_interval)
+        await asyncio.sleep(poll_interval)
+
+
 async def reindex_object_type_search(
     pool: asyncpg.Pool,
     *,
@@ -47,8 +198,6 @@ async def reindex_object_type_search(
     if object_type is None:
         raise ValueError(f"unknown ObjectType: {object_type_name!r}")
 
-    property_mapping = object_type["property_mapping"]
-    property_types = object_type.get("property_types") or {}
     shared_rows = await ontology.list_shared_property_types(pool, tenant_id)
     shared_by_name = {row["api_name"]: row for row in shared_rows}
     classifications = await ontology.get_property_classifications(pool, object_type_urn)
@@ -64,44 +213,25 @@ async def reindex_object_type_search(
         if not batch:
             break
         total += len(batch)
-        rows = [{k: v for k, v in row.items() if k not in _INDEX_METADATA_KEYS} for row in batch]
-        index_rows = rows
-        if property_types:
-            index_rows, invalid = await ontology.partition_rows_by_property_types(
-                pool,
-                tenant_id,
-                property_mapping=property_mapping,
-                property_types=property_types,
-                rows=rows,
-            )
-            skipped += len(invalid)
-        if index_rows:
-            instance_markings = await ontology.get_instance_markings_bulk(
-                pool,
-                object_type_urn=object_type_urn,
-                tenant_id=tenant_id,
-                instance_ids=[str(row["id"]) for row in index_rows],
-            )
-            await search.index_rows(
-                opensearch_url,
-                opensearch_password,
-                object_type_name=object_type_name,
-                tenant_id=tenant_id,
-                classification=object_type["classification"],
-                property_mapping=property_mapping,
-                rows=index_rows,
-                property_types=property_types,
-                shared_property_types=shared_by_name,
-                property_classifications=classifications,
-                instance_markings=instance_markings,
-                index_generation=generation,
-                indexed_at=started,
-            )
-            indexed += len(index_rows)
-        last_id = batch[-1].get("id")
-        if last_id is None or len(batch) < _REINDEX_PAGE:
+        batch_indexed, batch_skipped = await _index_serving_rows(
+            pool,
+            batch,
+            object_type=object_type,
+            object_type_name=object_type_name,
+            object_type_urn=object_type_urn,
+            tenant_id=tenant_id,
+            shared_by_name=shared_by_name,
+            classifications=classifications,
+            opensearch_url=opensearch_url,
+            opensearch_password=opensearch_password,
+            generation=generation,
+            indexed_at=started,
+        )
+        indexed += len(batch_indexed)
+        skipped += batch_skipped
+        if len(batch) < _REINDEX_PAGE:
             break
-        after_id = str(last_id)
+        after_id = serving_store.instance_key(batch[-1])
 
     _record_skipped_invalid(tenant_id, object_type_urn, object_type_name, skipped)
     if purge_missing:

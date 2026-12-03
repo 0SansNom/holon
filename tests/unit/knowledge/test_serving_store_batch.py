@@ -16,7 +16,7 @@ from app.serving_store import MATERIALIZE_BATCH_SIZE, _materialize_records  # no
 
 
 def test_materialize_records_json_and_string_ids() -> None:
-    rows = [{"id": 1, "name": "a"}, {"id": "2", "name": "b"}]
+    rows = [{"__primaryKey": 1, "name": "a"}, {"__primaryKey": "2", "name": "b"}]
     records = _materialize_records(
         object_type="Customer", tenant_id="acme", snapshot_id=99, rows=rows
     )
@@ -37,7 +37,7 @@ def test_materialize_records_logs_collapsed_duplicates(caplog) -> None:
     import logging
 
     caplog.set_level(logging.WARNING, logger="knowledge.serving_store")
-    rows = [{"id": 1, "name": "a"}, {"id": 1, "name": "b"}]
+    rows = [{"__primaryKey": 1, "name": "a"}, {"__primaryKey": 1, "name": "b"}]
     records = _materialize_records(object_type="X", tenant_id="t", snapshot_id=1, rows=rows)
     assert len(records) == 1
     assert "collapsed" in caplog.text
@@ -45,10 +45,10 @@ def test_materialize_records_logs_collapsed_duplicates(caplog) -> None:
 
 def test_materialize_records_collapses_duplicate_ids_last_wins() -> None:
     rows = [
-        {"id": 1, "name": "first"},
-        {"id": 2, "name": "other"},
-        {"id": 1, "name": "last"},
-        {"id": "1", "name": "string-same-key"},
+        {"__primaryKey": 1, "name": "first"},
+        {"__primaryKey": 2, "name": "other"},
+        {"__primaryKey": 1, "name": "last"},
+        {"__primaryKey": "1", "name": "string-same-key"},
     ]
     records = _materialize_records(object_type="X", tenant_id="t", snapshot_id=7, rows=rows)
     assert [r[2] for r in records] == ["1", "2"]
@@ -59,7 +59,7 @@ def test_materialize_records_collapses_duplicate_ids_last_wins() -> None:
 
 def test_materialize_batch_size_is_chunked() -> None:
     assert MATERIALIZE_BATCH_SIZE >= 100
-    rows = [{"id": i} for i in range(MATERIALIZE_BATCH_SIZE + 3)]
+    rows = [{"__primaryKey": i} for i in range(MATERIALIZE_BATCH_SIZE + 3)]
     records = _materialize_records(object_type="X", tenant_id="t", snapshot_id=1, rows=rows)
     assert len(records) == MATERIALIZE_BATCH_SIZE + 3
     chunks = [
@@ -69,3 +69,23 @@ def test_materialize_batch_size_is_chunked() -> None:
     assert len(chunks) == 2
     assert len(chunks[0]) == MATERIALIZE_BATCH_SIZE
     assert len(chunks[1]) == 3
+
+
+def test_rows_are_keyed_by_their_primary_key_column() -> None:
+    from app.serving_store import instance_key, stamp_primary_keys
+
+    rows, skipped = stamp_primary_keys(
+        [{"customer_number": 42, "id": 1}, {"customer_number": None, "id": 2}, {"id": 3}], "customer_number"
+    )
+    assert skipped == 2
+    assert [instance_key(r) for r in rows] == ["42"]
+
+
+def test_filter_candidates_cover_text_and_json_scalars() -> None:
+    from app.serving_store import json_candidates
+
+    assert json_candidates("7") == ['"7"', "7"]
+    assert json_candidates(7) == ["7", '"7"']
+    assert json_candidates("true") == ['"true"', "true"]
+    assert json_candidates("nan") == ['"nan"']
+    assert json_candidates(None) == ["null"]

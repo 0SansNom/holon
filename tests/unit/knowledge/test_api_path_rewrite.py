@@ -32,6 +32,8 @@ def test_object_types_and_objects_suffix() -> None:
     assert _rewrite_suffix("/objectTypes") == "/ontology"
     assert _rewrite_suffix("/objectTypes/Customer") == "/ontology/Customer"
     assert _rewrite_suffix("/objects/Customer") == "/objects/Customer"
+    assert _rewrite_suffix("/versions") == "/ontology-versions"
+    assert _rewrite_suffix("/versions/3/diff/5") == "/ontology-versions/3/diff/5"
     assert _rewrite_suffix("/objects/Customer/1/links/orders") == "/objects/Customer/1/links/orders"
 
 

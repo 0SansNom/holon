@@ -37,8 +37,8 @@ def reindex_module():
 
 def test_reindex_indexes_each_page_then_deletes_once(reindex_module, monkeypatch: pytest.MonkeyPatch) -> None:
     pages = [
-        [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}],
-        [{"id": "3", "name": "c"}],
+        [{"__primaryKey": "1", "name": "a"}, {"__primaryKey": "2", "name": "b"}],
+        [{"__primaryKey": "3", "name": "c"}],
     ]
 
     async def list_instances(pool, object_type, tenant_id, **kwargs):
@@ -56,6 +56,7 @@ def test_reindex_indexes_each_page_then_deletes_once(reindex_module, monkeypatch
         deleted["n"] += 1
 
     monkeypatch.setattr(reindex_module.serving_store, "list_instances", list_instances)
+    monkeypatch.setattr(reindex_module.serving_store, "load_edits", AsyncMock(return_value={}))
     monkeypatch.setattr(reindex_module.search, "index_rows", index_rows)
     monkeypatch.setattr(reindex_module.search, "delete_object_type_documents", delete_object_type_documents)
     monkeypatch.setattr(
@@ -82,7 +83,7 @@ def test_reindex_indexes_each_page_then_deletes_once(reindex_module, monkeypatch
         )
 
     result = asyncio.run(run())
-    assert indexed == [[{"id": "1", "name": "a"}, {"id": "2", "name": "b"}], [{"id": "3", "name": "c"}]]
+    assert indexed == [[{"__primaryKey": "1", "name": "a"}, {"__primaryKey": "2", "name": "b"}], [{"__primaryKey": "3", "name": "c"}]]
     assert deleted["n"] == 1
     assert result["indexed"] == 3
     assert result["materialized_total"] == 3

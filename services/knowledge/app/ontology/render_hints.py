@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .errors import InvalidDefinition, UnknownReference
+
 from typing import Optional
 
 ALLOWED_RENDER_HINTS = frozenset({
@@ -38,11 +40,11 @@ def normalize_render_hints(
     if render_hints is None:
         return list(default) if default is not None else []
     if not isinstance(render_hints, list) or not all(isinstance(h, str) for h in render_hints):
-        raise ValueError("render_hints must be a list of strings")
+        raise InvalidDefinition("render_hints must be a list of strings")
     cleaned = [h.strip() for h in render_hints if isinstance(h, str) and h.strip()]
     unknown = set(cleaned) - ALLOWED_RENDER_HINTS
     if unknown:
-        raise ValueError(
+        raise UnknownReference(
             f"unknown render_hints {sorted(unknown)} (expected subset of {sorted(ALLOWED_RENDER_HINTS)})"
         )
     # Preserve order, de-dupe.
@@ -54,7 +56,7 @@ def normalize_render_hints(
             ordered.append(h)
     needs = set(ordered) & _REQUIRES_SEARCHABLE
     if needs and "searchable" not in ordered:
-        raise ValueError(
+        raise InvalidDefinition(
             f"render_hints {sorted(needs)} require 'searchable' "
             f"(Searchable must be selected with Sortable/Selectable/Low cardinality)"
         )

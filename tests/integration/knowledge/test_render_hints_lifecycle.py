@@ -88,15 +88,14 @@ def test_non_deprecated_clears_metadata() -> None:
     }
 
 
-def test_example_and_promoted_lifecycle() -> None:
+def test_lifecycle_is_a_single_maturity_axis() -> None:
     from app.ontology.lifecycle import assert_lifecycle_for_target, normalize_lifecycle_status
 
-    assert normalize_lifecycle_status("example") == "example"
-    assert normalize_lifecycle_status("promoted") == "promoted"
-    assert assert_lifecycle_for_target("promoted", target="object_type") == "promoted"
-    with pytest.raises(ValueError, match="only valid on ObjectType"):
-        assert_lifecycle_for_target("promoted", target="property")
-    assert assert_lifecycle_for_target("example", target="property") == "example"
+    for status in ("experimental", "active", "deprecated"):
+        assert assert_lifecycle_for_target(status, target="object_type") == status
+    for retired in ("example", "promoted"):
+        with pytest.raises(ValueError, match="invalid lifecycle_status"):
+            normalize_lifecycle_status(retired)
 
 
 def test_low_cardinality_requires_searchable() -> None:

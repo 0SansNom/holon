@@ -78,7 +78,7 @@ def test_republishing_an_already_published_version_is_rejected(msmith_token: str
     status, second_publish = _request(
         "POST", ontology_url(f"/objectTypes/Supplier/versions/{draft['version']}/publish"), token=msmith_token
     )
-    assert status == 400, second_publish
+    assert status == 409, second_publish
 
 
 def test_publishing_an_older_draft_than_live_is_rejected(msmith_token: str) -> None:
@@ -107,7 +107,7 @@ def test_publishing_an_older_draft_than_live_is_rejected(msmith_token: str) -> N
     status, regress = _request(
         "POST", ontology_url(f"/objectTypes/Supplier/versions/{older['version']}/publish"), token=msmith_token
     )
-    assert status == 400, regress
+    assert status == 409, regress
     assert "live is already at version" in regress["detail"], regress
 
     status, still_live = _request("GET", ontology_url("/objectTypes/Supplier"), token=msmith_token)

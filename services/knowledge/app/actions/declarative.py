@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 import asyncpg
@@ -19,9 +19,10 @@ from .declarative_criteria import (  # noqa: F401
 )
 from .declarative_edits import (  # noqa: F401
     _apply_declarative_edits,
-    _apply_instance_edit_rows,
     _compensate_declarative_action,
     _get_unmasked_instance,
+    _load_masked_instance,
+    _referenced_instance_for_principal,
     _write_instance_edits,
     revert_declarative_action,
 )
@@ -53,8 +54,7 @@ async def validate_generic_action(
     if action_type is None:
         raise LookupError(f"unknown Action Type: {action_name}")
 
-    object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    definition = await ontology.get_object_type(pool, object_type_urn)
+    definition = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
 
     param_results: dict[str, dict] = {}
     messages: list[str] = []
@@ -109,16 +109,20 @@ async def validate_generic_action(
         value = parameters[name]
         if declaration.get("kind", "value_type") == "object_reference":
             referenced_type = declaration["object_type"]
-            referenced_instance = await _get_unmasked_instance(
-                pool, referenced_type, tenant_id, workspace_id, str(value)
+            referenced_instance = await _referenced_instance_for_principal(
+                pool,
+                referenced_type,
+                tenant_id,
+                workspace_id,
+                str(value),
+                principal,
             )
             if referenced_instance is None:
                 _fail_param(name, f"parameter {name!r}: {referenced_type}/{value} does not exist", required=required)
                 continue
             set_name = declaration.get("object_set")
             if set_name:
-                set_urn = ontology.object_set_urn(tenant_id, workspace_id, set_name)
-                obj_set = await ontology.get_object_set(pool, set_urn)
+                obj_set = await ontology.get_object_set_by_name(pool, tenant_id, set_name)
                 if obj_set is None:
                     _fail_param(name, f"parameter {name!r}: unknown object_set {set_name!r}", required=required)
                     continue
@@ -186,18 +190,34 @@ async def validate_generic_action(
             if type_error is not None:
                 messages.append(type_error)
 
+    from .. import core
+
     instance_row = await _get_unmasked_instance(pool, object_type, tenant_id, workspace_id, instance_id)
-    if instance_row is None:
+    if instance_row is None or definition is None or not await core._filter_by_instance_markings(
+        definition["urn"], tenant_id, principal, [instance_row]
+    ):
         raise LookupError(f"{object_type}/{instance_id} not found")
 
     criteria_error = _evaluate_criteria(
-        instance_row, action_type["submission_criteria"], principal=principal
+        instance_row,
+        action_type["submission_criteria"],
+        principal=principal,
+        property_mapping=(definition or {}).get("property_mapping") or {},
     )
     submission_result = "VALID"
     if criteria_error is not None:
         ACTION_EVENTS.labels("criteria_reject", action_name).inc()
         messages.append(criteria_error)
         submission_result = "INVALID"
+
+    from ..ontology.lifecycle import deprecation_blocks_use
+
+    if deprecation_blocks_use(action_type.get("lifecycle_status"), action_type.get("deprecation_deadline")):
+        messages.append(f"action type {action_name!r} is past its deprecation deadline")
+    if definition is not None and deprecation_blocks_use(
+        definition.get("lifecycle_status"), definition.get("deprecation_deadline")
+    ):
+        messages.append(f"object type {object_type!r} is past its deprecation deadline")
 
     any_param_invalid = any(p.get("result") == "INVALID" for p in param_results.values())
     result = "INVALID" if messages or any_param_invalid else "VALID"
@@ -227,7 +247,8 @@ async def request_generic_action(
     Validation failures raise ``ActionValidationError`` (HTTP 400
     ``ActionValidationFailed`` on public routes).
     """
-    from . import APPROVAL_TTL, _apply_now
+    from . import _apply_now
+    from .approval import bounded_approval_ttl
 
     report = await validate_generic_action(
         pool,
@@ -243,16 +264,18 @@ async def request_generic_action(
         raise ActionValidationError(report)
 
     action_type = report["actionType"]
+    from .. import core, ontology
+
+    workspace_id = ontology.workspace_of(await core._object_type_urn_for(object_type, tenant_id))
     instance_urn = build_urn(tenant_id, workspace_id, "instance", f"{object_type}/{instance_id}")
 
     if action_type["risk_level"] == "low":
         return await _apply_now(
-            pool, action_name, tenant_id, workspace_id, instance_urn, None, principal, reason,
+            pool, action_name, tenant_id, workspace_id, instance_urn, principal, reason,
             object_type=object_type, instance_id=instance_id, parameters=parameters,
         )
 
-    ttl = timedelta(seconds=ttl_seconds) if ttl_seconds is not None else APPROVAL_TTL
-    expires_at = datetime.now(timezone.utc) + ttl
+    expires_at = datetime.now(timezone.utc) + bounded_approval_ttl(ttl_seconds)
     event = _event(
         event_type="knowledge.action.requested",
         tenant_id=tenant_id,

@@ -9,6 +9,7 @@ export const ONTOLOGY_TABS = [
   "object-type-groups",
   "object-sets",
   "health-check",
+  "history",
 ] as const;
 
 export type OntologyTabId = (typeof ONTOLOGY_TABS)[number];

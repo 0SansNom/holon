@@ -24,7 +24,8 @@ class CsvExportPlugin:
         if not rows:
             return b""
         buffer = io.StringIO()
-        writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()))
+        fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+        writer = csv.DictWriter(buffer, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
         return buffer.getvalue().encode("utf-8")
