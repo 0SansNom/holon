@@ -80,6 +80,13 @@ you've wired the app side to fetch from Vault directly instead.
   `HOLON_INTELLIGENCE_SANDBOX_RUNTIME` for boot posture checks.
   Agent tool plugins use `toolPluginIsolation: subprocess` (mirrored to
   `HOLON_TOOL_PLUGIN_ISOLATION`).
+- **Knowledge plugins** — `pluginHost.enabled` (default on) runs Function,
+  export-format and execution-adapter plugins in `holon-knowledge-plugins`,
+  a pod with none of the service credentials; Knowledge reaches it through
+  `HOLON_PLUGIN_HOST_URL`. Put `HOLON_PLUGIN_HOST_TOKEN` in
+  `existingSecret`. Production refuses Knowledge without the host. With
+  `networkPolicy.enabled`, only Knowledge pods reach the host, and the host
+  reaches Postgres only through `networkPolicy.dataPlaneCidrs`.
 - **Soak / chaos** — PR e2e excludes `soak`. Nightly workflow
   `.github/workflows/soak-nightly.yml` (`pytest -m soak`) covers
   concurrent Intelligence sessions; treat green PR CI as correctness,

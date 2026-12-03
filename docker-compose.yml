@@ -442,6 +442,8 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
       AWS_REGION: us-east-1
       HOLON_S3_ENDPOINT: http://minio:9000
+      HOLON_PLUGIN_HOST_URL: http://knowledge-plugins:8000
+      HOLON_PLUGIN_HOST_TOKEN: ${HOLON_PLUGIN_HOST_TOKEN}
     volumes:
       - ./libs:/app/libs
       - ./services/knowledge/app:/app/app
@@ -465,6 +467,26 @@ services:
         condition: service_healthy
       identity:
         condition: service_started
+      knowledge-plugins:
+        condition: service_started
+
+  # Knowledge plugins run here: same image, none of Knowledge's secrets.
+  knowledge-plugins:
+    build:
+      context: .
+      dockerfile: services/knowledge/Dockerfile
+    restart: unless-stopped
+    command: [ "uvicorn", "app.plugin_host:app", "--host", "0.0.0.0", "--port", "8000", "--reload" ]
+    environment:
+      PYTHONPATH: /app:/app/libs:/opt/holon-test-plugins
+      HOLON_PLUGIN_HOST_TOKEN: ${HOLON_PLUGIN_HOST_TOKEN}
+      HOLON_PLUGIN_ENTRY_PREFIXES: ${HOLON_PLUGIN_ENTRY_PREFIXES:-app.plugins.,app.tool_plugins.,holon_test_plugins.}
+      HOLON_IDENTITY_URL: http://identity:8000
+      HOLON_INTELLIGENCE_URL: http://intelligence:8000
+    volumes:
+      - ./libs:/app/libs
+      - ./services/knowledge/app:/app/app
+      - ./tests/fixtures/plugins:/opt/holon-test-plugins:ro
 
   automation:
     build:

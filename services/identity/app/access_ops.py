@@ -6,9 +6,17 @@ import uuid
 from holon_common import EventActor, EventEnvelope, HolonError, Principal, outbox
 from holon_common.audit import emit_audit
 from holon_common.correlation import current_correlation_id
+from holon_common.spicedb_id import spicedb_object_id
 
 from . import deps
-from .governance import _access_listing
+from .governance import _access_listing, _delete_relationship_or_reraise
+
+
+class _UnsetSubjectRelation:
+    pass
+
+
+_SUBJECT_RELATION_UNSET = _UnsetSubjectRelation()
 
 
 def _grant_subject_relation(target: Principal) -> str | None:
@@ -110,6 +118,29 @@ async def _fanout_group_permission_event(
             workspace_id=workspace_id,
         )
 
+async def _relationship_held(
+    *,
+    resource_type: str,
+    resource_urn: str,
+    relation: str,
+    subject_urn: str,
+    optional_subject_relation: str | None,
+) -> bool:
+    """True when this exact subject already holds the relation."""
+    wanted = spicedb_object_id(subject_urn)
+    rows = await deps.authz.read_relationships(
+        resource_type=resource_type, resource_urn=resource_urn, relation=relation,
+    )
+    for rel in rows:
+        subject = rel.get("subject") or {}
+        obj = subject.get("object") or {}
+        if obj.get("objectId") != wanted or obj.get("objectType") not in (None, "principal"):
+            continue
+        if (subject.get("optionalRelation") or None) == (optional_subject_relation or None):
+            return True
+    return False
+
+
 async def _apply_access_change(
     *,
     granted: bool,
@@ -120,31 +151,66 @@ async def _apply_access_change(
     actor: Principal,
     tenant_id: str,
     workspace_id: str | None = None,
+    audit_action: str | None = None,
+    optional_subject_relation: str | None | _UnsetSubjectRelation = _SUBJECT_RELATION_UNSET,
 ) -> None:
-    """Write or delete a direct grant, then enqueue, fan out groups, and audit.
+    """Write or delete a grant, then enqueue, fan out groups, and audit.
 
-    Workspace and project routes share this tail. Callers authorize and
-    validate the relation first. Group membership stays on its own path.
+    Workspace, project, group membership, and SSO sync share this tail.
+    A grant that did not already exist is removed when its event cannot be
+    stored. A revoke that finds nothing emits neither an event nor an audit.
     """
     event_type = "identity.permission.granted" if granted else "identity.permission.revoked"
-    change = deps.authz.write_relationship if granted else deps.authz.delete_relationship
-    await change(
+    if optional_subject_relation is _SUBJECT_RELATION_UNSET:
+        subject_relation = _grant_subject_relation(target)
+    else:
+        subject_relation = optional_subject_relation
+    already_held = await _relationship_held(
         resource_type=resource_type,
         resource_urn=resource_urn,
         relation=relation,
         subject_urn=target.urn,
-        optional_subject_relation=_grant_subject_relation(target),
+        optional_subject_relation=subject_relation,
     )
-    await _enqueue_permission_event(
-        event_type=event_type,
-        target_principal_urn=target.urn,
-        resource_type=resource_type,
-        resource_urn=resource_urn,
-        relation=relation,
-        actor=actor,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-    )
+    if granted:
+        await deps.authz.write_relationship(
+            resource_type=resource_type,
+            resource_urn=resource_urn,
+            relation=relation,
+            subject_urn=target.urn,
+            optional_subject_relation=subject_relation,
+        )
+    elif not already_held:
+        return
+    else:
+        await _delete_relationship_or_reraise(
+            resource_type=resource_type,
+            resource_urn=resource_urn,
+            relation=relation,
+            subject_urn=target.urn,
+            optional_subject_relation=subject_relation,
+        )
+    try:
+        await _enqueue_permission_event(
+            event_type=event_type,
+            target_principal_urn=target.urn,
+            resource_type=resource_type,
+            resource_urn=resource_urn,
+            relation=relation,
+            actor=actor,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+        )
+    except Exception:
+        if granted and not already_held:
+            await _delete_relationship_or_reraise(
+                resource_type=resource_type,
+                resource_urn=resource_urn,
+                relation=relation,
+                subject_urn=target.urn,
+                optional_subject_relation=subject_relation,
+            )
+        raise
     if target.type == "group":
         await _fanout_group_permission_event(
             target,
@@ -160,7 +226,7 @@ async def _apply_access_change(
     preposition = "to" if granted else "from"
     emit_audit(
         category="identity",
-        action=event_type,
+        action=audit_action or event_type,
         outcome="success",
         tenant_id=tenant_id,
         actor_urn=actor.urn,
@@ -171,3 +237,61 @@ async def _apply_access_change(
         reason=f"{verb} {relation} {preposition} {target.urn}",
         extra={"targetPrincipalUrn": target.urn},
     )
+
+
+async def provision_principal(
+    *,
+    tenant_id: str,
+    type: str,
+    local_name: str,
+    display_name: str,
+    actor: Principal | None = None,
+    country: str | None = None,
+    on_behalf_of: str | None = None,
+    client_secret: str | None = None,
+    oidc_sub: str | None = None,
+    external_id: str | None = None,
+) -> dict:
+    """Insert a principal and the tenant#member link, with the permission event.
+
+    The row is removed when the link or the event cannot be recorded.
+    """
+    from .directory import insert_principal, tenant_urn
+
+    row = await insert_principal(
+        deps.pool,
+        tenant_id=tenant_id,
+        type=type,
+        local_name=local_name,
+        display_name=display_name,
+        country=country,
+        on_behalf_of=on_behalf_of,
+        client_secret=client_secret,
+        oidc_sub=oidc_sub,
+        external_id=external_id,
+    )
+    target = Principal(
+        urn=row["urn"],
+        type=row["type"],
+        tenant_id=row["tenant_id"],
+        display_name=row["display_name"],
+        on_behalf_of=row.get("on_behalf_of"),
+        country=row.get("country"),
+    )
+    try:
+        await _apply_access_change(
+            granted=True,
+            target=target,
+            resource_type="tenant",
+            resource_urn=tenant_urn(tenant_id),
+            relation="member",
+            actor=actor or target,
+            tenant_id=tenant_id,
+            # tenant#member accepts the principal itself, including a group.
+            # principal#member would be the group's users and the schema rejects it.
+            optional_subject_relation=None,
+        )
+    except Exception:
+        await deps.pool.execute("DELETE FROM principal WHERE urn = $1", row["urn"])
+        raise
+    return row
