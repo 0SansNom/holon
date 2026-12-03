@@ -18,6 +18,22 @@ logger = logging.getLogger("knowledge.actions")
 APPROVAL_TTL = timedelta(hours=24)
 
 
+def bounded_approval_ttl(ttl_seconds: Optional[int]) -> timedelta:
+    """The review window is at most `APPROVAL_TTL`. The requester cannot extend it."""
+    if ttl_seconds is None:
+        return APPROVAL_TTL
+    if ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be positive")
+    requested = timedelta(seconds=ttl_seconds)
+    return requested if requested < APPROVAL_TTL else APPROVAL_TTL
+
+
+def assert_not_self_approval(requested_by_urn: str, decider_urn: str) -> None:
+    """The principal who asked for a high-risk Action cannot be the one who approves it."""
+    if requested_by_urn == decider_urn:
+        raise ValueError("the requester cannot approve their own action")
+
+
 async def reject_action(pool: asyncpg.Pool, *, approval_id: int, workspace_id: str, decider: Principal, note: Optional[str] = None) -> dict:
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -29,6 +45,9 @@ async def reject_action(pool: asyncpg.Pool, *, approval_id: int, workspace_id: s
             if row["expires_at"] < datetime.now(timezone.utc):
                 raise ValueError(f"approval {approval_id} has expired")
 
+            from holon_common.urn import parse as parse_urn
+
+            workspace_id = parse_urn(row["instance_urn"]).workspace
             at = datetime.now(timezone.utc)
             await conn.execute(
                 "UPDATE action_approval SET status = 'rejected', decided_by_urn = $1, decided_at = $2, decision_note = $3 WHERE id = $4",
@@ -64,10 +83,16 @@ async def sweep_expired_approvals(pool: asyncpg.Pool, workspace_id: str) -> int:
                 """
             )
             for row in rows:
+                from holon_common.urn import InvalidURNError, parse as parse_urn
+
+                try:
+                    event_workspace = parse_urn(row["instance_urn"]).workspace
+                except InvalidURNError:
+                    event_workspace = workspace_id
                 event = _event(
                     event_type="knowledge.action.approval_expired",
                     tenant_id=row["tenant_id"],
-                    workspace_id=workspace_id,
+                    workspace_id=event_workspace,
                     instance_urn=row["instance_urn"],
                     actor=Principal(
                         urn=build_urn(row["tenant_id"], "global", "service-account", "knowledge-expiry-sweep"),
@@ -86,8 +111,9 @@ async def sweep_expired_approvals(pool: asyncpg.Pool, workspace_id: str) -> int:
 
 
 async def sweep_expired_approvals_forever(pool: asyncpg.Pool, workspace_id: str, poll_interval: float = 5.0) -> None:
-    """Same shape as `holon_common.outbox.relay_forever` — a lone background
-    task per process is enough while only one Knowledge replica writes here.
+    """Same shape as `holon_common.outbox.relay_forever`. Runs on every
+    replica: the expiring `UPDATE ... RETURNING` is atomic, so each overdue
+    approval expires (and is announced) exactly once.
     """
     while True:
         try:

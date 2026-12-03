@@ -694,7 +694,7 @@ def test_delete_interface_blocked_by_implementer_and_succeeds_when_clear(msmith_
     assert status == 200, published
 
     status, body = _request("DELETE", ontology_url(f"/interfaceTypes/{iface}"), token=msmith_token)
-    assert status == 400, body
+    assert status == 409, body
     assert "implementer" in body["detail"], body
 
     status, clear = _request(

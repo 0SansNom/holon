@@ -85,8 +85,8 @@ export type PropertyRenderHint =
   | "enable_leading_wildcards"
   | "enable_regex_queries";
 
-export type RegistryLifecycleStatus = "experimental" | "active" | "deprecated" | "example";
-export type ObjectTypeLifecycleStatus = RegistryLifecycleStatus | "promoted";
+export type RegistryLifecycleStatus = "experimental" | "active" | "deprecated";
+export type ObjectTypeLifecycleStatus = RegistryLifecycleStatus;
 export type PropertyLifecycleStatus = RegistryLifecycleStatus;
 
 export type PropertyTypeRule = {
@@ -168,6 +168,60 @@ export interface ObjectType {
   deprecation_reason?: string | null;
   deprecation_deadline?: string | null;
   replacement_urn?: string | null;
+  /** One entry per property, every per-property map joined (read-only). */
+  properties?: ObjectTypeProperty[];
+  effective_property_lifecycle?: Record<string, RegistryLifecycleStatus>;
+}
+
+export interface FieldChange {
+  before: unknown;
+  after: unknown;
+}
+
+/** `changed` lists field names in history entries, before/after values in a diff. */
+export interface RegistryChanges<Changed = string[]> {
+  added: string[];
+  removed: string[];
+  changed: Record<string, Changed>;
+}
+
+export type OntologyChanges = Record<string, RegistryChanges>;
+export type OntologyValueChanges = Record<string, RegistryChanges<Record<string, FieldChange>>>;
+
+export interface OntologyVersionSummary {
+  version: number;
+  content_hash: string;
+  changes: OntologyChanges;
+  actor_urn: string;
+  restored_from: number | null;
+  created_at: string;
+}
+
+export interface OntologyVersionDiff {
+  from: number;
+  to: number;
+  changes: OntologyValueChanges;
+}
+
+export interface OntologyRestorePlan {
+  version: number;
+  changes: OntologyChanges;
+  blockers: string[];
+}
+
+export interface ObjectTypeProperty {
+  name: string;
+  kind: "mapped" | "derived";
+  column: string | null;
+  derivation: DerivedPropertyValue | null;
+  type: PropertyTypeRule | null;
+  format: PropertyFormatRule | null;
+  conditional_formats: ConditionalFormatRule[];
+  classification: string | null;
+  lifecycle_status: RegistryLifecycleStatus;
+  effective_lifecycle_status: RegistryLifecycleStatus;
+  is_primary_key: boolean;
+  is_title_key: boolean;
 }
 
 export type ValueTypeBaseType =
@@ -433,6 +487,7 @@ export interface ObjectTypeVersion {
   property_mapping: Record<string, string>;
   description: string;
   status: "draft" | "published";
+  base_version?: number | null;
   created_at: string;
   published_at: string | null;
   implements: string[];
@@ -656,6 +711,8 @@ export interface RelationType {
   target_api_name?: string;
   target_visibility?: "prominent" | "normal" | "hidden";
   lifecycle_status?: "experimental" | "active" | "deprecated";
+  /** Own status capped by its endpoint ObjectTypes' statuses. */
+  effective_lifecycle_status?: string;
   deprecation_reason?: string | null;
   deprecation_deadline?: string | null;
   replacement_urn?: string | null;

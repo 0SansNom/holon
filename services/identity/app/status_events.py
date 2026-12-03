@@ -10,6 +10,8 @@ from holon_common import EventActor, EventEnvelope, Principal, outbox
 from holon_common.auth import mark_principal_disabled, mark_principal_enabled
 from holon_common.correlation import current_correlation_id
 
+from .directory import write_principal_status
+
 
 async def enqueue_principal_status_event(
     pool: asyncpg.Pool,
@@ -36,7 +38,7 @@ async def enqueue_principal_status_event(
     )
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("UPDATE principal SET status = $2 WHERE urn = $1", target_principal_urn, status)
+            await write_principal_status(conn, target_principal_urn, status)
             await outbox.enqueue(conn, event)
     if status == "active":
         mark_principal_enabled(target_principal_urn)

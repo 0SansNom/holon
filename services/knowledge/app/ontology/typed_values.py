@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import asyncpg
 
+from .errors import InvalidDefinition
 from . import shared_property_types as shared_property_types_module
 from . import value_types as value_types_module
 
@@ -43,6 +44,30 @@ async def _cached_get_value_type(
     return cache[key]
 
 
+async def _resolve_value_type(
+    pool: asyncpg.Pool, tenant_id: str, name: Optional[str], version: Optional[int], cache: Optional[TypeCache]
+) -> Optional[dict]:
+    """The revision a published ObjectType pinned (archived, or the live row
+    while it is still at that version); unpinned leaves use the live one."""
+    if not isinstance(version, int):
+        return await _cached_get_value_type(pool, tenant_id, name, cache)
+    key = ("value_type_revision", f"{name}@{version}")
+    if cache is not None and key in cache:
+        return cache[key]
+    revision = await value_types_module.get_value_type_revision(pool, tenant_id, name, version)
+    if revision is None:
+        live = await _cached_get_value_type(pool, tenant_id, name, cache)
+        if live is None or int(live.get("version") or 1) != version:
+            raise InvalidDefinition(
+                f"Value Type {name!r} revision {version} pinned by this ObjectType no longer exists — "
+                f"republish the ObjectType to pin a current revision"
+            )
+        revision = live
+    if cache is not None:
+        cache[key] = revision
+    return revision
+
+
 async def _cached_get_shared_property_type(
     pool: asyncpg.Pool, tenant_id: str, name: Optional[str], cache: Optional[TypeCache]
 ) -> Optional[dict]:
@@ -64,12 +89,18 @@ async def _validate_leaf(
 ) -> Optional[str]:
     kind = rule.get("kind")
     if kind == "value_type":
-        value_type = await _cached_get_value_type(pool, tenant_id, rule.get("value_type"), cache)
+        value_type = await _resolve_value_type(
+            pool, tenant_id, rule.get("value_type"), rule.get("value_type_version"), cache
+        )
         if value_type is None:
             return f"{property_name!r} references unknown value_type {rule.get('value_type')!r}"
         return value_types_module.validate_value(value, value_type)
     if kind == "shared_property_type":
-        spt = await _cached_get_shared_property_type(pool, tenant_id, rule.get("shared_property_type"), cache)
+        pin = rule.get("shared_property_pin")
+        if isinstance(pin, dict):
+            spt = pin
+        else:
+            spt = await _cached_get_shared_property_type(pool, tenant_id, rule.get("shared_property_type"), cache)
         if spt is None:
             return f"{property_name!r} references unknown shared_property_type {rule.get('shared_property_type')!r}"
         struct_properties = spt.get("struct_properties")
@@ -82,7 +113,9 @@ async def _validate_leaf(
                 property_name=property_name,
                 cache=cache,
             )
-        value_type = await _cached_get_value_type(pool, tenant_id, spt["value_type"], cache)
+        value_type = await _resolve_value_type(
+            pool, tenant_id, spt["value_type"], rule.get("value_type_version"), cache
+        )
         if value_type is None:
             return f"{property_name!r}: shared property {spt['api_name']!r} wraps unknown value_type"
         return value_types_module.validate_value(value, value_type)

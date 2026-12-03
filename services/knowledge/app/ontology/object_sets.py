@@ -11,9 +11,12 @@ from typing import Any, Optional
 
 import asyncpg
 
+from .errors import AlreadyExists, InvalidDefinition, NotFound, UnknownReference
 from .lifecycle import REGISTRY_LIFECYCLE_STATUSES
-from .object_types import get_object_type
-from .urns import object_type_urn
+from .object_types import get_object_type, resolve_object_type_urn
+from .properties import resolve_property_value
+from .urns import validate_definition_name
+from .governance import governed
 
 VALID_OPS = frozenset({"eq", "neq", "in", "gt", "gte", "lt", "lte", "contains"})
 VALID_LIFECYCLE = REGISTRY_LIFECYCLE_STATUSES
@@ -39,7 +42,7 @@ def _split_struct_path(prop: str) -> tuple[str, str] | None:
         return None
     top, field = prop.split(".", 1)
     if not top or not field or "." in field:
-        raise ValueError(
+        raise InvalidDefinition(
             f"predicate property {prop!r} must be a top-level property or one-level struct path (property.field)"
         )
     return top, field
@@ -49,20 +52,25 @@ def _resolve_predicate_value(instance: dict, prop: str, property_mapping: dict) 
     path = _split_struct_path(prop) if "." in prop else None
     if path is not None:
         top, field = path
-        container = instance.get(top)
-        if container is None:
-            col = property_mapping.get(top)
-            if col:
-                container = instance.get(col)
+        container = resolve_property_value(instance, top, property_mapping)
         if isinstance(container, dict):
             return container.get(field)
         return None
-    actual = instance.get(prop)
-    if actual is None:
-        col = property_mapping.get(prop)
-        if col:
-            actual = instance.get(col)
-    return actual
+    return resolve_property_value(instance, prop, property_mapping)
+
+
+def _predicate_group(definition: dict) -> tuple[str, list]:
+    if not isinstance(definition, dict):
+        raise InvalidDefinition("definition must be an object")
+    has_all = "all" in definition
+    has_any = "any" in definition
+    if has_all == has_any:
+        raise InvalidDefinition("definition must have exactly one of 'all' or 'any'")
+    key = "all" if has_all else "any"
+    predicates = definition[key]
+    if not isinstance(predicates, list):
+        raise InvalidDefinition(f"definition.{key} must be a list")
+    return key, predicates
 
 
 def validate_definition(
@@ -70,73 +78,74 @@ def validate_definition(
     property_mapping: dict,
     property_types: dict | None = None,
 ) -> None:
-    if not isinstance(definition, dict):
-        raise ValueError("definition must be an object")
-    predicates = definition.get("all")
-    if predicates is None:
-        raise ValueError("definition.all is required (list of predicates)")
-    if not isinstance(predicates, list):
-        raise ValueError("definition.all must be a list")
+    _key, predicates = _predicate_group(definition)
     for pred in predicates:
         if not isinstance(pred, dict):
-            raise ValueError("each predicate must be an object")
+            raise InvalidDefinition("each predicate must be an object")
         prop = pred.get("property")
         op = pred.get("op")
         if not prop or not isinstance(prop, str):
-            raise ValueError(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
+            raise InvalidDefinition(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
         path = _split_struct_path(prop) if "." in prop else None
         if path is not None:
             top, field = path
             if top not in property_mapping:
-                raise ValueError(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
+                raise InvalidDefinition(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
             if property_types is not None:
                 rule = property_types.get(top) or {}
                 if rule.get("kind") != "struct":
-                    raise ValueError(f"predicate property {prop!r}: {top!r} is not a struct-typed property")
+                    raise InvalidDefinition(f"predicate property {prop!r}: {top!r} is not a struct-typed property")
                 fields = rule.get("properties") or {}
                 if field not in fields:
-                    raise ValueError(f"predicate property {prop!r}: unknown struct field {field!r}")
+                    raise UnknownReference(f"predicate property {prop!r}: unknown struct field {field!r}")
         elif prop not in property_mapping:
-            raise ValueError(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
+            raise InvalidDefinition(f"predicate property {prop!r} must be a key in the ObjectType property_mapping")
         if op not in VALID_OPS:
-            raise ValueError(f"invalid predicate op {op!r} (must be one of {sorted(VALID_OPS)})")
+            raise InvalidDefinition(f"invalid predicate op {op!r} (must be one of {sorted(VALID_OPS)})")
         if "value" not in pred:
-            raise ValueError("predicate.value is required")
+            raise InvalidDefinition("predicate.value is required")
         if op == "in" and not isinstance(pred["value"], list):
-            raise ValueError("op 'in' requires value to be a list")
+            raise InvalidDefinition("op 'in' requires value to be a list")
+
+
+def _predicate_matches(instance: dict, pred: dict, property_mapping: dict) -> bool:
+    prop = pred["property"]
+    op = pred["op"]
+    expected = pred["value"]
+    actual = _resolve_predicate_value(instance, prop, property_mapping)
+    if op == "eq":
+        return actual == expected
+    if op == "neq":
+        return actual != expected
+    if op == "in":
+        return actual in expected
+    if op == "gt":
+        return actual is not None and actual > expected
+    if op == "gte":
+        return actual is not None and actual >= expected
+    if op == "lt":
+        return actual is not None and actual < expected
+    if op == "lte":
+        return actual is not None and actual <= expected
+    if op == "contains":
+        return actual is not None and expected in str(actual)
+    return False
 
 
 def matches_predicates(instance: dict, definition: dict, property_mapping: dict) -> bool:
-    """Evaluate definition.all against a resolved instance (api-name keys preferred).
+    """Evaluate ``all`` (every predicate) or ``any`` (one predicate).
 
     Predicate properties may be top-level (``status``) or one-level struct
-    paths (``address.city``) — Object Explorer struct field search.
+    paths (``address.city``).
     """
-    for pred in definition.get("all") or []:
-        prop = pred["property"]
-        op = pred["op"]
-        expected = pred["value"]
-        actual = _resolve_predicate_value(instance, prop, property_mapping)
-        if op == "eq" and not (actual == expected):
-            return False
-        if op == "neq" and not (actual != expected):
-            return False
-        if op == "in" and actual not in expected:
-            return False
-        if op == "gt" and not (actual is not None and actual > expected):
-            return False
-        if op == "gte" and not (actual is not None and actual >= expected):
-            return False
-        if op == "lt" and not (actual is not None and actual < expected):
-            return False
-        if op == "lte" and not (actual is not None and actual <= expected):
-            return False
-        if op == "contains":
-            if actual is None or expected not in str(actual):
-                return False
-    return True
+    key = "any" if "any" in definition and "all" not in definition else "all"
+    predicates = definition.get(key) or []
+    if key == "any":
+        return any(_predicate_matches(instance, pred, property_mapping) for pred in predicates)
+    return all(_predicate_matches(instance, pred, property_mapping) for pred in predicates)
 
 
+@governed
 async def create_object_set(
     pool: asyncpg.Pool,
     *,
@@ -150,14 +159,15 @@ async def create_object_set(
     lifecycle_status: str = "experimental",
     visibility: str = "normal",
 ) -> dict:
+    validate_definition_name(name, kind="ObjectSet")
     if lifecycle_status not in VALID_LIFECYCLE:
-        raise ValueError(f"invalid lifecycle_status: {lifecycle_status!r}")
+        raise InvalidDefinition(f"invalid lifecycle_status: {lifecycle_status!r}")
     if visibility not in VALID_VISIBILITY:
-        raise ValueError(f"invalid visibility: {visibility!r}")
-    ot_urn = object_type_urn(tenant_id, workspace_id, object_type)
-    ot = await get_object_type(pool, ot_urn)
+        raise InvalidDefinition(f"invalid visibility: {visibility!r}")
+    ot_urn = await resolve_object_type_urn(pool, tenant_id, object_type)
+    ot = await get_object_type(pool, ot_urn) if ot_urn else None
     if ot is None:
-        raise ValueError(f"unknown ObjectType: {object_type}")
+        raise UnknownReference(f"unknown ObjectType: {object_type}")
     validate_definition(definition, ot["property_mapping"], ot.get("property_types"))
     urn = object_set_urn(tenant_id, workspace_id, name)
     try:
@@ -180,10 +190,11 @@ async def create_object_set(
             visibility,
         )
     except asyncpg.UniqueViolationError as exc:
-        raise ValueError(f"object set already exists: {name}") from exc
+        raise AlreadyExists(f"object set already exists: {name}") from exc
     return await get_object_set(pool, urn)  # type: ignore[return-value]
 
 
+@governed
 async def update_object_set(
     pool: asyncpg.Pool,
     *,
@@ -196,21 +207,21 @@ async def update_object_set(
     lifecycle_status: Optional[str] = None,
     visibility: Optional[str] = None,
 ) -> dict:
-    urn = object_set_urn(tenant_id, workspace_id, name)
-    current = await get_object_set(pool, urn)
+    current = await get_object_set_by_name(pool, tenant_id, name)
     if current is None:
-        raise ValueError(f"unknown object set: {name}")
+        raise NotFound(f"unknown object set: {name}")
+    urn = current["urn"]
     ot = await get_object_type(pool, current["object_type_urn"])
     if ot is None:
-        raise ValueError("backing ObjectType no longer exists")
+        raise InvalidDefinition("backing ObjectType no longer exists")
     new_def = definition if definition is not None else current["definition"]
     validate_definition(new_def, ot["property_mapping"], ot.get("property_types"))
     new_lifecycle = lifecycle_status if lifecycle_status is not None else current["lifecycle_status"]
     new_visibility = visibility if visibility is not None else current["visibility"]
     if new_lifecycle not in VALID_LIFECYCLE:
-        raise ValueError(f"invalid lifecycle_status: {new_lifecycle!r}")
+        raise InvalidDefinition(f"invalid lifecycle_status: {new_lifecycle!r}")
     if new_visibility not in VALID_VISIBILITY:
-        raise ValueError(f"invalid visibility: {new_visibility!r}")
+        raise InvalidDefinition(f"invalid visibility: {new_visibility!r}")
     await pool.execute(
         """
         UPDATE object_set SET
@@ -229,6 +240,13 @@ async def update_object_set(
         urn,
     )
     return await get_object_set(pool, urn)  # type: ignore[return-value]
+
+
+async def get_object_set_by_name(pool, tenant_id: str, name: str) -> Optional[dict]:
+    """Object set names are unique per tenant; the URN records the workspace
+    the set was created in."""
+    row = await pool.fetchrow("SELECT * FROM object_set WHERE tenant_id = $1 AND name = $2", tenant_id, name)
+    return _parse_row(row) if row else None
 
 
 async def get_object_set(pool: asyncpg.Pool, urn: str) -> Optional[dict]:

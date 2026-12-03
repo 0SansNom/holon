@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import asyncpg
 from holon_common import build_urn
 
+from .errors import InvalidDefinition, StateConflict, UnknownReference
 from .lifecycle import normalize_deprecation_metadata
+from .urns import validate_definition_name
+from .events import emits
+from .governance import governed
 from .value_type_validate import (  # noqa: F401
     BASE_TYPES,
     FORMAT_REGEX_MATCH_MODES,
@@ -34,7 +38,7 @@ def value_type_urn(tenant_id: str, name: str) -> str:
 def _normalize_api_name(api_name: Optional[str], name: str) -> str:
     cleaned = (api_name or "").strip() or name
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", cleaned):
-        raise ValueError(
+        raise InvalidDefinition(
             f"api_name {cleaned!r} must start with a letter and contain only letters, digits, underscores"
         )
     return cleaned
@@ -42,7 +46,7 @@ def _normalize_api_name(api_name: Optional[str], name: str) -> str:
 def _constraints_equal(a: Optional[list], b: Optional[list]) -> bool:
     return json.dumps(a or [], sort_keys=True) == json.dumps(b or [], sort_keys=True)
 
-async def _insert_revision(conn: asyncpg.Connection, row: dict) -> None:
+async def archive_value_type_revision(conn: asyncpg.Connection, row: dict) -> None:
     await conn.execute(
         """
         INSERT INTO value_type_revision (
@@ -70,6 +74,12 @@ async def _fetch_value_type(conn: asyncpg.Connection, tenant_id: str, name: str)
     row = await conn.fetchrow("SELECT * FROM value_type WHERE tenant_id = $1 AND name = $2", tenant_id, name)
     return _parse_row(row) if row else None
 
+async def _previous_value_type(arguments: dict) -> Optional[dict]:
+    return await get_value_type(arguments["pool"], arguments["tenant_id"], arguments["name"])
+
+
+@governed
+@emits("value_types", "created")
 async def create_value_type(
     pool: asyncpg.Pool,
     *,
@@ -89,8 +99,9 @@ async def create_value_type(
     deprecation_deadline=None,
     replacement_urn: Optional[str] = None,
 ) -> dict:
+    validate_definition_name(name, kind="ValueType")
     if base_type not in BASE_TYPES:
-        raise ValueError(f"unknown base_type: {base_type!r} (expected one of {sorted(BASE_TYPES)})")
+        raise UnknownReference(f"unknown base_type: {base_type!r} (expected one of {sorted(BASE_TYPES)})")
     dep = normalize_deprecation_metadata(
         lifecycle_status,
         deprecation_reason=deprecation_reason,
@@ -98,14 +109,14 @@ async def create_value_type(
         replacement_urn=replacement_urn,
     )
     if format_regex_match not in FORMAT_REGEX_MATCH_MODES:
-        raise ValueError(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
+        raise UnknownReference(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
     if format_regex is not None and base_type != "string":
-        raise ValueError(f"format_regex is only meaningful for base_type='string', not {base_type!r}")
+        raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {base_type!r}")
     if format_regex is not None:
         try:
             re.compile(format_regex)
         except re.error as exc:
-            raise ValueError(f"format_regex is not a valid regular expression: {exc}") from exc
+            raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     constraints = constraints or []
     _validate_constraints(base_type, constraints)
     resolved_api_name = _normalize_api_name(api_name, name)
@@ -140,9 +151,11 @@ async def create_value_type(
             )
             created = await _fetch_value_type(conn, tenant_id, name)
             assert created is not None
-            await _insert_revision(conn, created)
+            await archive_value_type_revision(conn, created)
     return created
 
+@governed
+@emits("value_types", "updated", previous=_previous_value_type)
 async def update_value_type(
     pool: asyncpg.Pool,
     *,
@@ -174,7 +187,7 @@ async def update_value_type(
     """
     current = await get_value_type(pool, tenant_id, name)
     if current is None:
-        raise ValueError(f"unknown value type: {name!r}")
+        raise UnknownReference(f"unknown value type: {name!r}")
 
     # None = leave unchanged; "" = clear (UI/API send empty string to drop a regex).
     if format_regex is None:
@@ -216,7 +229,7 @@ async def update_value_type(
     new_match = current.get("format_regex_match") or "full"
     if format_regex_match is not None:
         if format_regex_match not in FORMAT_REGEX_MATCH_MODES:
-            raise ValueError(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
+            raise UnknownReference(f"unknown format_regex_match: {format_regex_match!r} (expected full|substring)")
         new_match = format_regex_match
     if clear_project_urn:
         new_project_urn: Optional[str] = None
@@ -226,12 +239,12 @@ async def update_value_type(
         new_project_urn = current.get("project_urn")
 
     if new_format_regex is not None and current["base_type"] != "string":
-        raise ValueError(f"format_regex is only meaningful for base_type='string', not {current['base_type']!r}")
+        raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {current['base_type']!r}")
     if new_format_regex is not None:
         try:
             re.compile(new_format_regex)
         except re.error as exc:
-            raise ValueError(f"format_regex is not a valid regular expression: {exc}") from exc
+            raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     _validate_constraints(current["base_type"], new_constraints)
 
     constraint_changed = (
@@ -245,7 +258,7 @@ async def update_value_type(
         async with conn.transaction():
             # Ensure the live row's current version is archived before bumping.
             if constraint_changed:
-                await _insert_revision(conn, current)
+                await archive_value_type_revision(conn, current)
             await conn.execute(
                 """
                 UPDATE value_type SET
@@ -283,7 +296,7 @@ async def update_value_type(
             updated = await _fetch_value_type(conn, tenant_id, name)
             assert updated is not None
             if constraint_changed:
-                await _insert_revision(conn, updated)
+                await archive_value_type_revision(conn, updated)
     return updated
 
 def _parse_row(row: asyncpg.Record) -> dict:
@@ -347,8 +360,127 @@ async def deprecate_value_type(
         replacement_urn=replacement_urn,
     )
 
+async def get_value_type_revision(
+    pool: asyncpg.Pool, tenant_id: str, name: str, version: int
+) -> Optional[dict]:
+    row = await pool.fetchrow(
+        "SELECT * FROM value_type_revision WHERE tenant_id = $1 AND name = $2 AND version = $3",
+        tenant_id, name, version,
+    )
+    return _parse_row(row) if row else None
+
+
+def _iter_leaves(rule):
+    """Yield every value_type / shared_property_type leaf of a property rule."""
+    if not isinstance(rule, dict):
+        return
+    kind = rule.get("kind")
+    if kind in ("value_type", "shared_property_type"):
+        yield rule
+    elif kind == "struct":
+        for nested in (rule.get("properties") or {}).values():
+            yield from _iter_leaves(nested)
+    elif kind == "array":
+        yield from _iter_leaves(rule.get("element"))
+
+
+async def pin_value_type_versions(conn, tenant_id: str, property_types: dict) -> dict:
+    """Copy of `property_types` with every leaf pinned (`value_type_version`)
+    to the current revision of the Value Type it resolves to.
+
+    A shared-property leaf also stores `shared_property_pin`, the body of
+    that Shared Property Type at publish. Later edits of the shared
+    property reach this ObjectType only through its next publish.
+    """
+    def _field(value: Any) -> Any:
+        return json.loads(value) if isinstance(value, str) else value
+
+    pinned = json.loads(json.dumps(property_types or {}, default=str))
+    versions: dict[str, Optional[int]] = {}
+
+    async def _version_of(value_type_name: Optional[str]) -> Optional[int]:
+        if not value_type_name:
+            return None
+        if value_type_name not in versions:
+            versions[value_type_name] = await conn.fetchval(
+                "SELECT version FROM value_type WHERE tenant_id = $1 AND name = $2", tenant_id, value_type_name
+            )
+        return versions[value_type_name]
+
+    async def _pin(rules: dict, within: frozenset) -> None:
+        for rule in rules.values():
+            for leaf in _iter_leaves(rule):
+                await _pin_leaf(leaf, within)
+
+    async def _pin_leaf(leaf: dict, within: frozenset) -> None:
+        if leaf["kind"] == "value_type":
+            value_type_name = leaf.get("value_type")
+        else:
+            api_name = leaf.get("shared_property_type")
+            row = await conn.fetchrow(
+                "SELECT api_name, display_name, value_type, struct_properties, render_hints, "
+                "aliases, property_format, visibility FROM shared_property_type "
+                "WHERE tenant_id = $1 AND api_name = $2",
+                tenant_id, api_name,
+            )
+            value_type_name = None if row is None else row["value_type"]
+            if row is not None:
+                pin = {
+                    "api_name": row["api_name"],
+                    "display_name": row["display_name"],
+                    "value_type": row["value_type"],
+                    "struct_properties": _field(row["struct_properties"]),
+                    "render_hints": _field(row["render_hints"]),
+                    "aliases": _field(row["aliases"]),
+                    "property_format": _field(row["property_format"]),
+                    "visibility": row["visibility"],
+                }
+                if isinstance(pin["struct_properties"], dict) and api_name not in within:
+                    await _pin(pin["struct_properties"], within | {api_name})
+                leaf["shared_property_pin"] = pin
+        version = await _version_of(value_type_name)
+        if version is None:
+            leaf.pop("value_type_version", None)
+        else:
+            leaf["value_type_version"] = version
+
+    await _pin(pinned, frozenset())
+    return pinned
+
+
+async def value_type_usage(pool: asyncpg.Pool, tenant_id: str, name: str) -> list[str]:
+    usage: list[str] = []
+    for row in await pool.fetch("SELECT name, property_types FROM object_type WHERE tenant_id = $1", tenant_id):
+        types = row["property_types"]
+        types = json.loads(types) if isinstance(types, str) else (types or {})
+        for rule in types.values():
+            if any(leaf.get("value_type") == name for leaf in _iter_leaves(rule)):
+                usage.append(f"ObjectType {row['name']}")
+                break
+    for row in await pool.fetch(
+        "SELECT api_name FROM shared_property_type WHERE tenant_id = $1 AND value_type = $2", tenant_id, name
+    ):
+        usage.append(f"SharedPropertyType {row['api_name']}")
+    for row in await pool.fetch("SELECT name, property_types FROM interface_type WHERE tenant_id = $1", tenant_id):
+        types = row["property_types"]
+        types = json.loads(types) if isinstance(types, str) else (types or {})
+        if any(isinstance(r, dict) and r.get("value_type") == name for r in types.values()):
+            usage.append(f"Interface {row['name']}")
+    for row in await pool.fetch("SELECT name, parameters FROM action_type WHERE tenant_id = $1", tenant_id):
+        params = row["parameters"]
+        params = json.loads(params) if isinstance(params, str) else (params or [])
+        if any(isinstance(p, dict) and p.get("value_type") == name for p in params):
+            usage.append(f"ActionType {row['name']}")
+    return usage
+
+
+@governed
+@emits("value_types", "deleted", previous=_previous_value_type)
 async def delete_value_type(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> bool:
     """Hard delete — used for SpiceDB seed compensation; prefer deprecate otherwise."""
+    usage = await value_type_usage(pool, tenant_id, name)
+    if usage:
+        raise StateConflict(f"cannot delete value type {name!r}: still used by {', '.join(usage)}")
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(

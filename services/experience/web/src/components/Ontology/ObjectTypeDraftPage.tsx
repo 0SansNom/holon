@@ -25,6 +25,7 @@ import {
   useProjects,
   useProposeObjectTypeVersion,
   usePublishObjectTypeVersion,
+  useRebaseObjectTypeVersion,
   useReindexObjectTypeSearch,
   useRelationTypes,
   useSharedPropertyTypes,
@@ -77,6 +78,7 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
   const createSharedPropertyType = useCreateSharedPropertyType();
   const propose = useProposeObjectTypeVersion(objectType.name);
   const publish = usePublishObjectTypeVersion(objectType.name);
+  const rebase = useRebaseObjectTypeVersion(objectType.name);
   const reindexSearch = useReindexObjectTypeSearch(objectType.name);
   const recordVisit = useOntologyDiscoverStore((s) => s.recordVisit);
   const isFavorite = useOntologyDiscoverStore((s) => s.isFavorite("object_type", objectType.name));
@@ -132,6 +134,21 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
       setStep("versions");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Propose failed");
+    }
+  }
+
+  async function rebaseVersion(version: number) {
+    setError(null);
+    setOk(null);
+    try {
+      const draft = await rebase.mutateAsync(version);
+      setOk(
+        draft.version === version
+          ? `Version ${version} is already based on the live version.`
+          : `Rebased onto live as version ${draft.version} (draft).`,
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Rebase failed");
     }
   }
 
@@ -723,6 +740,14 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
                         {v.status}
                       </Tag>
                     </span>
+                    {v.status === "draft" && v.base_version != null && v.base_version !== objectType.version && (
+                      <Tag minimal intent="warning">based on v{v.base_version}</Tag>
+                    )}
+                    {v.status === "draft" && v.base_version != null && v.base_version !== objectType.version && (
+                      <Button small loading={rebase.isPending} onClick={() => void rebaseVersion(v.version)}>
+                        Rebase
+                      </Button>
+                    )}
                     {v.status === "draft" && (
                       <Button
                         small

@@ -1,4 +1,4 @@
-"""An approval whose action type was deleted stays on the list."""
+"""An approval whose action type was deleted is not returned."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def actions_router():
         sys.modules.update(saved)
 
 
-def test_deleted_action_stays_visible(actions_router, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deleted_action_is_omitted(actions_router, monkeypatch: pytest.MonkeyPatch) -> None:
     row = {"id": 7, "tenant_id": "acme", "action_name": "gone", "status": "pending"}
     monkeypatch.setattr(actions_router.actions, "list_approvals", AsyncMock(return_value=[row]))
     monkeypatch.setattr(actions_router.actions, "_get_action_definition", AsyncMock(return_value=None))
@@ -65,4 +65,4 @@ def test_deleted_action_stays_visible(actions_router, monkeypatch: pytest.Monkey
         return await actions_router.list_pending_approvals(status=None, principal=principal)
 
     listed = asyncio.run(run())
-    assert listed == [{**row, "orphaned": True}]
+    assert listed == []

@@ -48,6 +48,19 @@ def _load_table(table_name: str, *, tenant_id: str, catalog_uri: str, warehouse:
     raise NoSuchTableError(table_name)
 
 
+def current_snapshot_batches(table_name: str, *, columns: Optional[list[str]] = None, **iceberg_config):
+    """`(snapshot_id, iterator of row-dict batches)` over the table's current
+    snapshot, read batch by batch rather than loaded whole. `(None, empty)`
+    for a table with no snapshot yet."""
+    table = _load_table(table_name, **iceberg_config)
+    snapshot = table.current_snapshot()
+    if snapshot is None:
+        return None, iter(())
+    fields = tuple(columns) if columns else ("*",)
+    reader = table.scan(snapshot_id=snapshot.snapshot_id, selected_fields=fields).to_arrow_batch_reader()
+    return snapshot.snapshot_id, (batch.to_pylist() for batch in reader)
+
+
 def scan_at(table_name: str, *, snapshot_id: Optional[int] = None, **iceberg_config):
     """Scan an Iceberg table at a specific snapshot ID (or latest if None)."""
     table = _load_table(table_name, **iceberg_config)

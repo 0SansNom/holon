@@ -7,9 +7,12 @@ from typing import Optional
 
 import asyncpg
 
+from .errors import InvalidDefinition, UnknownReference
+from .urns import validate_definition_name
+from .governance import governed
 from .type_classes import normalize_type_classes
 from .lifecycle import normalize_deprecation_metadata
-from ..action_structural import validate_edit_declaration, is_property_edit
+from .action_edits import is_property_edit, validate_edit_declaration
 
 _ALLOWED_OPERATORS = {"eq", "neq", "gt", "gte", "lt", "lte"}
 _ALLOWED_RISK_LEVELS = {"low", "high"}
@@ -41,48 +44,48 @@ def validate_submission_criterion(criterion: dict) -> None:
     - group: ``{all|any: [criterion, ...], message?}``
     """
     if not isinstance(criterion, dict):
-        raise ValueError(f"malformed submission criterion: {criterion!r}")
+        raise InvalidDefinition(f"malformed submission criterion: {criterion!r}")
     if "message" in criterion and criterion["message"] is not None and not isinstance(criterion["message"], str):
-        raise ValueError("submission criterion message must be a string")
+        raise InvalidDefinition("submission criterion message must be a string")
 
     if "all" in criterion or "any" in criterion:
         if ("all" in criterion) == ("any" in criterion):
-            raise ValueError("submission criterion group must have exactly one of 'all' or 'any'")
+            raise InvalidDefinition("submission criterion group must have exactly one of 'all' or 'any'")
         key = "all" if "all" in criterion else "any"
         children = criterion[key]
         if not isinstance(children, list) or not children:
-            raise ValueError(f"submission criterion '{key}' must be a non-empty list")
+            raise InvalidDefinition(f"submission criterion '{key}' must be a non-empty list")
         for child in children:
             validate_submission_criterion(child)
         return
 
     if "principal" in criterion:
         if criterion["principal"] not in _ALLOWED_PRINCIPAL_FIELDS:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"submission criterion principal must be one of {sorted(_ALLOWED_PRINCIPAL_FIELDS)}, "
                 f"got {criterion.get('principal')!r}"
             )
         op = criterion.get("operator")
         if op not in _ALLOWED_OPERATORS and op != "in":
-            raise ValueError(
+            raise UnknownReference(
                 f"submission criterion for principal has unknown operator {op!r}"
             )
         if "value" not in criterion:
-            raise ValueError(f"malformed principal criterion: {criterion!r} (expected 'value')")
+            raise InvalidDefinition(f"malformed principal criterion: {criterion!r} (expected 'value')")
         if op == "in" and not isinstance(criterion["value"], list):
-            raise ValueError("principal operator 'in' requires value to be a list")
+            raise InvalidDefinition("principal operator 'in' requires value to be a list")
         return
 
     op = criterion.get("operator")
     if op not in _ALLOWED_OPERATORS and op != "in":
-        raise ValueError(
+        raise UnknownReference(
             f"submission criterion for {criterion.get('property')!r} has unknown operator "
             f"{op!r} (expected one of {sorted(_ALLOWED_OPERATORS | {'in'})})"
         )
     if "property" not in criterion or "value" not in criterion:
-        raise ValueError(f"malformed submission criterion: {criterion!r} (expected 'property', 'operator', 'value')")
+        raise InvalidDefinition(f"malformed submission criterion: {criterion!r} (expected 'property', 'operator', 'value')")
     if op == "in" and not isinstance(criterion["value"], list):
-        raise ValueError("property operator 'in' requires value to be a list")
+        raise InvalidDefinition("property operator 'in' requires value to be a list")
 
 
 def validate_parameter_default(
@@ -102,18 +105,18 @@ def validate_parameter_default(
     if default is None:
         return
     if not isinstance(default, dict):
-        raise ValueError(
+        raise InvalidDefinition(
             f"parameter {parameter.get('name')!r}: default must be an object, got {default!r}"
         )
     kind = default.get("kind")
     if kind not in _ALLOWED_PARAMETER_DEFAULT_KINDS:
-        raise ValueError(
+        raise UnknownReference(
             f"parameter {parameter.get('name')!r}: unknown default.kind {kind!r} "
             f"(expected one of {sorted(_ALLOWED_PARAMETER_DEFAULT_KINDS)})"
         )
     if kind == "static":
         if "value" not in default:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"parameter {parameter.get('name')!r}: default.kind='static' requires 'value'"
             )
         return
@@ -122,21 +125,22 @@ def validate_parameter_default(
     # object_property
     prop = default.get("property")
     if not prop or not isinstance(prop, str):
-        raise ValueError(
+        raise InvalidDefinition(
             f"parameter {parameter.get('name')!r}: default.kind='object_property' requires non-empty 'property'"
         )
     source = default.get("object", "current")
     if not isinstance(source, str) or not source:
-        raise ValueError(
+        raise InvalidDefinition(
             f"parameter {parameter.get('name')!r}: default.object must be 'current' or an object_reference parameter name"
         )
     if source != "current" and source not in earlier_object_reference_names:
-        raise ValueError(
+        raise InvalidDefinition(
             f"parameter {parameter.get('name')!r}: default.object {source!r} must be 'current' or an "
             f"object_reference parameter declared earlier (order rule)"
         )
 
 
+@governed
 async def create_action_type(
     pool: asyncpg.Pool,
     *,
@@ -161,18 +165,13 @@ async def create_action_type(
     replacement_urn: Optional[str] = None,
     notify_webhook: Optional[str] = None,
 ) -> dict:
-    """Structural validation only — real references (a parameter's
-    `value_type`, an edit's target property, `writeback_dataset` naming
-    a real Connectivity `write_target`) are checked against live state
-    at invocation time (`actions.request_generic_action`), not here: an
-    Action Type may be registered before the ObjectType — or the write
-    target — it references even exists yet, same "define now, validate
-    against real state at the point of use" posture `interface_type`'s
-    `required_properties` already has. `edit_function` follows the same
-    posture as `function_side_effect` (also unchecked here, resolved
-    only at invocation via `function_registry`) rather than being
-    validated eagerly — kept consistent rather than introducing a
-    second, stricter tier for one function-name field but not the other.
+    """Ontology references are checked here, under the ontology lock: the
+    target, a parameter's Value Type, ObjectType and object set, and an
+    edit of a property declared non-editable. An edit may write a property
+    the source does not have. Functions (`edit_function`,
+    `function_side_effect`) may be registered after the Action: they are
+    resolved at invocation and reported by the ontology health check. `writeback_dataset` names
+    a Connectivity `write_target` and is resolved when the saga runs.
 
     `writeback_dataset` requires `risk_level == "high"` — the saga that
     actually performs a writeback (Automation's `consume_events`) only
@@ -181,27 +180,44 @@ async def create_action_type(
     writeback target on one would silently never fire. Rejected here
     rather than accepted and quietly ignored.
     """
+    validate_definition_name(name, kind="ActionType")
     if (target_object_type is None) == (target_interface is None):
-        raise ValueError("exactly one of target_object_type or target_interface is required")
+        raise InvalidDefinition("exactly one of target_object_type or target_interface is required")
+    if target_object_type is not None and not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id = $1 AND name = $2)", tenant_id, target_object_type
+    ):
+        raise UnknownReference(f"target_object_type does not exist: {target_object_type}")
+    if target_interface is not None and not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM interface_type WHERE tenant_id = $1 AND name = $2)", tenant_id, target_interface
+    ):
+        raise UnknownReference(f"target_interface does not exist: {target_interface}")
     if risk_level not in _ALLOWED_RISK_LEVELS:
-        raise ValueError(f"unknown risk_level: {risk_level!r} (expected one of {sorted(_ALLOWED_RISK_LEVELS)})")
+        raise UnknownReference(f"unknown risk_level: {risk_level!r} (expected one of {sorted(_ALLOWED_RISK_LEVELS)})")
     if not description:
-        raise ValueError("description is required")
+        raise InvalidDefinition("description is required")
     # Function-backed Actions (Object App inline logic that must compute
     # its own edits — see `edit_function`'s docstring at the DDL) declare
     # no static `edits` at all; a purely declarative Action Type still
     # needs at least one. Never both — a function's output would have no
     # defined precedence against a static list.
     if bool(edits) == bool(edit_function):
-        raise ValueError("exactly one of edits or edit_function is required")
+        raise InvalidDefinition("exactly one of edits or edit_function is required")
     if writeback_dataset is not None and risk_level != "high":
-        raise ValueError("writeback_dataset requires risk_level='high' — a low-risk Action's saga never triggers")
+        raise InvalidDefinition("writeback_dataset requires risk_level='high' — a low-risk Action's saga never triggers")
     if notify_webhook is not None:
         if not isinstance(notify_webhook, str) or not notify_webhook.strip():
-            raise ValueError("notify_webhook must be a non-empty URL when set")
+            raise InvalidDefinition("notify_webhook must be a non-empty URL when set")
         if not notify_webhook.strip().startswith(("http://", "https://")):
-            raise ValueError("notify_webhook must be an http(s) URL")
+            raise InvalidDefinition("notify_webhook must be an http(s) URL")
         notify_webhook = notify_webhook.strip()
+        from holon_common.connector_safety import ConnectorSafetyError
+
+        from ..webhook_guard import assert_webhook_allowed
+
+        try:
+            assert_webhook_allowed(notify_webhook, resolve=False)
+        except ConnectorSafetyError as exc:
+            raise InvalidDefinition(f"notify_webhook: {exc}") from exc
 
     classes = normalize_type_classes(type_classes)
     dep = normalize_deprecation_metadata(
@@ -215,22 +231,22 @@ async def create_action_type(
     earlier_object_refs: set[str] = set()
     for parameter in parameters:
         if "name" not in parameter:
-            raise ValueError(f"malformed parameter declaration: {parameter!r} (expected 'name')")
+            raise InvalidDefinition(f"malformed parameter declaration: {parameter!r} (expected 'name')")
         kind = parameter.get("kind", "value_type")
         if kind not in _ALLOWED_PARAMETER_KINDS:
-            raise ValueError(f"parameter {parameter['name']!r}: unknown kind {kind!r} (expected one of {sorted(_ALLOWED_PARAMETER_KINDS)})")
+            raise UnknownReference(f"parameter {parameter['name']!r}: unknown kind {kind!r} (expected one of {sorted(_ALLOWED_PARAMETER_KINDS)})")
         if kind == "value_type" and "value_type" not in parameter:
-            raise ValueError(f"malformed parameter declaration: {parameter!r} (expected 'value_type')")
+            raise InvalidDefinition(f"malformed parameter declaration: {parameter!r} (expected 'value_type')")
         if kind == "object_reference" and "object_type" not in parameter:
-            raise ValueError(f"malformed parameter declaration: {parameter!r} (expected 'object_type' for kind='object_reference')")
+            raise InvalidDefinition(f"malformed parameter declaration: {parameter!r} (expected 'object_type' for kind='object_reference')")
         if kind == "object_reference" and parameter.get("object_set") is not None:
             if not isinstance(parameter["object_set"], str) or not parameter["object_set"].strip():
-                raise ValueError(
+                raise InvalidDefinition(
                     f"parameter {parameter['name']!r}: object_set must be a non-empty Object Set name"
                 )
             parameter["object_set"] = parameter["object_set"].strip()
         if kind != "object_reference" and parameter.get("object_set") is not None:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"parameter {parameter['name']!r}: object_set is only valid on kind='object_reference'"
             )
         if "type_classes" in parameter:
@@ -258,18 +274,18 @@ async def create_action_type(
             kind = "dotted" if "." in edit["property"] else "plain"
             top_property_kinds.setdefault(top_property, set()).add(kind)
             if top_property in _RESERVED_RESPONSE_KEYS:
-                raise ValueError(
+                raise InvalidDefinition(
                     f"edit property {edit['property']!r} collides with a reserved response field "
                     f"(one of {sorted(_RESERVED_RESPONSE_KEYS)}) — rename the property"
                 )
             if edit["source"] not in _ALLOWED_EDIT_SOURCES:
-                raise ValueError(
+                raise UnknownReference(
                     f"edit for {edit['property']!r} has unknown source {edit['source']!r} "
                     f"(expected one of {sorted(_ALLOWED_EDIT_SOURCES)})"
                 )
     for top_property, kinds in top_property_kinds.items():
         if len(kinds) > 1:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"edits mix a plain edit for {top_property!r} with a dotted-path edit into one of its "
                 f"fields — pick one: either replace {top_property!r} wholesale, or only merge into its fields"
             )
@@ -283,14 +299,95 @@ async def create_action_type(
     seen_in_section: set = set()
     for section in sections or []:
         if not section.get("name"):
-            raise ValueError(f"malformed section: {section!r} (expected non-empty 'name')")
+            raise InvalidDefinition(f"malformed section: {section!r} (expected non-empty 'name')")
         for parameter_name in section.get("parameter_names", []):
             if parameter_name not in parameter_names:
-                raise ValueError(f"section {section['name']!r} references undeclared parameter {parameter_name!r}")
+                raise InvalidDefinition(f"section {section['name']!r} references undeclared parameter {parameter_name!r}")
             if parameter_name in seen_in_section:
-                raise ValueError(f"parameter {parameter_name!r} appears in more than one section")
+                raise InvalidDefinition(f"parameter {parameter_name!r} appears in more than one section")
             seen_in_section.add(parameter_name)
 
+    new_action = {
+        "name": name, "target_object_type": target_object_type, "target_interface": target_interface,
+    }
+    await _assert_parameter_references(pool, tenant_id, parameters)
+    await _assert_edit_references(pool, tenant_id, target_object_type, edits)
+    if await get_action_type(pool, tenant_id, name) is not None:
+        from .publishing_validate_implements import assert_action_change_compatible
+
+        await assert_action_change_compatible(
+            pool, tenant_id=tenant_id, action_name=name, new_action=new_action,
+        )
+    await _write_action_type(
+        pool, tenant_id, name, target_object_type, target_interface, required_permission, risk_level,
+        description, parameters, edits, submission_criteria, function_side_effect, writeback_dataset,
+        edit_function, sections, classes, dep, notify_webhook,
+    )
+    return await get_action_type(pool, tenant_id, name)
+
+
+async def _assert_parameter_references(pool: asyncpg.Pool, tenant_id: str, parameters: list[dict]) -> None:
+    """Ontology names a parameter points at have to exist when the Action
+    is registered. Invocation still checks them, because a later delete
+    can remove the target."""
+    for parameter in parameters:
+        name = parameter["name"]
+        kind = parameter.get("kind", "value_type")
+        if kind == "value_type":
+            exists = await pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM value_type WHERE tenant_id = $1 AND name = $2)",
+                tenant_id, parameter["value_type"],
+            )
+            if not exists:
+                raise UnknownReference(
+                    f"parameter {name!r} references unknown value_type {parameter['value_type']!r}"
+                )
+        if kind != "object_reference":
+            continue
+        object_type = parameter["object_type"]
+        exists = await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id = $1 AND name = $2)",
+            tenant_id, object_type,
+        )
+        if not exists:
+            raise UnknownReference(f"parameter {name!r} references unknown object_type {object_type!r}")
+        object_set = parameter.get("object_set")
+        if not object_set:
+            continue
+        urn = await pool.fetchval(
+            "SELECT object_type_urn FROM object_set WHERE tenant_id = $1 AND name = $2",
+            tenant_id, object_set,
+        )
+        if urn is None:
+            raise UnknownReference(f"parameter {name!r} references unknown object_set {object_set!r}")
+        if str(urn).rsplit(":", 1)[-1] != object_type:
+            raise InvalidDefinition(
+                f"parameter {name!r}: object_set {object_set!r} is not a set of {object_type!r}"
+            )
+
+
+async def _assert_edit_references(
+    pool: asyncpg.Pool, tenant_id: str, target_object_type: Optional[str], edits: list[dict]
+) -> None:
+    if target_object_type is None:
+        return
+    from .object_types import get_object_type_by_name
+
+    definition = await get_object_type_by_name(pool, tenant_id, target_object_type) or {}
+    property_types = definition.get("property_types") or {}
+    for edit in edits:
+        if not is_property_edit(edit):
+            continue
+        top_property = edit["property"].split(".", 1)[0]
+        if (property_types.get(top_property) or {}).get("editable") is False:
+            raise InvalidDefinition(f"edit targets {top_property!r}, which is not editable on {target_object_type!r}")
+
+
+async def _write_action_type(
+    pool, tenant_id, name, target_object_type, target_interface, required_permission, risk_level,
+    description, parameters, edits, submission_criteria, function_side_effect, writeback_dataset,
+    edit_function, sections, classes, dep, notify_webhook,
+) -> None:
     await pool.execute(
         """
         INSERT INTO action_type
@@ -325,7 +422,6 @@ async def create_action_type(
         dep["lifecycle_status"], dep["deprecation_reason"], dep["deprecation_deadline"], dep["replacement_urn"],
         notify_webhook,
     )
-    return await get_action_type(pool, tenant_id, name)
 
 
 def _parse_action_type_row(row: asyncpg.Record) -> dict:

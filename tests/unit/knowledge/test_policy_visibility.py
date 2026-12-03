@@ -75,3 +75,19 @@ def test_opa_down_masks_and_caches_the_denial() -> None:
     assert asyncio.run(policy.confidential_visible(_principal("FR"))) is False
     assert asyncio.run(policy.confidential_visible(_principal("FR"))) is False
     assert authz.calls == 1
+
+
+class _LevelAuthz:
+    def __init__(self, allowed: dict[str, set[str]]):
+        self.allowed = allowed
+
+    async def check_abac(self, principal: Principal, resource: dict) -> bool:
+        return principal.country in self.allowed[resource["classification"]]
+
+
+def test_restricted_is_its_own_level() -> None:
+    policy.bind_authz(_LevelAuthz({"confidential": {"FR", "DE"}, "restricted": {"FR"}}))
+    assert asyncio.run(policy.hidden_levels(_principal("FR"))) == set()
+    assert asyncio.run(policy.hidden_levels(_principal("DE"))) == {"restricted"}
+    assert asyncio.run(policy.hidden_levels(_principal("JP"))) == {"confidential", "restricted"}
+    assert asyncio.run(policy.level_visible(_principal("JP"), "internal")) is True

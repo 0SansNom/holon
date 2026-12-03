@@ -21,6 +21,7 @@ _SUFFIX_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^/actionTypes(.*)$"), r"/action-types\1"),
     (re.compile(r"^/objectSets(.*)$"), r"/object-sets\1"),
     (re.compile(r"^/objects(/.*)?$"), r"/objects\1"),
+    (re.compile(r"^/versions(.*)$"), r"/ontology-versions\1"),
 ]
 
 

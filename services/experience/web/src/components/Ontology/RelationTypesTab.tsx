@@ -231,6 +231,11 @@ export function RelationTypesTab() {
               <Tag minimal>{rt.cardinality}</Tag>
               <Tag minimal>{rt.storage_kind ?? "foreign_key"}</Tag>
               <Tag minimal>{rt.lifecycle_status ?? "experimental"}</Tag>
+              {rt.effective_lifecycle_status && rt.effective_lifecycle_status !== (rt.lifecycle_status ?? "experimental") && (
+                <Tag minimal intent="warning" title="Capped by an endpoint ObjectType's status">
+                  effectively {rt.effective_lifecycle_status}
+                </Tag>
+              )}
               {rt.project_urn && (
                 <Tag minimal icon="folder-close">
                   project

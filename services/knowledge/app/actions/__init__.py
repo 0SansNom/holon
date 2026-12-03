@@ -38,6 +38,7 @@ from holon_common import Principal, build_urn, outbox
 
 from .approval import (
     APPROVAL_TTL,
+    assert_not_self_approval,
     get_approval,
     list_approvals,
     reject_action,
@@ -55,6 +56,9 @@ from .declarative import (
     revert_declarative_action,
     validate_generic_action,
 )
+from .declarative_edits import _bind_invocation_id
+from .effects import enqueue_effects
+from .effects import run_forever as run_effects_forever
 from .hardcoded import (
     _event,
     WORKFLOW_ENGINE_URN_NAME,
@@ -74,6 +78,7 @@ __all__ = [
     "compensate_from_workflow_engine",
     "sweep_expired_approvals",
     "sweep_expired_approvals_forever",
+    "run_effects_forever",
     "get_approval",
     "list_approvals",
     "list_instance_timeline",
@@ -112,47 +117,52 @@ async def _get_action_definition(pool: asyncpg.Pool, tenant_id: str, action_name
     }
 
 
-async def _invoke_function_side_effect(
-    pool: asyncpg.Pool, *, tenant_id: str, workspace_id: str, action_name: str, instance_id
+async def _lock_and_recheck(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    workspace_id: str,
+    definition: dict,
+    object_type: Optional[str],
+    instance_id: Optional[str],
+    principal: Optional[Principal],
 ) -> None:
-    """A Function side effect is optional operational enrichment, never a
-    consistency-critical step — always runs *after* `_apply_now`'s own
-    transaction, best-effort.
-    """
-    definition = await _get_action_definition(pool, tenant_id, action_name)
-    function_name = (definition or {}).get("function_side_effect")
-    if function_name is None:
+    """Serializes Actions on one instance for the rest of the transaction,
+    then re-evaluates submission criteria against its current state — a
+    concurrent Action may have changed it since validation. With no
+    `principal` (an approver applying someone else's request), principal
+    criteria were checked at request time and only the instance is
+    re-checked."""
+    if object_type is None or instance_id is None:
         return
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"action-instance:{tenant_id}:{object_type}:{instance_id}",
+    )
+    criteria = definition["_declarative"].get("submission_criteria") or []
+    if not criteria:
+        return
+    from .. import ontology
+    from .declarative_criteria import _evaluate_criteria
 
-    from .. import function_registry, ontology, serving_store
-
-    try:
-        registration = await function_registry.find_active_function_by_name(pool, function_name)
-        if registration is None:
-            logger.warning(
-                "action %s's function_side_effect %r is not a registered, active Function plugin — skipping",
-                action_name, function_name,
-            )
-            return
-        target_object_type = definition["target_object_type"]
-        object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, target_object_type)
-        object_type = await ontology.get_object_type(pool, object_type_urn)
-        row = await serving_store.get_instance(pool, target_object_type, tenant_id, instance_id)
-        if object_type is None or row is None:
-            return
-        translated = {camel: row.get(source_col) for camel, source_col in object_type["property_mapping"].items()}
-        plugin = function_registry.load_function_plugin(registration["manifest"])
-        result = await plugin.call(**translated)
-        logger.info(
-            "action %s's function_side_effect %r produced %r for %s/%s",
-            action_name, function_name, result, target_object_type, instance_id,
-        )
-    except Exception:
-        logger.exception(
-            "action %s's function_side_effect %r failed for instance %s — the action itself already "
-            "committed and is unaffected",
-            action_name, function_name, instance_id,
-        )
+    row = await _get_unmasked_instance(conn, object_type, tenant_id, workspace_id, instance_id)
+    if row is None:
+        raise LookupError(f"{object_type}/{instance_id} not found")
+    object_type_def = await ontology.get_object_type_by_name(conn, tenant_id, object_type)
+    error = _evaluate_criteria(
+        row,
+        criteria,
+        principal=principal,
+        property_mapping=(object_type_def or {}).get("property_mapping") or {},
+        skip_principal=principal is None,
+    )
+    if error is not None:
+        raise ActionValidationError({
+            "result": "INVALID",
+            "parameters": {},
+            "submissionCriteriaResult": "INVALID",
+            "messages": [error],
+        })
 
 
 async def _resolve_function_backed_edits(
@@ -175,12 +185,11 @@ async def _resolve_function_backed_edits(
 
     action_type = definition["_declarative"]
     function_name = action_type["edit_function"]
-    registration = await function_registry.find_active_function_by_name(pool, function_name)
+    registration = await function_registry.find_active_function_by_name(pool, tenant_id, function_name)
     if registration is None:
         raise ValueError(f"{action_name}'s edit_function {function_name!r} is not a registered, active Function plugin")
 
-    object_type_urn = ontology.object_type_urn(tenant_id, workspace_id, object_type)
-    object_type_def = await ontology.get_object_type(pool, object_type_urn)
+    object_type_def = await ontology.get_object_type_by_name(pool, tenant_id, object_type)
     if object_type_def is None:
         raise LookupError(f"{object_type} not found")
     instance_row = await _get_unmasked_instance(pool, object_type, tenant_id, workspace_id, instance_id)
@@ -188,8 +197,7 @@ async def _resolve_function_backed_edits(
         raise LookupError(f"{object_type}/{instance_id} not found")
 
     translated = {camel: instance_row.get(source_col) for camel, source_col in object_type_def["property_mapping"].items()}
-    plugin = function_registry.load_function_plugin(registration["manifest"])
-    output = await plugin.call(**{**translated, **parameters})
+    output = await function_registry.call(registration, {**translated, **parameters}, tenant_id=tenant_id)
     if not isinstance(output, dict) or not output:
         raise ValueError(
             f"{action_name}'s edit_function {function_name!r} must return a non-empty {{property: value}} "
@@ -231,7 +239,6 @@ async def _apply_now(
     tenant_id: str,
     workspace_id: str,
     instance_urn: str,
-    customer_id: Optional[int],
     actor: Principal,
     reason: str,
     *,
@@ -254,16 +261,20 @@ async def _apply_now(
     definition = await _get_action_definition(pool, tenant_id, action_name)
     if definition is None:
         raise LookupError(f"unknown Action: {action_name}")
-    resolved_function_edits: Optional[dict] = None
-    if definition["_declarative"].get("edit_function"):
-        resolved_function_edits = await _resolve_function_backed_edits(
-            pool, tenant_id=tenant_id, workspace_id=workspace_id, action_name=action_name,
-            definition=definition, object_type=object_type, instance_id=instance_id,
-            parameters=parameters or {},
-        )
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _lock_and_recheck(
+                conn, tenant_id=tenant_id, workspace_id=workspace_id, definition=definition,
+                object_type=object_type, instance_id=instance_id, principal=actor,
+            )
+            resolved_function_edits: Optional[dict] = None
+            if definition["_declarative"].get("edit_function"):
+                resolved_function_edits = await _resolve_function_backed_edits(
+                    conn, tenant_id=tenant_id, workspace_id=workspace_id, action_name=action_name,
+                    definition=definition, object_type=object_type, instance_id=instance_id,
+                    parameters=parameters or {},
+                )
             action_urn = build_urn(tenant_id, "global", "action-type", action_name)
             if resolved_function_edits is not None:
                 result, prior = await _write_instance_edits(
@@ -285,32 +296,29 @@ async def _apply_now(
                 json.dumps(edits_for_invocation) if edits_for_invocation is not None else None,
                 json.dumps(prior_for_invocation) if prior_for_invocation is not None else None,
             )
+            if object_type is not None and instance_id is not None:
+                from ..action_structural import property_edit_keys
+
+                await _bind_invocation_id(
+                    conn,
+                    tenant_id=tenant_id,
+                    object_type=object_type,
+                    instance_id=instance_id,
+                    property_names=property_edit_keys(result),
+                    invocation_id=invocation_id,
+                    at=at,
+                    actor_urn=actor.urn,
+                )
+            await enqueue_effects(
+                conn, tenant_id=tenant_id, definition=definition, action_name=action_name,
+                object_type=object_type, instance_id=instance_id, instance_urn=instance_urn,
+                invocation_id=invocation_id,
+            )
             await outbox.enqueue(conn, event)
 
-    await _invoke_function_side_effect(
-        pool, tenant_id=tenant_id, workspace_id=workspace_id, action_name=action_name,
-        instance_id=instance_id if instance_id is not None else customer_id,
-    )
-
     from .metrics import ACTION_EVENTS
-    from .notify import deliver_action_notification
 
     ACTION_EVENTS.labels("applied", action_name).inc()
-    try:
-        webhook = definition["_declarative"].get("notify_webhook")
-        await deliver_action_notification(
-            webhook_url=webhook,
-            event="knowledge.action.invoked",
-            payload={
-                "action_name": action_name,
-                "instance_urn": instance_urn,
-                "tenant_id": tenant_id,
-                "status": "applied",
-                "invocation_id": invocation_id,
-            },
-        )
-    except Exception:
-        logger.exception("action notification delivery raised unexpectedly")
 
     from holon_common.audit import emit_audit
     from ..action_structural import split_result_for_response
@@ -348,22 +356,13 @@ async def approve_action(
     preview = await pool.fetchrow("SELECT * FROM action_approval WHERE id = $1", approval_id)
     if preview is None:
         raise LookupError(f"approval {approval_id} not found")
+    from holon_common.urn import parse as parse_urn
+
+    workspace_id = parse_urn(preview["instance_urn"]).workspace
 
     definition = await _get_action_definition(pool, preview["tenant_id"], preview["action_name"])
     if definition is None:
         raise LookupError(f"unknown Action: {preview['action_name']}")
-    resolved_function_edits: Optional[dict] = None
-    if definition["_declarative"].get("edit_function"):
-        preview_object_type, preview_instance_id = _object_type_and_instance_id_from_instance_urn(preview["instance_urn"])
-        preview_parameters = preview["parameters"]
-        if isinstance(preview_parameters, str):
-            preview_parameters = json.loads(preview_parameters)
-        resolved_function_edits = await _resolve_function_backed_edits(
-            pool, tenant_id=preview["tenant_id"], workspace_id=workspace_id, action_name=preview["action_name"],
-            definition=definition, object_type=preview_object_type, instance_id=preview_instance_id,
-            parameters=preview_parameters or {},
-        )
-
     async with pool.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow("SELECT * FROM action_approval WHERE id = $1 FOR UPDATE", approval_id)
@@ -373,6 +372,7 @@ async def approve_action(
                 raise ValueError(f"approval {approval_id} is already {row['status']}")
             if row["expires_at"] < datetime.now(timezone.utc):
                 raise ValueError(f"approval {approval_id} has expired")
+            assert_not_self_approval(row["requested_by_urn"], decider.urn)
 
             action_name = row["action_name"]
             tenant_id = row["tenant_id"]
@@ -382,6 +382,20 @@ async def approve_action(
 
             writeback_edits: Optional[dict] = None
             object_type, instance_id = _object_type_and_instance_id_from_instance_urn(instance_urn)
+            await _lock_and_recheck(
+                conn, tenant_id=tenant_id, workspace_id=workspace_id, definition=definition,
+                object_type=object_type, instance_id=instance_id, principal=None,
+            )
+            resolved_function_edits: Optional[dict] = None
+            if definition["_declarative"].get("edit_function"):
+                stored_parameters = row["parameters"]
+                if isinstance(stored_parameters, str):
+                    stored_parameters = json.loads(stored_parameters)
+                resolved_function_edits = await _resolve_function_backed_edits(
+                    conn, tenant_id=tenant_id, workspace_id=workspace_id, action_name=action_name,
+                    definition=definition, object_type=object_type, instance_id=instance_id,
+                    parameters=stored_parameters or {},
+                )
             action_urn = build_urn(tenant_id, "global", "action-type", action_name)
             if resolved_function_edits is not None:
                 result, prior = await _write_instance_edits(
@@ -409,11 +423,24 @@ async def approve_action(
                 decider.urn, at, note, approval_id,
             )
             invocation_id = await conn.fetchval(
-                "INSERT INTO action_invocation (tenant_id, action_name, instance_urn, actor_urn, actor_type, reason, edits, prior_values) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb) RETURNING id",
+                "INSERT INTO action_invocation (tenant_id, action_name, instance_urn, actor_urn, actor_type, reason, edits, prior_values, approval_id) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9) RETURNING id",
                 tenant_id, action_name, instance_urn, decider.urn, decider.type, reason,
                 json.dumps(edits_for_invocation) if edits_for_invocation is not None else None,
                 json.dumps(prior_for_invocation) if prior_for_invocation is not None else None,
+                approval_id,
+            )
+            from ..action_structural import property_edit_keys
+
+            await _bind_invocation_id(
+                conn,
+                tenant_id=tenant_id,
+                object_type=object_type,
+                instance_id=instance_id,
+                property_names=property_edit_keys(result),
+                invocation_id=invocation_id,
+                at=at,
+                actor_urn=decider.urn,
             )
             event_payload = {"action_name": action_name, "instance_urn": instance_urn, "reason": reason, "approval_id": approval_id}
             if writeback_edits is not None:
@@ -425,6 +452,11 @@ async def approve_action(
                 instance_urn=instance_urn,
                 actor=decider,
                 payload=event_payload,
+            )
+            await enqueue_effects(
+                conn, tenant_id=tenant_id, definition=definition, action_name=action_name,
+                object_type=object_type, instance_id=instance_id, instance_urn=instance_urn,
+                invocation_id=invocation_id,
             )
             await outbox.enqueue(conn, event)
 
@@ -462,6 +494,9 @@ async def compensate_from_workflow_engine(pool: asyncpg.Pool, *, approval_id: in
         raise ValueError(f"approval {approval_id} is {row['status']}, not approved — nothing to compensate")
 
     instance_urn = row["instance_urn"]
+    from holon_common.urn import parse as parse_urn
+
+    workspace_id = parse_urn(instance_urn).workspace
     decider = Principal(
         urn=build_urn(row["tenant_id"], "global", "service-account", WORKFLOW_ENGINE_URN_NAME),
         type="service_account",

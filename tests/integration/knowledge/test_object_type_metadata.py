@@ -166,5 +166,5 @@ def test_publish_rejects_primary_key_change_when_active(msmith_token: str) -> No
         ontology_url(f"/objectTypes/Customer/versions/{bad_draft['version']}/publish"),
         token=msmith_token,
     )
-    assert status == 400, refused
+    assert status == 409, refused
     assert "primary_key" in str(refused), refused

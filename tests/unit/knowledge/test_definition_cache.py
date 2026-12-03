@@ -38,6 +38,21 @@ def test_invalidate_object_type_drops_list_and_props() -> None:
     assert definition_cache.get(definition_cache.object_type_dataset_key("acme", "hl:acme:main:dataset:customers")) is None
 
 
+def test_epoch_change_drops_only_that_tenant() -> None:
+    urn = "hl:acme:main:object-type:Customer"
+    other = "hl:other:main:object-type:Customer"
+    definition_cache.put(definition_cache.object_type_key(urn), {"name": "Customer"})
+    definition_cache.put(definition_cache.object_type_key(other), {"name": "Customer"})
+    definition_cache.observe_epoch("acme", 1)
+    assert definition_cache.get(definition_cache.object_type_key(urn)) is None
+    assert definition_cache.get(definition_cache.object_type_key(other)) == {"name": "Customer"}
+    definition_cache.put(definition_cache.object_type_key(urn), {"name": "Customer"})
+    definition_cache.observe_epoch("acme", 1)
+    assert definition_cache.get(definition_cache.object_type_key(urn)) == {"name": "Customer"}
+    definition_cache.observe_epoch("acme", 2)
+    assert definition_cache.get(definition_cache.object_type_key(urn)) is None
+
+
 def test_has_is_false_after_expiry(monkeypatch) -> None:
     definition_cache.put("k", {"ok": True}, ttl_seconds=0.0)
     assert definition_cache.has("k") is False

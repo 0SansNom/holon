@@ -55,15 +55,21 @@ def _evaluate_criteria(
     criteria: list[dict],
     *,
     principal: Optional[Principal] = None,
+    property_mapping: Optional[dict] = None,
+    skip_principal: bool = False,
 ) -> Optional[str]:
     """Evaluate submission criteria. Flat list = implicit AND.
 
     Leaf kinds: property comparison, principal field comparison.
     Groups: ``all`` / ``any``. Optional ``message`` overrides the default
-    failure string.
+    failure string. `instance_row` is keyed by source column;
+    `property_mapping` resolves a criterion's property to its column.
+    `skip_principal` passes principal criteria (re-checking only the
+    instance's state, e.g. when an approver applies a request).
     """
+    context = {"mapping": property_mapping or {}, "skip_principal": skip_principal}
     for criterion in criteria:
-        error = _evaluate_one_criterion(instance_row, criterion, principal=principal)
+        error = _evaluate_one_criterion(instance_row, criterion, principal=principal, context=context)
         if error is not None:
             return error
     return None
@@ -73,25 +79,29 @@ def _evaluate_one_criterion(
     criterion: dict,
     *,
     principal: Optional[Principal],
+    context: Optional[dict] = None,
 ) -> Optional[str]:
+    context = context or {"mapping": {}, "skip_principal": False}
     custom = criterion.get("message")
 
     if "all" in criterion:
         for child in criterion["all"]:
-            err = _evaluate_one_criterion(instance_row, child, principal=principal)
+            err = _evaluate_one_criterion(instance_row, child, principal=principal, context=context)
             if err is not None:
                 return custom or err
         return None
     if "any" in criterion:
         errors: list[str] = []
         for child in criterion["any"]:
-            err = _evaluate_one_criterion(instance_row, child, principal=principal)
+            err = _evaluate_one_criterion(instance_row, child, principal=principal, context=context)
             if err is None:
                 return None
             errors.append(err)
         return custom or (errors[0] if errors else "submission criterion failed: any")
 
     if "principal" in criterion:
+        if context["skip_principal"]:
+            return None
         if principal is None:
             return custom or "submission criterion failed: principal unavailable"
         field = criterion["principal"]
@@ -103,19 +113,21 @@ def _evaluate_one_criterion(
         except (TypeError, KeyError):
             passed = False
         if not passed:
-            return custom or f"submission criterion failed: principal.{field} {operator} {expected!r} (actual: {actual!r})"
+            return custom or f"submission criterion failed: principal.{field} {operator} {expected!r}"
         return None
 
     property_name = criterion["property"]
     operator = criterion["operator"]
     expected = criterion["value"]
-    actual = instance_row.get(property_name)
+    from ..ontology.properties import resolve_property_value
+
+    actual = resolve_property_value(instance_row, property_name, context["mapping"])
     try:
         passed = _OPERATORS[operator](actual, expected)
     except TypeError:
         passed = False
     if not passed:
-        return custom or f"submission criterion failed: {property_name} {operator} {expected!r} (actual: {actual!r})"
+        return custom or f"submission criterion failed: {property_name} {operator} {expected!r}"
     return None
 
 def _deep_set(obj: dict, path: list[str], value: Any) -> dict:

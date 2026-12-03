@@ -7,6 +7,7 @@ from typing import Any, Optional
 import asyncpg
 from holon_common import build_urn
 
+from .errors import InvalidDefinition, UnknownReference
 from . import value_types as value_types_module
 from .render_hints import normalize_render_hints
 from .shared_property_detach import (  # noqa: F401
@@ -17,6 +18,9 @@ from .shared_property_detach import (  # noqa: F401
     _property_types_reference_spt,
 )
 from .type_classes import normalize_type_classes
+from .urns import validate_definition_name
+from .events import emits
+from .governance import governed
 
 
 _ALLOWED_VISIBILITY = frozenset({"prominent", "normal", "hidden"})
@@ -36,20 +40,20 @@ def _row_to_dict(row: asyncpg.Record) -> dict:
 
 def _validate_struct_properties(struct_properties: dict[str, Any]) -> None:
     if not struct_properties:
-        raise ValueError("struct_properties must be a non-empty object")
+        raise InvalidDefinition("struct_properties must be a non-empty object")
     for field_name, rule in struct_properties.items():
         if not isinstance(field_name, str) or not field_name.strip():
-            raise ValueError("struct field names must be non-empty strings")
+            raise InvalidDefinition("struct field names must be non-empty strings")
         if not isinstance(rule, dict) or rule.get("kind") not in ("value_type", "shared_property_type"):
-            raise ValueError(
+            raise InvalidDefinition(
                 f"struct field {field_name!r} must be a value_type or shared_property_type leaf"
             )
         if "description" in rule and not isinstance(rule["description"], str):
-            raise ValueError(f"struct field {field_name!r}: description must be a string")
+            raise InvalidDefinition(f"struct field {field_name!r}: description must be a string")
         if "main_field" in rule and not isinstance(rule["main_field"], bool):
-            raise ValueError(f"struct field {field_name!r}: main_field must be a boolean")
+            raise InvalidDefinition(f"struct field {field_name!r}: main_field must be a boolean")
         if "column" in rule:
-            raise ValueError(
+            raise InvalidDefinition(
                 f"struct field {field_name!r}: column mapping belongs on ObjectType property_types, "
                 f"not on a Shared Property Type definition"
             )
@@ -62,11 +66,11 @@ def _normalize_metadata(
     property_format: Optional[dict] = None,
 ) -> tuple[str, list[str], list[str], Optional[dict]]:
     if visibility not in _ALLOWED_VISIBILITY:
-        raise ValueError(f"visibility must be one of {sorted(_ALLOWED_VISIBILITY)}")
+        raise InvalidDefinition(f"visibility must be one of {sorted(_ALLOWED_VISIBILITY)}")
     hints = normalize_render_hints(render_hints, default=["searchable"])
     classes = normalize_type_classes(type_classes)
     if property_format is not None and not isinstance(property_format, dict):
-        raise ValueError("property_format must be an object")
+        raise InvalidDefinition("property_format must be an object")
     return visibility, hints, classes, property_format
 
 def _normalize_aliases(aliases: Optional[list[str]]) -> list[str]:
@@ -74,7 +78,7 @@ def _normalize_aliases(aliases: Optional[list[str]]) -> list[str]:
     if aliases is None:
         return []
     if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
-        raise ValueError("aliases must be a list of strings")
+        raise InvalidDefinition("aliases must be a list of strings")
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in aliases:
@@ -82,7 +86,7 @@ def _normalize_aliases(aliases: Optional[list[str]]) -> list[str]:
         if not term:
             continue
         if len(term) > 128:
-            raise ValueError(f"alias too long ({len(term)} > 128): {term!r}")
+            raise InvalidDefinition(f"alias too long ({len(term)} > 128): {term!r}")
         key = term.casefold()
         if key in seen:
             continue
@@ -90,6 +94,12 @@ def _normalize_aliases(aliases: Optional[list[str]]) -> list[str]:
         cleaned.append(term)
     return cleaned
 
+async def _previous_shared_property_type(arguments: dict) -> Optional[dict]:
+    return await get_shared_property_type(arguments["pool"], arguments["tenant_id"], arguments["api_name"])
+
+
+@governed
+@emits("shared_property_types", "created")
 async def create_shared_property_type(
     pool: asyncpg.Pool,
     *,
@@ -106,8 +116,9 @@ async def create_shared_property_type(
     aliases: Optional[list[str]] = None,
     project_urn: Optional[str] = None,
 ) -> dict:
+    validate_definition_name(api_name, kind="SharedPropertyType")
     if struct_properties is not None and value_type:
-        raise ValueError("provide either value_type or struct_properties, not both")
+        raise InvalidDefinition("provide either value_type or struct_properties, not both")
     visibility, hints, classes, fmt = _normalize_metadata(
         visibility=visibility,
         render_hints=render_hints,
@@ -119,23 +130,23 @@ async def create_shared_property_type(
 
     if struct_properties is not None:
         if not isinstance(struct_properties, dict):
-            raise ValueError("struct_properties must be an object")
+            raise InvalidDefinition("struct_properties must be an object")
         _validate_struct_properties(struct_properties)
         for field_name, rule in struct_properties.items():
             if rule["kind"] == "value_type":
                 if await value_types_module.get_value_type(pool, tenant_id, rule.get("value_type")) is None:
-                    raise ValueError(
+                    raise UnknownReference(
                         f"struct field {field_name!r} names unknown value_type {rule.get('value_type')!r}"
                     )
             else:
                 leaf_spt = rule.get("shared_property_type")
                 nested = await get_shared_property_type(pool, tenant_id, leaf_spt)
                 if nested is None:
-                    raise ValueError(
+                    raise UnknownReference(
                         f"struct field {field_name!r} names unknown shared_property_type {leaf_spt!r}"
                     )
                 if nested.get("struct_properties"):
-                    raise ValueError(
+                    raise InvalidDefinition(
                         f"struct field {field_name!r}: cannot nest a struct-typed shared property"
                     )
         await pool.execute(
@@ -159,9 +170,9 @@ async def create_shared_property_type(
         )
     else:
         if not value_type:
-            raise ValueError("value_type is required unless struct_properties is provided")
+            raise InvalidDefinition("value_type is required unless struct_properties is provided")
         if await value_types_module.get_value_type(pool, tenant_id, value_type) is None:
-            raise ValueError(f"unknown value_type: {value_type!r}")
+            raise UnknownReference(f"unknown value_type: {value_type!r}")
         await pool.execute(
             """
             INSERT INTO shared_property_type
@@ -183,6 +194,8 @@ async def create_shared_property_type(
         )
     return await get_shared_property_type(pool, tenant_id, api_name)
 
+@governed
+@emits("shared_property_types", "updated", previous=_previous_shared_property_type)
 async def update_shared_property_type(
     pool: asyncpg.Pool,
     *,
@@ -207,7 +220,7 @@ async def update_shared_property_type(
     """
     current = await get_shared_property_type(pool, tenant_id, api_name)
     if current is None:
-        raise ValueError(f"unknown shared property type: {api_name!r}")
+        raise UnknownReference(f"unknown shared property type: {api_name!r}")
 
     new_display_name = current["display_name"] if display_name is None else display_name
     new_description = current["description"] if description is None else description
@@ -270,7 +283,7 @@ async def list_shared_property_types(pool: asyncpg.Pool, tenant_id: str) -> list
 async def list_shared_property_type_usage(pool: asyncpg.Pool, tenant_id: str, api_name: str) -> list[dict]:
     """ObjectTypes (live) that reference this SPT in property_types."""
     if await get_shared_property_type(pool, tenant_id, api_name) is None:
-        raise ValueError(f"unknown shared property type: {api_name!r}")
+        raise UnknownReference(f"unknown shared property type: {api_name!r}")
     rows = await pool.fetch(
         """
         SELECT name, property_types
@@ -288,13 +301,15 @@ async def list_shared_property_type_usage(pool: asyncpg.Pool, tenant_id: str, ap
             usage.append({"object_type": row["name"]})
     return usage
 
+@governed
+@emits("shared_property_types", "deleted", previous=_previous_shared_property_type)
 async def delete_shared_property_type(
     pool: asyncpg.Pool, *, tenant_id: str, api_name: str
 ) -> dict:
     """Delete shared property type and detach references from ObjectTypes."""
     current = await get_shared_property_type(pool, tenant_id, api_name)
     if current is None:
-        raise ValueError(f"unknown shared property type: {api_name!r}")
+        raise UnknownReference(f"unknown shared property type: {api_name!r}")
     usage = await list_shared_property_type_usage(pool, tenant_id, api_name)
     detached: list[str] = []
     async with pool.acquire() as conn:

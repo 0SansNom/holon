@@ -11,12 +11,11 @@ from pydantic import BaseModel
 
 from holon_common import HolonError, Principal
 
-from ... import catalog, ontology
+from ... import ontology
 from ... import core
+from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_relation_type,
-    _link_relation_type_to_project,
-    _seed_relation_type_authz,
     _validate_optional_project_urn,
 )
 
@@ -97,8 +96,8 @@ async def update_relation_type(
     here — they're the structural identity of the link. See
     `ontology/relation_types.py`'s `update_relation_type` docstring.
     """
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    current = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    current = await ontology.get_relation_type(core.pool, urn) if urn else None
     if current is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "write")
@@ -137,22 +136,14 @@ async def update_relation_type(
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('RelationTypeValidationFailed', str(exc)) from exc
-    await catalog.sync_join_links_after_relation_change(
-        core.pool, updated, core.ICEBERG_CONFIG, previous=current
-    )
-    if request.clear_project_urn or request.project_urn is not None:
-        try:
-            await _link_relation_type_to_project(updated["urn"], updated.get("project_urn"))
-        except Exception as exc:
-            raise HolonError.unavailable('Unavailable', f"RelationType updated but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'RelationTypeValidationFailed') from exc
     return updated
 
 
 @router.get("/relation-types/{name}")
 async def get_relation_type(name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -163,8 +154,8 @@ async def get_relation_type(name: str, principal: Principal = Depends(core.curre
 async def get_relation_type_permissions(
     name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -197,8 +188,8 @@ async def get_relation_type_writeback_status(
     """
     from ... import link_overlays
 
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    relation_type = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    relation_type = await ontology.get_relation_type(core.pool, urn) if urn else None
     if relation_type is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "read")
@@ -232,8 +223,8 @@ async def get_relation_type_writeback_status(
 async def delete_relation_type(
     name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)
 ) -> dict:
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, name)
-    current = await ontology.get_relation_type(core.pool, urn)
+    urn = await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, name)
+    current = await ontology.get_relation_type(core.pool, urn) if urn else None
     if current is None:
         raise HolonError.not_found('RelationTypeNotFound', f"unknown RelationType: {name}")
     await _authorize_relation_type(principal, urn, "approve")
@@ -245,23 +236,7 @@ async def delete_relation_type(
             name=name,
         )
     except ValueError as exc:
-        detail = str(exc)
-        status = 404 if detail.startswith("unknown") else 400
-        raise HolonError.from_http(status, detail, error_name='RelationTypeValidationFailed') from exc
-    try:
-        await core.authz.delete_relationship(
-            resource_type="relation_type",
-            resource_urn=urn,
-            relation="parent_workspace",
-            subject_type="workspace",
-            subject_urn=ontology.workspace_urn(principal.tenant_id, workspace_id),
-        )
-    except Exception:
-        logger.exception("SpiceDB parent_workspace cleanup failed for deleted RelationType %s", urn)
-    try:
-        await _link_relation_type_to_project(urn, None)
-    except Exception:
-        logger.exception("SpiceDB parent_project cleanup failed for deleted RelationType %s", urn)
+        raise ontology_http_error(exc, "RelationTypeValidationFailed") from exc
     return {"name": name, "deleted": True}
 
 
@@ -282,8 +257,7 @@ async def create_relation_type(request: RelationTypeRequest, principal: Principa
     if not decision.allowed:
         raise HolonError.forbidden("PermissionDenied", decision.reason)
 
-    urn = ontology.relation_type_urn(principal.tenant_id, workspace_id, request.name)
-    if await ontology.get_relation_type(core.pool, urn) is not None:
+    if await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('RelationTypeAlreadyExists', f"RelationType already exists: {request.name}")
 
     project_urn = await _validate_optional_project_urn(request.project_urn)
@@ -321,18 +295,5 @@ async def create_relation_type(request: RelationTypeRequest, principal: Principa
             replacement_urn=request.replacement_urn,
         )
     except ValueError as exc:
-        raise HolonError.invalid_argument('RelationTypeValidationFailed', str(exc)) from exc
-    await catalog.sync_join_links_after_relation_change(
-        core.pool, created, core.ICEBERG_CONFIG
-    )
-    await _seed_relation_type_authz(
-        tenant_id=principal.tenant_id,
-        workspace_id=workspace_id,
-        urn=created["urn"],
-        name=created["name"],
-    )
-    try:
-        await _link_relation_type_to_project(created["urn"], created.get("project_urn"))
-    except Exception as exc:
-        raise HolonError.unavailable('Unavailable', f"RelationType created but SpiceDB parent_project reconcile failed: {exc}",) from exc
+        raise ontology_http_error(exc, 'RelationTypeValidationFailed') from exc
     return created
