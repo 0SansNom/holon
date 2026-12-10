@@ -224,5 +224,28 @@ def test_rollback_undoes_external_writes_under_the_lock(monkeypatch):
 
     asyncio.run(run())
     assert events == ["undo", "unlock"]
+
+    class _DeadTx(_Tx):
+        async def rollback(self):
+            raise ConnectionError("connection lost")
+
+    class _DeadConn(_Conn):
+        def transaction(self):
+            return _DeadTx()
+
+    async def acquire_dead(pool, key, deadline):
+        return _DeadConn()
+
+    monkeypatch.setattr(governance, "_acquire", acquire_dead)
+    events.clear()
+
+    async def run_dead():
+        with pytest.raises(ConnectionError):
+            async with governance.ontology_write_lock(_Pool(), "acme"):
+                governance.on_rollback(undo_ok)
+                raise ValueError("write failed")
+
+    asyncio.run(run_dead())
+    assert events == ["undo", "unlock"]
     with pytest.raises(RuntimeError):
         governance.on_rollback(undo_ok)

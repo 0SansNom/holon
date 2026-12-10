@@ -270,13 +270,15 @@ async def ontology_write_lock(
                 committing = True
                 await transaction.commit()
             except BaseException:
-                if not committing:
-                    await transaction.rollback()
-                for undo in reversed(hold.on_rollback):
-                    try:
-                        await undo()
-                    except Exception:
-                        logger.exception("could not undo an external write of a rolled-back ontology write")
+                try:
+                    if not committing:
+                        await transaction.rollback()
+                finally:
+                    for undo in reversed(hold.on_rollback):
+                        try:
+                            await undo()
+                        except Exception:
+                            logger.exception("could not undo an external write of a rolled-back ontology write")
                 from . import definition_cache
 
                 definition_cache.drop_tenant(tenant_id)
