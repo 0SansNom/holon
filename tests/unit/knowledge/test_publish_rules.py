@@ -756,3 +756,27 @@ def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
     assert calls == []
     asyncio.run(publishing.run_publish_validations(None, checked_project_urn=None, **common))
     assert calls == [project]
+
+
+def test_a_link_path_that_reaches_no_object_type_is_refused(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        derived, "walk_link_path", lambda *_args: SimpleNamespace(broken_hop=None, broken_at=None, end_urn=None)
+    )
+    spec = {"total": {"kind": "link_aggregate", "aggregate": "sum", "path": ["orders"], "property": "amount"}}
+    _raises(lambda: _derived(monkeypatch, spec), "does not reach an ObjectType")
+
+
+def test_a_nested_rule_that_is_not_an_object_is_refused(monkeypatch):
+    _raises(
+        lambda: _types(monkeypatch, {"address": {"kind": "struct", "properties": {"city": "text"}}}),
+        "must be an object",
+    )
+
+
+def test_date_ranges_compare_dates():
+    row = {"name": "Due", "base_type": "date", "constraints": [{"kind": "range", "min": "2024-01-01"}]}
+    values._validate_constraints("date", row["constraints"])
+    assert values.validate_value("2024-01-02", row) is None
+    assert values.validate_value("2023-12-31", row)
