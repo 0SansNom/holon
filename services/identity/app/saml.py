@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 # Common SAML attribute names IdPs actually send, normalized onto the
@@ -35,14 +36,24 @@ def _sp_private_key() -> str:
     return raw
 
 
+# Remote IdP metadata is fetched once per TTL, not on every login.
+_IDP_METADATA_TTL_SECONDS = 3600.0
+_idp_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
 def _idp_settings() -> dict[str, Any]:
     from onelogin.saml2.idp_metadata_parser import OneLogin_Saml2_IdPMetadataParser
 
     xml = os.environ.get("HOLON_SAML_IDP_METADATA_XML")
+    key = ("xml", xml) if xml else ("url", os.environ["HOLON_SAML_IDP_METADATA_URL"])
+    cached = _idp_cache.get(key)
+    if cached is not None and time.monotonic() - cached[0] < _IDP_METADATA_TTL_SECONDS:
+        return cached[1]
     if xml:
         parsed = OneLogin_Saml2_IdPMetadataParser.parse(xml)
     else:
-        parsed = OneLogin_Saml2_IdPMetadataParser.parse_remote(os.environ["HOLON_SAML_IDP_METADATA_URL"])
+        parsed = OneLogin_Saml2_IdPMetadataParser.parse_remote(key[1])
+    _idp_cache[key] = (time.monotonic(), parsed["idp"])
     return parsed["idp"]
 
 
