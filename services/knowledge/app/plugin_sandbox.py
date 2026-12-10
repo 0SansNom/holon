@@ -21,9 +21,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,16 +107,40 @@ def _identity() -> dict:
     return {}
 
 
+def _kill_session(process: subprocess.Popen) -> None:
+    """Kills the plugin and every process it started (its own session),
+    which would otherwise keep its pipes open."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    try:
+        process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        process.wait()
+
+
 async def spawn(
     request: dict, *, tenant_id: str, token: str, timeout: float, database_url: str | None = None
 ) -> Any:
     """Runs one plugin operation in a fresh process on this host. The
     process is started and awaited in a worker thread with the standard
-    library's subprocess, whatever event loop serves the caller."""
+    library's subprocess, whatever event loop serves the caller. Time spent
+    waiting for a free thread counts against `timeout`."""
     entry_point = request["entry_point"]
     payload = json.dumps(request).encode()
+    deadline = time.monotonic() + timeout
+
+    def overrun() -> TimeoutError:
+        return TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s")
 
     def run() -> tuple[int, bytes, bytes]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise overrun()
         process = subprocess.Popen(
             [sys.executable, "-m", "app.plugin_runner"],
             stdin=subprocess.PIPE,
@@ -127,11 +153,10 @@ async def spawn(
             **_identity(),
         )
         try:
-            out, err = process.communicate(payload, timeout=timeout)
+            out, err = process.communicate(payload, timeout=remaining)
         except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.communicate()
-            raise TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s") from exc
+            _kill_session(process)
+            raise overrun() from exc
         return process.returncode, out, err
 
     returncode, out, err = await asyncio.to_thread(run)

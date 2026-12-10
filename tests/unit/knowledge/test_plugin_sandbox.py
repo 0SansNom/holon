@@ -31,6 +31,9 @@ class Probe:
     )
 
     async def call(self, **kwargs):
+        if kwargs.get("orphan"):
+            import subprocess, sys
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         if kwargs.get("sleep"):
             await asyncio.sleep(kwargs["sleep"])
         if kwargs.get("fail"):
@@ -41,6 +44,7 @@ class Probe:
             "aws": os.environ.get("AWS_SECRET_ACCESS_KEY"),
             "tenant": os.environ.get("HOLON_TENANT_ID"),
             "token": os.environ.get("HOLON_PLUGIN_TOKEN"),
+            "identity": [os.getuid(), os.getgid(), os.getgroups()],
         }
 '''
 
@@ -109,6 +113,111 @@ def test_spawn_does_not_depend_on_the_event_loop(probe) -> None:
     uvloop = pytest.importorskip("uvloop")
     outcomes = uvloop.run(plugin_sandbox.call_many(probe, [{"x": 2}], tenant_id="acme"))
     assert outcomes[0]["ok"]["seen"] == 2
+
+
+def test_the_user_switch_is_handed_to_popen(monkeypatch) -> None:
+    import os
+    import subprocess
+
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+        pid = 1
+
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+
+        def communicate(self, payload=None, timeout=None):
+            return b'{"result": "ok"}', b""
+
+    monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(subprocess, "Popen", _Done)
+    monkeypatch.setattr(plugin_sandbox, "_environment", lambda *args, **kwargs: {})
+    request = {"entry_point": "x:Y"}
+    assert asyncio.run(plugin_sandbox.spawn(request, tenant_id="acme", token="t", timeout=5)) == "ok"
+    assert (seen["user"], seen["group"], seen["extra_groups"]) == (65534, 65534, [])
+    assert seen["start_new_session"] is True
+
+
+def _readable_by_the_plugin_user(tmp_path) -> None:
+    """As root the plugin runs as an unprivileged user, who must reach the
+    probe package under pytest's private temp directory."""
+    import os
+
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    for path in (tmp_path, *tmp_path.rglob("*")):
+        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+    parent = tmp_path.parent
+    while parent != parent.parent:
+        os.chmod(parent, os.stat(parent).st_mode | 0o011)
+        parent = parent.parent
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() != 0,
+    reason="needs root on Linux",
+)
+def test_as_root_the_plugin_runs_as_the_unprivileged_user_under_uvloop(probe, tmp_path) -> None:
+    uvloop = pytest.importorskip("uvloop")
+    _readable_by_the_plugin_user(tmp_path)
+    outcomes = uvloop.run(plugin_sandbox.call_many(probe, [{}], tenant_id="acme"))
+    assert outcomes[0]["ok"]["identity"] == [65534, 65534, []]
+
+
+def test_a_timed_out_plugin_is_killed_with_the_processes_it_started(probe, tmp_path) -> None:
+    import time
+
+    _readable_by_the_plugin_user(tmp_path)
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="did not finish"):
+        asyncio.run(
+            plugin_sandbox.run("call_many", probe, {"items": [{"orphan": True, "sleep": 30}]}, tenant_id="acme", timeout=2.0)
+        )
+    assert time.monotonic() - started < 15
+
+
+def test_time_waiting_for_a_thread_counts_against_the_timeout(monkeypatch) -> None:
+    import subprocess
+
+    clock = iter([100.0, 200.0])
+    monkeypatch.setattr(plugin_sandbox, "time", type("Clock", (), {"monotonic": staticmethod(lambda: next(clock))}))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: pytest.fail("spawned after its deadline"))
+    with pytest.raises(TimeoutError, match="did not finish"):
+        asyncio.run(plugin_sandbox.spawn({"entry_point": "x:Y"}, tenant_id="acme", token="t", timeout=30))
+
+
+def test_a_session_that_will_not_close_its_pipes_is_abandoned(monkeypatch) -> None:
+    import os
+    import subprocess
+
+    events: list = []
+
+    class _Stuck:
+        pid = 4242
+        stdin = stdout = stderr = None
+
+        def __init__(self):
+            self.stdout = type("P", (), {"close": lambda self: events.append("closed")})()
+
+        def kill(self):
+            events.append("kill")
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired("plugin", timeout)
+
+        def wait(self):
+            events.append("wait")
+
+    def no_group(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", no_group)
+    plugin_sandbox._kill_session(_Stuck())
+    assert events == ["kill", "closed", "wait"]
 
 
 def test_the_service_process_is_made_non_dumpable_on_linux(monkeypatch) -> None:
