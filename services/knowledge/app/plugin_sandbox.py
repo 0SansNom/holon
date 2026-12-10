@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -90,38 +91,53 @@ def _limits(timeout: float):
         resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_LIMIT_BYTES, _MEMORY_LIMIT_BYTES))
         cpu = int(timeout) + 5
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-        if os.geteuid() == 0:
-            os.setgroups([])
-            os.setgid(_UNPRIVILEGED_ID)
-            os.setuid(_UNPRIVILEGED_ID)
 
     return apply if sys.platform.startswith("linux") else None
+
+
+def _identity() -> dict:
+    """Popen arguments that start the plugin as an unprivileged user when
+    the service runs as root (Linux). Applied by Popen itself just before
+    exec: uvloop 0.24 resets the uid after a `preexec_fn`, so a setuid
+    there fails the spawn."""
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        return {"user": _UNPRIVILEGED_ID, "group": _UNPRIVILEGED_ID, "extra_groups": []}
+    return {}
 
 
 async def spawn(
     request: dict, *, tenant_id: str, token: str, timeout: float, database_url: str | None = None
 ) -> Any:
-    """Runs one plugin operation in a fresh process on this host."""
+    """Runs one plugin operation in a fresh process on this host. The
+    process is started and awaited in a worker thread with the standard
+    library's subprocess, whatever event loop serves the caller."""
     entry_point = request["entry_point"]
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "app.plugin_runner",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(_SERVICE_ROOT),
-        env=_environment(tenant_id, token, database_url=database_url),
-        preexec_fn=_limits(timeout),
-        start_new_session=True,
-    )
-    try:
-        out, err = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), timeout)
-    except asyncio.TimeoutError as exc:
-        process.kill()
-        await process.wait()
-        raise TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s") from exc
-    if process.returncode != 0 or not out:
+    payload = json.dumps(request).encode()
+
+    def run() -> tuple[int, bytes, bytes]:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "app.plugin_runner"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(_SERVICE_ROOT),
+            env=_environment(tenant_id, token, database_url=database_url),
+            preexec_fn=_limits(timeout),
+            start_new_session=True,
+            **_identity(),
+        )
+        try:
+            out, err = process.communicate(payload, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.communicate()
+            raise TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s") from exc
+        return process.returncode, out, err
+
+    returncode, out, err = await asyncio.to_thread(run)
+    if returncode != 0 or not out:
         raise PluginError(
-            f"plugin {entry_point!r} exited with {process.returncode}: {err.decode(errors='replace')[-500:]}"
+            f"plugin {entry_point!r} exited with {returncode}: {err.decode(errors='replace')[-500:]}"
         )
     response = json.loads(out)
     if "error" in response:

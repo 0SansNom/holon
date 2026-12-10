@@ -92,17 +92,23 @@ def test_plugins_run_as_an_unprivileged_user_when_the_service_is_root(monkeypatc
     calls: list = []
     monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
     monkeypatch.setattr(resource, "setrlimit", lambda *args: calls.append("rlimit"))
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "setgroups", lambda groups: calls.append(("groups", groups)))
-    monkeypatch.setattr(os, "setgid", lambda gid: calls.append(("gid", gid)))
-    monkeypatch.setattr(os, "setuid", lambda uid: calls.append(("uid", uid)))
-    plugin_sandbox._limits(30)()
-    assert calls == ["rlimit", "rlimit", ("groups", []), ("gid", 65534), ("uid", 65534)]
-
-    calls.clear()
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
     plugin_sandbox._limits(30)()
     assert calls == ["rlimit", "rlimit"]
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert plugin_sandbox._identity() == {"user": 65534, "group": 65534, "extra_groups": []}
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert plugin_sandbox._identity() == {}
+    monkeypatch.setattr(plugin_sandbox.sys, "platform", "darwin")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert plugin_sandbox._identity() == {}
+    assert plugin_sandbox._limits(30) is None
+
+
+def test_spawn_does_not_depend_on_the_event_loop(probe) -> None:
+    uvloop = pytest.importorskip("uvloop")
+    outcomes = uvloop.run(plugin_sandbox.call_many(probe, [{"x": 2}], tenant_id="acme"))
+    assert outcomes[0]["ok"]["seen"] == 2
 
 
 def test_the_service_process_is_made_non_dumpable_on_linux(monkeypatch) -> None:
