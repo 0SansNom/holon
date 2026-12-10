@@ -1,8 +1,10 @@
--- Small tables: a plain CREATE INDEX (the runner's transaction rules out
--- CONCURRENTLY), bounded by lock_timeout so a busy table fails the boot
--- fast instead of queueing every write behind it.
+-- A plain CREATE INDEX (the runner's transaction rules out CONCURRENTLY)
+-- blocks writes to its table while it builds. lock_timeout bounds the wait
+-- for the lock, statement_timeout the build. On a large event_outbox,
+-- create the index CONCURRENTLY by hand first: IF NOT EXISTS then skips it.
 
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 
 -- The outbox relay reads unpublished rows in id order.
 CREATE INDEX IF NOT EXISTS event_outbox_unpublished_idx

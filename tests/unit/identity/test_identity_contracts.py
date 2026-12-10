@@ -110,6 +110,19 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
     saml._idp_settings()
     assert fetched == ["https://idp/meta", "https://idp/meta"]
 
+    class _FilledWhileWaiting:
+        def __enter__(self):
+            saml._idp_cache[("url", "https://idp/meta")] = (float("inf"), {"entityId": "from-other-thread"})
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(saml, "_IDP_METADATA_TTL_SECONDS", 3600.0)
+    saml._idp_cache.clear()
+    monkeypatch.setattr(saml, "_idp_refresh", _FilledWhileWaiting())
+    assert saml._idp_settings()["entityId"] == "from-other-thread"
+    assert len(fetched) == 2
+
     state = {"errors": [], "authenticated": True, "assertion_id": "aid"}
 
     class _Auth:

@@ -2,8 +2,11 @@
 -- workspace of its tenant. NOT VALID: enforced on every new write at once;
 -- rows already stored are checked below only when none would fail, so a
 -- database with older orphans still boots (and keeps them until cleaned).
+-- Writes to these tables wait for this file's transaction: lock_timeout
+-- bounds the wait for the locks, statement_timeout each scan.
 
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 
 ALTER TABLE principal ADD CONSTRAINT principal_tenant_fk
     FOREIGN KEY (tenant_id) REFERENCES tenant (tenant_id) NOT VALID;
