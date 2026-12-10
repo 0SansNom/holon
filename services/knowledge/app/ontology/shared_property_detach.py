@@ -41,12 +41,13 @@ _REFERENCE_KEYS = ("kind", "shared_property_type", "shared_property_pin", "value
 _CONTROL_KEYS = ("editable", "required", "visibility", "render_hints", "type_classes", "lifecycle_status")
 
 
-def _local_rule_from_spt(spt: dict, *, nested: bool = False) -> dict:
+def _local_rule_from_spt(spt: dict, *, nested: bool = False, in_struct: bool = False) -> dict:
     """Convert SPT definition into local property type rule. A nested rule
-    (array element, struct field) carries no top-level control metadata."""
+    (array element, struct field) carries no top-level control metadata; a
+    struct field cannot itself be a struct."""
     rule: dict[str, Any]
     if isinstance(spt.get("struct_properties"), dict) and spt["struct_properties"]:
-        if nested:
+        if in_struct:
             raise InvalidDefinition(
                 f"shared property type {spt.get('api_name')!r} is struct-typed and cannot be inlined as a nested field"
             )
@@ -68,12 +69,12 @@ def _local_rule_from_spt(spt: dict, *, nested: bool = False) -> dict:
     return rule
 
 
-def _inline_reference(reference: dict, spt: dict, *, nested: bool) -> dict:
+def _inline_reference(reference: dict, spt: dict, *, nested: bool, in_struct: bool) -> dict:
     """The local rule replacing one reference: the shared property's body as
     it was pinned at publish (else its current one), plus every setting the
     reference itself carried, with its Value Type revision kept."""
     body = reference.get("shared_property_pin") if isinstance(reference.get("shared_property_pin"), dict) else spt
-    rule = _local_rule_from_spt(body, nested=nested)
+    rule = _local_rule_from_spt(body, nested=nested, in_struct=in_struct)
     local = {key: value for key, value in reference.items() if key not in _REFERENCE_KEYS}
     if nested:
         local = {key: value for key, value in local.items() if key not in _CONTROL_KEYS}
@@ -92,13 +93,19 @@ def _references(rule: Any, api_name: str) -> bool:
 
 
 def _detach_spt_from_rule(
-    rule: dict, api_name: str, spt: dict, *, leaf_resolver: Optional[dict[str, dict]] = None, nested: bool = False
+    rule: dict,
+    api_name: str,
+    spt: dict,
+    *,
+    leaf_resolver: Optional[dict[str, dict]] = None,
+    nested: bool = False,
+    in_struct: bool = False,
 ) -> dict:
     """Rewrite one property_types rule, replacing references to `api_name`."""
     if not isinstance(rule, dict):
         return rule
     if _references(rule, api_name):
-        return _inline_reference(rule, (leaf_resolver or {}).get(api_name) or spt, nested=nested)
+        return _inline_reference(rule, (leaf_resolver or {}).get(api_name) or spt, nested=nested, in_struct=in_struct)
     kind = rule.get("kind")
     if kind == "struct":
         properties = rule.get("properties") or {}
@@ -107,7 +114,9 @@ def _detach_spt_from_rule(
         return {
             **rule,
             "properties": {
-                field_name: _detach_spt_from_rule(leaf, api_name, spt, leaf_resolver=leaf_resolver, nested=True)
+                field_name: _detach_spt_from_rule(
+                    leaf, api_name, spt, leaf_resolver=leaf_resolver, nested=True, in_struct=True
+                )
                 for field_name, leaf in properties.items()
             },
         }

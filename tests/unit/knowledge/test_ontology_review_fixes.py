@@ -163,8 +163,66 @@ def test_inlining_a_shared_property_keeps_local_settings_and_pins():
     }
 
 
-def test_a_struct_shared_property_cannot_be_inlined_as_a_field():
+def test_a_struct_shared_property_inlines_as_an_array_element_not_a_field():
     struct_spt = {"api_name": "address", "struct_properties": {"city": {"kind": "value_type", "value_type": "text"}}}
-    rule = {"kind": "array", "element": {"kind": "shared_property_type", "shared_property_type": "address"}}
+    reference = {"kind": "shared_property_type", "shared_property_type": "address"}
+    array = {"kind": "array", "element": dict(reference)}
+    assert shared_property_detach._detach_spt_from_rule(array, "address", struct_spt)["element"] == {
+        "kind": "struct",
+        "properties": {"city": {"kind": "value_type", "value_type": "text"}},
+    }
+    struct = {"kind": "struct", "properties": {"home": dict(reference)}}
     with pytest.raises(shared_property_detach.InvalidDefinition):
-        shared_property_detach._detach_spt_from_rule(rule, "address", struct_spt)
+        shared_property_detach._detach_spt_from_rule(struct, "address", struct_spt)
+
+
+def test_rollback_undoes_external_writes_under_the_lock(monkeypatch):
+    events = []
+
+    class _Tx:
+        async def start(self):
+            pass
+
+        async def commit(self):
+            raise RuntimeError("commit failed")
+
+        async def rollback(self):
+            events.append("rollback")
+
+    class _Conn:
+        def transaction(self):
+            return _Tx()
+
+        async def execute(self, sql, *args):
+            if "advisory_unlock" in sql:
+                events.append("unlock")
+
+    class _Pool:
+        async def release(self, conn):
+            pass
+
+    async def acquire(pool, key, deadline):
+        return _Conn()
+
+    async def record(conn, tenant_id, *, actor_urn):
+        pass
+
+    async def undo_ok():
+        events.append("undo")
+
+    async def undo_broken():
+        raise RuntimeError("spicedb down")
+
+    monkeypatch.setattr(governance, "_acquire", acquire)
+    monkeypatch.setattr(versions, "record_ontology_version", record)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="commit failed"):
+            async with governance.ontology_write_lock(_Pool(), "acme"):
+                governance.on_rollback(undo_ok)
+                governance.on_rollback(undo_broken)
+
+    asyncio.run(run())
+    assert events == ["undo", "unlock"]
+    with pytest.raises(RuntimeError):
+        governance.on_rollback(undo_ok)

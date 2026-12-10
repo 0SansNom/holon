@@ -58,13 +58,14 @@ SYSTEM_ACTOR = "system"
 
 
 class _Hold:
-    __slots__ = ("active", "db", "before_commit", "after_commit")
+    __slots__ = ("active", "db", "before_commit", "after_commit", "on_rollback")
 
     def __init__(self, db: "LockedPool") -> None:
         self.active = True
         self.db = db
         self.before_commit: list[Callable[[], Awaitable[None]]] = []
         self.after_commit: list[Callable[[], Awaitable[None]]] = []
+        self.on_rollback: list[Callable[[], Awaitable[None]]] = []
 
 
 class LockedPool:
@@ -189,6 +190,17 @@ def before_commit(callback: Callable[[], Awaitable[None]]) -> None:
         hold.before_commit.append(callback)
 
 
+def on_rollback(callback: Callable[[], Awaitable[None]]) -> None:
+    """Undoes an external write made inside the governed write if that
+    write rolls back. Runs before the lock is released, so it cannot undo
+    the same write made by a later, committed one."""
+    hold = _current_hold()
+    if hold is None:
+        raise RuntimeError("on_rollback outside a governed write")
+    if not _replaying.get():
+        hold.on_rollback.append(callback)
+
+
 @asynccontextmanager
 async def replaying() -> AsyncIterator[None]:
     """Writes made inside are a dry run (`registry.replay_create`): they queue
@@ -260,6 +272,11 @@ async def ontology_write_lock(
             except BaseException:
                 if not committing:
                     await transaction.rollback()
+                for undo in reversed(hold.on_rollback):
+                    try:
+                        await undo()
+                    except Exception:
+                        logger.exception("could not undo an external write of a rolled-back ontology write")
                 from . import definition_cache
 
                 definition_cache.drop_tenant(tenant_id)

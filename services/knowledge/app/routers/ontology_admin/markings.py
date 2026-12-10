@@ -12,6 +12,7 @@ from holon_common import HolonError, Principal, build_urn
 
 from ... import ontology
 from ... import core
+from ...ontology.governance import on_rollback
 from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_marking_administer,
@@ -92,12 +93,12 @@ async def create_marking(
         "relation": "admin",
         "subject_urn": principal.urn,
     }
-    granted = False
 
     async def grant_creator_admin(marking: dict) -> None:
-        nonlocal granted
         await core.authz.write_relationship(**grant)
-        granted = True
+        # A rolled-back marking must not leave this grant to a later
+        # marking of the same name.
+        on_rollback(lambda: core.authz.delete_relationship(**grant))
 
     try:
         return await ontology.create_marking(
@@ -108,17 +109,8 @@ async def create_marking(
             category_id=request.category_id,
             on_created=grant_creator_admin,
         )
-    except BaseException as exc:
-        if granted:
-            # The marking rolled back: a later marking of the same name
-            # must not inherit this grant.
-            try:
-                await core.authz.delete_relationship(**grant)
-            except Exception:
-                logger.exception("could not remove the admin grant of rolled-back marking %s", grant["resource_urn"])
-        if isinstance(exc, ValueError):
-            raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
-        raise
+    except ValueError as exc:
+        raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
 
 
 @router.get("/markings")
