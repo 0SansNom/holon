@@ -1,0 +1,125 @@
+"""Value Type range bounds and format timeouts, cache drop on a failed
+commit, and Shared Property Type detach formats."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from app.ontology import definition_cache, governance, shared_property_detach, value_type_validate, versions
+
+pytestmark = pytest.mark.unit
+
+T = "acme"
+
+
+def _value_type(base_type: str, constraints: list, **extra) -> dict:
+    return {"name": "V", "base_type": base_type, "constraints": constraints, **extra}
+
+
+@pytest.mark.parametrize(
+    "base_type,bound,message",
+    [
+        ("integer", "5", "must be a number"),
+        ("integer", True, "must be a number"),
+        ("string", -1, "non-negative integer length"),
+        ("string", 2.5, "non-negative integer length"),
+        ("date", 20240101, "ISO-8601 date string"),
+        ("timestamp", "yesterday", "not a valid ISO-8601 timestamp"),
+    ],
+)
+def test_range_bounds_must_compare_with_the_base_type(base_type, bound, message):
+    with pytest.raises(ValueError, match=message):
+        value_type_validate._validate_constraints(base_type, [{"kind": "range", "min": bound}])
+
+
+def test_range_min_above_max_is_refused():
+    with pytest.raises(ValueError, match="greater than 'max'"):
+        value_type_validate._validate_constraints("integer", [{"kind": "range", "min": 5, "max": 1}])
+
+
+def test_timestamp_range_compares_instants_not_text():
+    row = _value_type("timestamp", [{"kind": "range", "max": "2024-01-01T12:00:00+00:00"}])
+    assert value_type_validate.validate_value("2024-01-01T13:00:00+02:00", row) is None
+    assert value_type_validate.validate_value("2024-01-01T11:00:00-02:00", row)
+    assert value_type_validate.validate_value("2024-01-01T11:00:00", row) is None
+
+
+def test_a_stored_bound_of_the_wrong_type_is_a_message_not_a_crash():
+    row = _value_type("integer", [{"kind": "range", "min": "5"}])
+    assert "cannot be compared" in value_type_validate.validate_value(3, row)
+
+
+def test_a_slow_format_regex_is_reported_not_run_forever(monkeypatch):
+    monkeypatch.setattr(value_type_validate, "FORMAT_REGEX_TIMEOUT_SECONDS", 0.01)
+    row = _value_type("string", [], format_regex=r"(a|aa)+$")
+    assert "took too long" in value_type_validate.validate_value("a" * 60 + "!", row)
+    assert value_type_validate.validate_value("aaa", _value_type("string", [], format_regex=r"a+")) is None
+
+
+class _Transaction:
+    def __init__(self, events: list[str], fail_commit: bool):
+        self.events = events
+        self.fail_commit = fail_commit
+
+    async def start(self):
+        self.events.append("begin")
+
+    async def commit(self):
+        self.events.append("commit")
+        if self.fail_commit:
+            raise RuntimeError("deferred constraint")
+
+    async def rollback(self):
+        self.events.append("rollback")
+
+
+class _Pool:
+    def __init__(self, fail_commit: bool):
+        self.events: list[str] = []
+        self.fail_commit = fail_commit
+
+    def transaction(self):
+        return _Transaction(self.events, self.fail_commit)
+
+    async def acquire(self):
+        return self
+
+    async def release(self, conn):
+        pass
+
+    async def fetchval(self, sql, key):
+        return True
+
+    async def execute(self, sql, key):
+        pass
+
+
+def test_a_failed_commit_drops_the_tenant_cache(monkeypatch):
+    monkeypatch.setattr(versions, "record_ontology_version", lambda conn, tenant_id, **kw: asyncio.sleep(0))
+    dropped: list[str] = []
+    monkeypatch.setattr(definition_cache, "drop_tenant", dropped.append)
+    pool = _Pool(fail_commit=True)
+
+    async def _use():
+        async with governance.ontology_write_lock(pool, T):
+            pass
+
+    with pytest.raises(RuntimeError, match="deferred constraint"):
+        asyncio.run(_use())
+    assert dropped == [T]
+    assert pool.events == ["begin", "commit"]
+
+
+def test_detached_formats_keep_explicit_ones_and_inherit_the_spt_format():
+    property_types = {
+        "price": {"kind": "shared_property_type", "shared_property_type": "Money"},
+        "cost": {"kind": "shared_property_type", "shared_property_type": "Money"},
+        "name": {"kind": "value_type", "value_type": "Text"},
+    }
+    spt = {"api_name": "Money", "value_type": "Decimal", "property_format": {"kind": "currency", "currency": "EUR"}}
+    formats = shared_property_detach._detached_formats(
+        property_types, '{"cost": {"kind": "numeric"}}', "Money", spt
+    )
+    assert formats == {"cost": {"kind": "numeric"}, "price": {"kind": "currency", "currency": "EUR"}}

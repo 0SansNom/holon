@@ -103,7 +103,7 @@ async def update_relation_type(
     await _authorize_relation_type(principal, urn, "write")
     project_urn = None
     if not request.clear_project_urn and request.project_urn is not None:
-        project_urn = await _validate_optional_project_urn(request.project_urn)
+        project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         updated = await ontology.update_relation_type(
             core.pool,
@@ -260,7 +260,7 @@ async def create_relation_type(request: RelationTypeRequest, principal: Principa
     if await ontology.resolve_relation_type_urn(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('RelationTypeAlreadyExists', f"RelationType already exists: {request.name}")
 
-    project_urn = await _validate_optional_project_urn(request.project_urn)
+    project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         created = await ontology.create_relation_type(
             core.pool,

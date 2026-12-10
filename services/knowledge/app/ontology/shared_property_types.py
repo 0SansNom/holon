@@ -7,11 +7,12 @@ from typing import Any, Optional
 import asyncpg
 from holon_common import build_urn
 
-from .errors import InvalidDefinition, UnknownReference
+from .errors import InvalidDefinition, StateConflict, UnknownReference
 from . import value_types as value_types_module
 from .render_hints import normalize_render_hints
 from .shared_property_detach import (  # noqa: F401
     _apply_detach_to_object_type,
+    _apply_detach_to_shared_property_type,
     _detach_spt_from_property_types,
     _detach_spt_from_rule,
     _local_rule_from_spt,
@@ -28,6 +29,11 @@ _ALLOWED_VISIBILITY = frozenset({"prominent", "normal", "hidden"})
 def shared_property_type_urn(tenant_id: str, api_name: str) -> str:
     """Stable Holon RID equivalent — `hl:{tenant}:global:shared-property-type:{api_name}`."""
     return build_urn(tenant_id, "global", "shared-property-type", api_name)
+
+def _json_or(raw: Any, default: Any) -> Any:
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    return raw if raw is not None else default
 
 def _row_to_dict(row: asyncpg.Record) -> dict:
     data = dict(row)
@@ -310,20 +316,65 @@ async def delete_shared_property_type(
     current = await get_shared_property_type(pool, tenant_id, api_name)
     if current is None:
         raise UnknownReference(f"unknown shared property type: {api_name!r}")
-    usage = await list_shared_property_type_usage(pool, tenant_id, api_name)
+    interfaces = [
+        row["name"]
+        for row in await pool.fetch(
+            "SELECT name, property_types FROM interface_type WHERE tenant_id = $1 ORDER BY name", tenant_id
+        )
+        if _property_types_reference_spt(_json_or(row["property_types"], {}), api_name)
+    ]
+    if interfaces:
+        raise StateConflict(
+            f"shared property type {api_name!r} is required by interface(s) {interfaces} — "
+            f"change their property_types first"
+        )
+    holders = [
+        row["api_name"]
+        for row in await pool.fetch(
+            "SELECT api_name, struct_properties FROM shared_property_type "
+            "WHERE tenant_id = $1 AND api_name <> $2 ORDER BY api_name",
+            tenant_id,
+            api_name,
+        )
+        if _property_types_reference_spt(
+            {"_": {"kind": "struct", "properties": _json_or(row["struct_properties"], {})}}, api_name
+        )
+    ]
+    object_types = await pool.fetch(
+        """
+        SELECT urn, name FROM object_type ot
+        WHERE tenant_id = $1 AND (
+            jsonb_path_exists(property_types, '$.** ? (@.shared_property_type == $n)', jsonb_build_object('n', $2::text))
+            OR EXISTS (
+                SELECT 1 FROM object_type_version v
+                WHERE v.object_type_urn = ot.urn AND v.status = 'draft'
+                  AND jsonb_path_exists(v.property_types, '$.** ? (@.shared_property_type == $n)', jsonb_build_object('n', $2::text))
+            )
+        )
+        ORDER BY name
+        """,
+        tenant_id,
+        api_name,
+    )
     detached: list[str] = []
     async with pool.acquire() as conn:
         async with conn.transaction():
-            for entry in usage:
-                ot_name = entry["object_type"]
-                await _apply_detach_to_object_type(
-                    conn, tenant_id=tenant_id, object_type_name=ot_name, api_name=api_name, spt=current
+            for row in object_types:
+                if await _apply_detach_to_object_type(conn, object_type_urn=row["urn"], api_name=api_name, spt=current):
+                    detached.append(row["name"])
+            for holder in holders:
+                await _apply_detach_to_shared_property_type(
+                    conn, tenant_id=tenant_id, holder=holder, api_name=api_name, spt=current
                 )
-                detached.append(ot_name)
             await conn.execute(
                 "DELETE FROM shared_property_type WHERE tenant_id = $1 AND api_name = $2",
                 tenant_id,
                 api_name,
             )
-    return {"api_name": api_name, "urn": current["urn"], "detached_object_types": detached}
+    return {
+        "api_name": api_name,
+        "urn": current["urn"],
+        "detached_object_types": detached,
+        "detached_shared_property_types": holders,
+    }
 

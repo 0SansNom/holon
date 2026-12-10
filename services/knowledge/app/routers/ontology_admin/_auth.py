@@ -181,7 +181,7 @@ async def _link_object_type_to_project(object_type_urn: str, project_urn: Option
     )
 
 
-async def _validate_optional_project_urn(project_urn: Optional[str]) -> Optional[str]:
+async def _validate_optional_project_urn(project_urn: Optional[str], tenant_id: str) -> Optional[str]:
     if project_urn is None:
         return None
     cleaned = project_urn.strip() if isinstance(project_urn, str) else ""
@@ -194,6 +194,7 @@ async def _validate_optional_project_urn(project_urn: Optional[str]) -> Optional
             identity_url=IDENTITY_URL,
             project_urn=cleaned,
             identity_token=_identity_validation_token(),
+            tenant_id=tenant_id,
         )
     except ValueError as exc:
         raise ontology_http_error(exc, 'InvalidProjectScope') from exc

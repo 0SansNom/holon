@@ -165,10 +165,12 @@ async def list_interface_objects(
     if await ontology.get_interface_type(core.pool, principal.tenant_id, name) is None:
         raise HolonError.not_found('InterfaceNotFound', f"unknown interface: {name}")
     results: list[dict] = []
+    expansions: dict[tuple[str, ...], set[str]] = {}
     for object_type in await ontology.list_object_types(core.pool, principal.tenant_id):
-        implements = object_type.get("implements") or []
-        expanded = await ontology.expand_implements(core.pool, principal.tenant_id, implements)
-        if name not in expanded:
+        implements = tuple(sorted(object_type.get("implements") or []))
+        if implements not in expansions:
+            expansions[implements] = await ontology.expand_implements(core.pool, principal.tenant_id, list(implements))
+        if name not in expansions[implements]:
             continue
         object_type_name = object_type["name"]
         handle = await core._type_handle(object_type_name, principal.tenant_id, workspace_id)

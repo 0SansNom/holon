@@ -49,7 +49,7 @@ async def create_shared_property_type(
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_shared_property_type(core.pool, principal.tenant_id, request.api_name) is not None:
         raise HolonError.conflict('SharedPropertyTypeAlreadyExists', f"shared property type already exists: {request.api_name}")
-    project_urn = await _validate_optional_project_urn(request.project_urn)
+    project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         created = await ontology.create_shared_property_type(
             core.pool,
@@ -154,7 +154,7 @@ async def update_shared_property_type(
     await _authorize_shared_property_type(principal, current["urn"], "write")
     project_urn = None
     if not request.clear_project_urn and request.project_urn is not None:
-        project_urn = await _validate_optional_project_urn(request.project_urn)
+        project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         updated = await ontology.update_shared_property_type(
             core.pool,

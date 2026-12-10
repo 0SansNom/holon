@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 
@@ -13,7 +14,7 @@ from pyiceberg.exceptions import NoSuchTableError
 from holon_common import EventActor, EventEnvelope, HolonError, Principal, build_urn
 from holon_common.correlation import current_correlation_id
 
-from ... import catalog, ontology, resolver
+from ... import catalog, ontology, policy, resolver
 from ... import core
 from ...ontology_http import ontology_http_error
 from ._auth import (
@@ -23,6 +24,36 @@ from ._auth import (
 
 router = APIRouter()
 logger = logging.getLogger("knowledge.ontology_admin")
+
+
+async def _authorize_dataset_read(principal: Principal, name: str) -> str:
+    """Read on the workspace the dataset belongs to, not the one the
+    caller names. Returns the dataset URN."""
+    dataset_urn = await core.pool.fetchval(
+        "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn LIMIT 1",
+        principal.tenant_id, name,
+    )
+    if dataset_urn is None:
+        raise HolonError.not_found("DatasetNotFound", f"dataset {name!r} has never been synced")
+    await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
+    return dataset_urn
+
+
+async def _hidden_columns(principal: Principal, dataset_urn: str) -> set[str]:
+    """Columns an ObjectType over this dataset classifies at a level the
+    caller may not read: their values are withheld, as on object reads."""
+    hidden = await policy.hidden_levels(principal)
+    if not hidden:
+        return set()
+    columns: set[str] = set()
+    for row in await core.pool.fetch(
+        "SELECT column_classification FROM object_type WHERE tenant_id = $1 AND source_dataset_urn = $2",
+        principal.tenant_id, dataset_urn,
+    ):
+        declared = row["column_classification"]
+        declared = json.loads(declared) if isinstance(declared, str) else (declared or {})
+        columns |= {column for column, level in declared.items() if level in hidden}
+    return columns
 
 
 @router.get("/catalog/datasets")
@@ -35,13 +66,9 @@ async def get_datasets(
 
 
 @router.get("/catalog/datasets/{name}/schema")
-async def get_dataset_schema(
-    name: str,
-    principal: Principal = Depends(core.current_principal),
-    workspace_id: str = Depends(core.current_workspace),
-) -> dict:
+async def get_dataset_schema(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
     """Declared Iceberg columns (name, type, required). No row scan."""
-    await _authorize_workspace_read(principal, workspace_id)
+    await _authorize_dataset_read(principal, name)
     try:
         return await asyncio.to_thread(resolver.dataset_schema, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -49,11 +76,7 @@ async def get_dataset_schema(
 
 
 @router.get("/catalog/datasets/{name}/preview")
-async def preview_dataset(
-    name: str,
-    principal: Principal = Depends(core.current_principal),
-    workspace_id: str = Depends(core.current_workspace),
-) -> dict:
+async def preview_dataset(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
     """One sample row's column names — what a "Create Object Type" form
     suggests a property mapping from, instead of asking a non-technical
     admin to type raw JSON keys from memory. Auth-only, like every other
@@ -61,7 +84,7 @@ async def preview_dataset(
     data the PDP has anything to enforce on, the sample value shown is
     illustrative only (never asserted to be safe to persist anywhere).
     """
-    await _authorize_workspace_read(principal, workspace_id)
+    dataset_urn = await _authorize_dataset_read(principal, name)
     try:
         rows = await asyncio.to_thread(resolver.fetch_generic, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -71,7 +94,13 @@ async def preview_dataset(
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
     if not rows:
         return {"columns": []}
-    return {"columns": [{"name": key, "sample": value} for key, value in rows[0].items()]}
+    hidden = await _hidden_columns(principal, dataset_urn)
+    return {
+        "columns": [
+            {"name": key, "sample": None if key in hidden else value, **({"masked": True} if key in hidden else {})}
+            for key, value in rows[0].items()
+        ]
+    }
 
 
 @router.get("/catalog/datasets/{name}/versions")
@@ -92,18 +121,14 @@ async def get_dataset_versions(name: str, principal: Principal = Depends(core.cu
 
 
 @router.get("/catalog/datasets/{name}/stats")
-async def get_dataset_stats(
-    name: str,
-    principal: Principal = Depends(core.current_principal),
-    workspace_id: str = Depends(core.current_workspace),
-) -> dict:
+async def get_dataset_stats(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
     """The Iceberg table's real declared schema plus per-column stats
     (null/distinct counts, min/max) — heavier than `/preview` (a full
     scan + DuckDB aggregation, not one sample row), so its own endpoint.
     """
-    await _authorize_workspace_read(principal, workspace_id)
+    dataset_urn = await _authorize_dataset_read(principal, name)
     try:
-        return await asyncio.to_thread(
+        stats = await asyncio.to_thread(
             resolver.dataset_schema_and_stats, name, **core.iceberg_kwargs(principal.tenant_id)
         )
     except (NoSuchTableError, ValueError) as exc:
@@ -111,6 +136,11 @@ async def get_dataset_stats(
         # (holon_common.iceberg_ident) — such a dataset could never
         # have been synced, same "not found" outcome as NoSuchTableError.
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
+    hidden = await _hidden_columns(principal, dataset_urn)
+    for column in stats.get("columns") or []:
+        if column.get("name") in hidden:
+            column.update({"min": None, "max": None, "masked": True})
+    return stats
 
 
 class GenerateJoinDatasetRequest(BaseModel):

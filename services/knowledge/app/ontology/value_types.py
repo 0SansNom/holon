@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+
+import regex
 from typing import Any, Optional
 
 import asyncpg
@@ -114,8 +116,8 @@ async def create_value_type(
         raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {base_type!r}")
     if format_regex is not None:
         try:
-            re.compile(format_regex)
-        except re.error as exc:
+            regex.compile(format_regex)
+        except regex.error as exc:
             raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     constraints = constraints or []
     _validate_constraints(base_type, constraints)
@@ -242,8 +244,8 @@ async def update_value_type(
         raise InvalidDefinition(f"format_regex is only meaningful for base_type='string', not {current['base_type']!r}")
     if new_format_regex is not None:
         try:
-            re.compile(new_format_regex)
-        except re.error as exc:
+            regex.compile(new_format_regex)
+        except regex.error as exc:
             raise InvalidDefinition(f"format_regex is not a valid regular expression: {exc}") from exc
     _validate_constraints(current["base_type"], new_constraints)
 

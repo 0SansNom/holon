@@ -86,24 +86,25 @@ async def create_marking(
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_marking(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict("MarkingAlreadyExists", f"marking already exists: {request.name}")
+    async def grant_creator_admin(marking: dict) -> None:
+        await core.authz.write_relationship(
+            resource_type="marking",
+            resource_urn=build_urn(principal.tenant_id, "global", "marking", marking["name"]),
+            relation="admin",
+            subject_urn=principal.urn,
+        )
+
     try:
-        marking = await ontology.create_marking(
+        return await ontology.create_marking(
             core.pool,
             tenant_id=principal.tenant_id,
             name=request.name,
             description=request.description,
             category_id=request.category_id,
+            on_created=grant_creator_admin,
         )
     except ValueError as exc:
         raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
-    marking_urn = build_urn(principal.tenant_id, "global", "marking", marking["name"])
-    await core.authz.write_relationship(
-        resource_type="marking",
-        resource_urn=marking_urn,
-        relation="admin",
-        subject_urn=principal.urn,
-    )
-    return marking
 
 
 @router.get("/markings")

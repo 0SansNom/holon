@@ -247,6 +247,7 @@ async def ontology_write_lock(
         try:
             transaction = conn.transaction()
             await transaction.start()
+            committing = False
             try:
                 yield hold.db
                 for step in hold.before_commit:
@@ -254,13 +255,15 @@ async def ontology_write_lock(
                 from .versions import record_ontology_version
 
                 await record_ontology_version(conn, tenant_id, actor_urn=current_actor())
+                committing = True
+                await transaction.commit()
             except BaseException:
-                await transaction.rollback()
+                if not committing:
+                    await transaction.rollback()
                 from . import definition_cache
 
                 definition_cache.drop_tenant(tenant_id)
                 raise
-            await transaction.commit()
             callbacks = hold.after_commit
         finally:
             hold.active = False

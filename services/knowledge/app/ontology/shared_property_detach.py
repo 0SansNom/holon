@@ -112,28 +112,14 @@ def _detach_spt_from_property_types(
         for name, rule in property_types.items()
     }
 
-async def _apply_detach_to_object_type(
-    conn: asyncpg.Connection, *, tenant_id: str, object_type_name: str, api_name: str, spt: dict
-) -> None:
-    row = await conn.fetchrow(
-        "SELECT property_types, property_formats FROM object_type WHERE tenant_id = $1 AND name = $2",
-        tenant_id,
-        object_type_name,
-    )
-    if row is None:
-        return
-    property_types = row["property_types"]
-    if isinstance(property_types, str):
-        property_types = json.loads(property_types)
-    property_types = property_types or {}
-    if not _property_types_reference_spt(property_types, api_name):
-        return
-    rewritten = _detach_spt_from_property_types(property_types, api_name, spt)
+def _decoded(raw: Any, default: Any) -> Any:
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    return raw if raw is not None else default
 
-    property_formats = row["property_formats"]
-    if isinstance(property_formats, str):
-        property_formats = json.loads(property_formats)
-    property_formats = dict(property_formats or {})
+
+def _detached_formats(property_types: dict, property_formats: Any, api_name: str, spt: dict) -> dict:
+    formats = dict(_decoded(property_formats, {}))
     fmt = spt.get("property_format")
     if isinstance(fmt, dict):
         for prop_name, rule in property_types.items():
@@ -141,65 +127,88 @@ async def _apply_detach_to_object_type(
                 isinstance(rule, dict)
                 and rule.get("kind") == "shared_property_type"
                 and rule.get("shared_property_type") == api_name
-                and prop_name not in property_formats
+                and prop_name not in formats
             ):
-                property_formats[prop_name] = fmt
+                formats[prop_name] = fmt
+    return formats
 
-    await conn.execute(
-        """
-        UPDATE object_type
-        SET property_types = $1::jsonb, property_formats = $2::jsonb
-        WHERE tenant_id = $3 AND name = $4
-        """,
-        json.dumps(rewritten),
-        json.dumps(property_formats),
-        tenant_id,
-        object_type_name,
-    )
-    # Keep the latest draft version in sync when it still references the SPT.
-    draft = await conn.fetchrow(
-        """
-        SELECT version, property_types, property_formats
-        FROM object_type_version
-        WHERE tenant_id = $1 AND name = $2 AND status = 'draft'
-        ORDER BY version DESC
-        LIMIT 1
-        """,
-        tenant_id,
-        object_type_name,
-    )
-    if draft is None:
-        return
-    draft_types = draft["property_types"]
-    if isinstance(draft_types, str):
-        draft_types = json.loads(draft_types)
-    draft_types = draft_types or {}
-    if not _property_types_reference_spt(draft_types, api_name):
-        return
-    draft_rewritten = _detach_spt_from_property_types(draft_types, api_name, spt)
-    draft_formats = draft["property_formats"]
-    if isinstance(draft_formats, str):
-        draft_formats = json.loads(draft_formats)
-    draft_formats = dict(draft_formats or {})
-    if isinstance(fmt, dict):
-        for prop_name, rule in draft_types.items():
-            if (
-                isinstance(rule, dict)
-                and rule.get("kind") == "shared_property_type"
-                and rule.get("shared_property_type") == api_name
-                and prop_name not in draft_formats
-            ):
-                draft_formats[prop_name] = fmt
-    await conn.execute(
-        """
-        UPDATE object_type_version
-        SET property_types = $1::jsonb, property_formats = $2::jsonb
-        WHERE tenant_id = $3 AND name = $4 AND version = $5
-        """,
-        json.dumps(draft_rewritten),
-        json.dumps(draft_formats),
-        tenant_id,
-        object_type_name,
-        draft["version"],
-    )
 
+async def _apply_detach_to_object_type(
+    conn: asyncpg.Connection, *, object_type_urn: str, api_name: str, spt: dict
+) -> bool:
+    """Republish the live definition with the SPT inlined (new version and
+    history row, like any publication) and rewrite every open draft.
+    Returns whether the live definition changed."""
+    from .object_types import snapshot_live_as_published
+    from .publishing import enqueue_published_event
+
+    for draft in await conn.fetch(
+        "SELECT version, property_types, property_formats FROM object_type_version "
+        "WHERE object_type_urn = $1 AND status = 'draft' FOR UPDATE",
+        object_type_urn,
+    ):
+        draft_types = _decoded(draft["property_types"], {})
+        if not _property_types_reference_spt(draft_types, api_name):
+            continue
+        await conn.execute(
+            "UPDATE object_type_version SET property_types = $1::jsonb, property_formats = $2::jsonb "
+            "WHERE object_type_urn = $3 AND version = $4",
+            json.dumps(_detach_spt_from_property_types(draft_types, api_name, spt)),
+            json.dumps(_detached_formats(draft_types, draft["property_formats"], api_name, spt)),
+            object_type_urn,
+            draft["version"],
+        )
+
+    row = await conn.fetchrow(
+        "SELECT tenant_id, name, version, property_types, property_formats FROM object_type WHERE urn = $1 FOR UPDATE",
+        object_type_urn,
+    )
+    if row is None:
+        return False
+    property_types = _decoded(row["property_types"], {})
+    if not _property_types_reference_spt(property_types, api_name):
+        return False
+    version = await conn.fetchval(
+        "SELECT GREATEST(COALESCE(MAX(version), 0), $2::int) + 1 FROM object_type_version WHERE object_type_urn = $1",
+        object_type_urn,
+        row["version"],
+    )
+    await conn.execute(
+        "UPDATE object_type SET property_types = $1::jsonb, property_formats = $2::jsonb, version = $3 WHERE urn = $4",
+        json.dumps(_detach_spt_from_property_types(property_types, api_name, spt)),
+        json.dumps(_detached_formats(property_types, row["property_formats"], api_name, spt)),
+        version,
+        object_type_urn,
+    )
+    await snapshot_live_as_published(conn, object_type_urn)
+    await enqueue_published_event(
+        conn,
+        tenant_id=row["tenant_id"],
+        object_type_urn=object_type_urn,
+        name=row["name"],
+        version=version,
+        previous_version=row["version"],
+    )
+    return True
+
+
+async def _apply_detach_to_shared_property_type(
+    conn: asyncpg.Connection, *, tenant_id: str, holder: str, api_name: str, spt: dict
+) -> None:
+    """A struct-typed SPT whose field is the deleted SPT keeps the field,
+    as the Value Type that SPT wrapped."""
+    struct_properties = _decoded(
+        await conn.fetchval(
+            "SELECT struct_properties FROM shared_property_type WHERE tenant_id = $1 AND api_name = $2 FOR UPDATE",
+            tenant_id,
+            holder,
+        ),
+        {},
+    )
+    rewritten = _detach_spt_from_rule({"kind": "struct", "properties": struct_properties}, api_name, spt, leaf_resolver={api_name: spt})
+    await conn.execute(
+        "UPDATE shared_property_type SET struct_properties = $1::jsonb WHERE tenant_id = $2 AND api_name = $3",
+        json.dumps(rewritten["properties"]),
+        tenant_id,
+        holder,
+    )

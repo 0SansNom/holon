@@ -126,6 +126,18 @@ async def list_projects_endpoint(principal: Principal = Depends(current_principa
 
 
 
+@router.get("/internal/projects/{urn:path}")
+async def get_project_by_urn(urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    """Exact-URN existence check for services validating a project
+    reference in any tenant. Service accounts only."""
+    if principal.type != "service_account":
+        raise HolonError.forbidden("ProjectLookupForbidden", "project lookup by URN is internal")
+    project = await get_project(deps.pool, urn)
+    if project is None:
+        raise HolonError.not_found("ProjectNotFound", f"unknown project: {urn}")
+    return {key: project[key] for key in ("urn", "tenant_id", "workspace_id", "name")}
+
+
 @router.get("/projects/{name}")
 async def get_project_endpoint(
     name: str, principal: Principal = Depends(current_principal), workspace_id: str | None = None

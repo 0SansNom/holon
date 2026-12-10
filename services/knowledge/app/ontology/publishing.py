@@ -35,6 +35,7 @@ from .publishing_validate import (
     _validate_project_scope,
 )
 
+@governed
 async def propose_object_type_version(
     pool: asyncpg.Pool,
     *,
@@ -271,7 +272,7 @@ def _comparable(field: str, value):
 def _assert_draft_is_current(object_type_urn: str, draft: dict, live_version: Optional[int]) -> None:
     base = draft.get("base_version")
     if base is None and live_version is not None:
-        raise UnknownReference(
+        raise StateConflict(
             f"version {draft['version']} of {object_type_urn} predates base tracking, so what it "
             f"would overwrite is unknown — propose a fresh draft"
         )
@@ -282,6 +283,7 @@ def _assert_draft_is_current(object_type_urn: str, draft: dict, live_version: Op
         )
 
 
+@governed
 async def rebase_object_type_version(pool: asyncpg.Pool, *, object_type_urn: str, version: int) -> dict:
     """New draft = live + the draft's own changes since its base. Refuses
     when the same field was changed on both sides."""
@@ -295,7 +297,7 @@ async def rebase_object_type_version(pool: asyncpg.Pool, *, object_type_urn: str
         raise UnknownReference(f"unknown ObjectType: {object_type_urn}")
     base_version = draft.get("base_version")
     if base_version is None:
-        raise InvalidDefinition(f"version {version} predates base tracking — propose a fresh draft instead")
+        raise StateConflict(f"version {version} predates base tracking — propose a fresh draft instead")
     if base_version == live["version"]:
         return draft
     base = await get_object_type_version(pool, object_type_urn, base_version)
@@ -330,6 +332,7 @@ async def rebase_object_type_version(pool: asyncpg.Pool, *, object_type_urn: str
     )
 
 
+@governed
 async def propose_property_rename(
     pool: asyncpg.Pool, *, object_type_urn: str, old: str, new: str, from_version: Optional[int] = None
 ) -> dict:
@@ -699,7 +702,10 @@ async def run_publish_validations(
     if project_urn and project_urn != checked_project_urn:
         if identity_url is None or identity_token is None:
             raise InvalidDefinition("project_urn is set but no identity_url/identity_token was provided to validate it against")
-        await _validate_project_scope(identity_url=identity_url, project_urn=project_urn, identity_token=identity_token)
+        await _validate_project_scope(
+            identity_url=identity_url, project_urn=project_urn, identity_token=identity_token,
+            tenant_id=draft["tenant_id"],
+        )
     if markings:
         await markings_module._validate_markings(pool, tenant_id=draft["tenant_id"], markings=markings)
     if property_formats:
@@ -894,7 +900,10 @@ async def precheck_project_scope(
         return None
     if identity_url is None or identity_token is None:
         raise InvalidDefinition("project_urn is set but no identity_url/identity_token was provided to validate it against")
-    await _validate_project_scope(identity_url=identity_url, project_urn=project_urn, identity_token=identity_token)
+    await _validate_project_scope(
+        identity_url=identity_url, project_urn=project_urn, identity_token=identity_token,
+        tenant_id=draft["tenant_id"],
+    )
     return project_urn
 
 
