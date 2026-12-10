@@ -4,7 +4,7 @@ from __future__ import annotations
 from .errors import InvalidDefinition
 
 import json
-from typing import Any
+from typing import Any, Optional
 
 import asyncpg
 
@@ -37,15 +37,26 @@ def _property_types_reference_spt(property_types: Any, api_name: str) -> bool:
                             return True
     return False
 
-def _local_rule_from_spt(spt: dict) -> dict:
-    """Convert SPT definition into local property type rule."""
+_REFERENCE_KEYS = ("kind", "shared_property_type", "shared_property_pin", "value_type_version")
+_CONTROL_KEYS = ("editable", "required", "visibility", "render_hints", "type_classes", "lifecycle_status")
+
+
+def _local_rule_from_spt(spt: dict, *, nested: bool = False) -> dict:
+    """Convert SPT definition into local property type rule. A nested rule
+    (array element, struct field) carries no top-level control metadata."""
     rule: dict[str, Any]
     if isinstance(spt.get("struct_properties"), dict) and spt["struct_properties"]:
+        if nested:
+            raise InvalidDefinition(
+                f"shared property type {spt.get('api_name')!r} is struct-typed and cannot be inlined as a nested field"
+            )
         rule = {"kind": "struct", "properties": dict(spt["struct_properties"])}
     elif spt.get("value_type"):
         rule = {"kind": "value_type", "value_type": spt["value_type"]}
     else:
         raise InvalidDefinition(f"shared property type {spt.get('api_name')!r} has no value_type or struct_properties")
+    if nested:
+        return rule
     if spt.get("visibility") and spt["visibility"] != "normal":
         rule["visibility"] = spt["visibility"]
     hints = spt.get("render_hints")
@@ -56,51 +67,57 @@ def _local_rule_from_spt(spt: dict) -> dict:
         rule["type_classes"] = list(classes)
     return rule
 
-def _detach_spt_from_rule(rule: dict, api_name: str, spt: dict, *, leaf_resolver: dict[str, dict]) -> dict:
+
+def _inline_reference(reference: dict, spt: dict, *, nested: bool) -> dict:
+    """The local rule replacing one reference: the shared property's body as
+    it was pinned at publish (else its current one), plus every setting the
+    reference itself carried, with its Value Type revision kept."""
+    body = reference.get("shared_property_pin") if isinstance(reference.get("shared_property_pin"), dict) else spt
+    rule = _local_rule_from_spt(body, nested=nested)
+    local = {key: value for key, value in reference.items() if key not in _REFERENCE_KEYS}
+    if nested:
+        local = {key: value for key, value in local.items() if key not in _CONTROL_KEYS}
+    rule.update(local)
+    if rule["kind"] == "value_type" and "value_type_version" in reference:
+        rule["value_type_version"] = reference["value_type_version"]
+    return rule
+
+
+def _references(rule: Any, api_name: str) -> bool:
+    return (
+        isinstance(rule, dict)
+        and rule.get("kind") == "shared_property_type"
+        and rule.get("shared_property_type") == api_name
+    )
+
+
+def _detach_spt_from_rule(
+    rule: dict, api_name: str, spt: dict, *, leaf_resolver: Optional[dict[str, dict]] = None, nested: bool = False
+) -> dict:
     """Rewrite one property_types rule, replacing references to `api_name`."""
     if not isinstance(rule, dict):
         return rule
+    if _references(rule, api_name):
+        return _inline_reference(rule, (leaf_resolver or {}).get(api_name) or spt, nested=nested)
     kind = rule.get("kind")
-    if kind == "shared_property_type" and rule.get("shared_property_type") == api_name:
-        return _local_rule_from_spt(spt)
     if kind == "struct":
         properties = rule.get("properties") or {}
         if not isinstance(properties, dict):
             return rule
-        next_props = {}
-        for field_name, leaf in properties.items():
-            if (
-                isinstance(leaf, dict)
-                and leaf.get("kind") == "shared_property_type"
-                and leaf.get("shared_property_type") == api_name
-            ):
-                # Nested SPT leaves are always value-typed — enforced at
-                # publish time (`publishing._validate_property_types`), a
-                # struct-typed SPT can never legally be nested inside
-                # another struct. Fail loudly rather than silently collapse
-                # a struct-shaped field to a bogus string if that
-                # invariant is somehow violated (pre-existing data from
-                # before that check existed, for instance).
-                nested = leaf_resolver.get(api_name) or spt
-                if not nested.get("value_type"):
-                    raise InvalidDefinition(
-                        f"shared property type {api_name!r} is struct-typed but is nested as a leaf "
-                        f"in field {field_name!r} — this should be unreachable (struct-in-struct is "
-                        f"rejected at publish time); refusing to silently corrupt the field's type"
-                    )
-                next_leaf: dict[str, Any] = {"kind": "value_type", "value_type": nested["value_type"]}
-                if leaf.get("description"):
-                    next_leaf["description"] = leaf["description"]
-                if leaf.get("main_field"):
-                    next_leaf["main_field"] = True
-                next_props[field_name] = next_leaf
-            else:
-                next_props[field_name] = leaf
-        return {**rule, "properties": next_props}
+        return {
+            **rule,
+            "properties": {
+                field_name: _detach_spt_from_rule(leaf, api_name, spt, leaf_resolver=leaf_resolver, nested=True)
+                for field_name, leaf in properties.items()
+            },
+        }
     if kind == "array":
         element = rule.get("element")
         if isinstance(element, dict):
-            return {**rule, "element": _detach_spt_from_rule(element, api_name, spt, leaf_resolver=leaf_resolver)}
+            return {
+                **rule,
+                "element": _detach_spt_from_rule(element, api_name, spt, leaf_resolver=leaf_resolver, nested=True),
+            }
     return rule
 
 def _detach_spt_from_property_types(

@@ -377,7 +377,8 @@ async def list_instances(
     after_id: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> list[dict]:
-    """List materialized instances, keyset-paged on `sort_key`.
+    """List materialized instances, keyset-paged on `(sort_key, instance_id)`:
+    ids such as "1" and "01" share a sort_key.
 
     `after_id` is exclusive. `filter_property` is the ontology property the
     filtered column backs: an Action edit of it is matched instead of the
@@ -392,7 +393,8 @@ async def list_instances(
     after_sql = ""
     if after_id is not None:
         params.append(_sort_key(after_id))
-        after_sql = f"AND oi.sort_key > ${len(params)}"
+        params.append(str(after_id))
+        after_sql = f"AND (oi.sort_key, oi.instance_id) > (${len(params) - 1}, ${len(params)})"
 
     limit_sql = ""
     if limit is not None:
@@ -409,7 +411,7 @@ async def list_instances(
             WHERE t.tenant_id = oi.tenant_id AND t.object_type = oi.object_type AND t.instance_id = oi.instance_id
           )
           {after_sql}
-        ORDER BY oi.sort_key
+        ORDER BY oi.sort_key, oi.instance_id
         {limit_sql}
         """,
         *params,
@@ -444,7 +446,7 @@ async def list_instances_by_values(
             SELECT 1 FROM object_instance_tombstone t
             WHERE t.tenant_id = oi.tenant_id AND t.object_type = oi.object_type AND t.instance_id = oi.instance_id
           )
-        ORDER BY oi.sort_key
+        ORDER BY oi.sort_key, oi.instance_id
         """,
         object_type, tenant_id, column, wanted, edit_property,
     )

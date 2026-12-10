@@ -27,28 +27,41 @@ logger = logging.getLogger("knowledge.ontology_admin")
 
 
 async def _authorize_dataset_read(principal: Principal, name: str) -> str:
-    """Read on the workspace the dataset belongs to, not the one the
-    caller names. Returns the dataset URN."""
-    dataset_urn = await core.pool.fetchval(
-        "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn LIMIT 1",
-        principal.tenant_id, name,
-    )
-    if dataset_urn is None:
+    """Read on a workspace the dataset was synced into, not on the one the
+    caller names. A dataset synced into several workspaces is the same
+    table: read on any of them is enough. Returns that workspace's URN."""
+    urns = [
+        row["urn"]
+        for row in await core.pool.fetch(
+            "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn",
+            principal.tenant_id, name,
+        )
+    ]
+    if not urns:
         raise HolonError.not_found("DatasetNotFound", f"dataset {name!r} has never been synced")
-    await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
-    return dataset_urn
+    for dataset_urn in urns[:-1]:
+        try:
+            await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
+        except HolonError:
+            continue
+        return dataset_urn
+    await _authorize_workspace_read(principal, ontology.workspace_of(urns[-1]))
+    return urns[-1]
 
 
-async def _hidden_columns(principal: Principal, dataset_urn: str) -> set[str]:
-    """Columns an ObjectType over this dataset classifies at a level the
-    caller may not read: their values are withheld, as on object reads."""
+async def _hidden_columns(principal: Principal, name: str) -> set[str]:
+    """Columns an ObjectType over this dataset, in any workspace it was
+    synced into, classifies at a level the caller may not read: their
+    values are withheld, as on object reads."""
     hidden = await policy.hidden_levels(principal)
     if not hidden:
         return set()
     columns: set[str] = set()
     for row in await core.pool.fetch(
-        "SELECT column_classification FROM object_type WHERE tenant_id = $1 AND source_dataset_urn = $2",
-        principal.tenant_id, dataset_urn,
+        "SELECT ot.column_classification FROM object_type ot JOIN dataset d "
+        "ON d.tenant_id = ot.tenant_id AND d.urn = ot.source_dataset_urn "
+        "WHERE ot.tenant_id = $1 AND d.display_name = $2",
+        principal.tenant_id, name,
     ):
         declared = row["column_classification"]
         declared = json.loads(declared) if isinstance(declared, str) else (declared or {})
@@ -84,7 +97,7 @@ async def preview_dataset(name: str, principal: Principal = Depends(core.current
     data the PDP has anything to enforce on, the sample value shown is
     illustrative only (never asserted to be safe to persist anywhere).
     """
-    dataset_urn = await _authorize_dataset_read(principal, name)
+    await _authorize_dataset_read(principal, name)
     try:
         rows = await asyncio.to_thread(resolver.fetch_generic, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -94,7 +107,7 @@ async def preview_dataset(name: str, principal: Principal = Depends(core.current
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
     if not rows:
         return {"columns": []}
-    hidden = await _hidden_columns(principal, dataset_urn)
+    hidden = await _hidden_columns(principal, name)
     return {
         "columns": [
             {"name": key, "sample": None if key in hidden else value, **({"masked": True} if key in hidden else {})}
@@ -110,13 +123,11 @@ async def get_dataset_versions(name: str, principal: Principal = Depends(core.cu
     always been recorded (`catalog._catalogue_sync` inserts one
     immutable `dataset_version` row per snapshot); this just exposes it.
     """
-    dataset_urn = await core.pool.fetchval(
-        "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn LIMIT 1",
-        principal.tenant_id, name,
-    )
-    if dataset_urn is None:
+    if not await core.pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM dataset WHERE tenant_id = $1 AND display_name = $2)", principal.tenant_id, name
+    ):
         return []
-    await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
+    dataset_urn = await _authorize_dataset_read(principal, name)
     return await catalog.list_dataset_versions(core.pool, principal.tenant_id, dataset_urn)
 
 
@@ -126,7 +137,7 @@ async def get_dataset_stats(name: str, principal: Principal = Depends(core.curre
     (null/distinct counts, min/max) — heavier than `/preview` (a full
     scan + DuckDB aggregation, not one sample row), so its own endpoint.
     """
-    dataset_urn = await _authorize_dataset_read(principal, name)
+    await _authorize_dataset_read(principal, name)
     try:
         stats = await asyncio.to_thread(
             resolver.dataset_schema_and_stats, name, **core.iceberg_kwargs(principal.tenant_id)
@@ -136,7 +147,7 @@ async def get_dataset_stats(name: str, principal: Principal = Depends(core.curre
         # (holon_common.iceberg_ident) — such a dataset could never
         # have been synced, same "not found" outcome as NoSuchTableError.
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
-    hidden = await _hidden_columns(principal, dataset_urn)
+    hidden = await _hidden_columns(principal, name)
     for column in stats.get("columns") or []:
         if column.get("name") in hidden:
             column.update({"min": None, "max": None, "masked": True})

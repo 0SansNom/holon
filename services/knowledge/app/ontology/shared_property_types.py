@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import asyncpg
 from holon_common import build_urn
@@ -310,9 +310,15 @@ async def list_shared_property_type_usage(pool: asyncpg.Pool, tenant_id: str, ap
 @governed
 @emits("shared_property_types", "deleted", previous=_previous_shared_property_type)
 async def delete_shared_property_type(
-    pool: asyncpg.Pool, *, tenant_id: str, api_name: str
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    api_name: str,
+    authorize_rewrite: Optional[Callable[[str, str], Awaitable[None]]] = None,
 ) -> dict:
-    """Delete shared property type and detach references from ObjectTypes."""
+    """Delete shared property type and detach references from ObjectTypes.
+    `authorize_rewrite(resource_type, urn)` is awaited for every definition
+    the detach rewrites, before anything changes."""
     current = await get_shared_property_type(pool, tenant_id, api_name)
     if current is None:
         raise UnknownReference(f"unknown shared property type: {api_name!r}")
@@ -356,6 +362,11 @@ async def delete_shared_property_type(
         tenant_id,
         api_name,
     )
+    if authorize_rewrite is not None:
+        for row in object_types:
+            await authorize_rewrite("object_type", row["urn"])
+        for holder in holders:
+            await authorize_rewrite("shared_property_type", shared_property_type_urn(tenant_id, holder))
     detached: list[str] = []
     async with pool.acquire() as conn:
         async with conn.transaction():

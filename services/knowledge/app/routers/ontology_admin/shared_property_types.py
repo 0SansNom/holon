@@ -185,8 +185,20 @@ async def delete_shared_property_type(
     if current is None:
         raise HolonError.not_found('SharedPropertyTypeNotFound', f"unknown shared property type: {api_name}")
     await _authorize_shared_property_type(principal, current["urn"], "approve")
+
+    async def authorize_rewrite(resource_type: str, urn: str) -> None:
+        decision = await core.authz.authorize(
+            principal, resource_type=resource_type, resource_urn=urn, permission="approve"
+        )
+        if not decision.allowed:
+            raise HolonError.forbidden(
+                "PermissionDenied", f"deleting {api_name} rewrites {urn}, which you cannot approve"
+            )
+
     try:
-        result = await ontology.delete_shared_property_type(core.pool, tenant_id=principal.tenant_id, api_name=api_name)
+        result = await ontology.delete_shared_property_type(
+            core.pool, tenant_id=principal.tenant_id, api_name=api_name, authorize_rewrite=authorize_rewrite
+        )
     except ValueError as exc:
         raise ontology_http_error(exc, "SharedPropertyValidationFailed") from exc
     return result

@@ -101,11 +101,10 @@ def test_interface_pages_read_only_what_the_page_needs():
     assert max(limit for _, _, limit in calls) == 3
 
 
-def test_interface_page_reads_the_earlier_cursor_format():
+def test_interface_page_refuses_the_earlier_cursor_format():
     fetch, calls = _store({"Customer": [1, 2, 3]})
-    legacy = paging.encode_cursor(after_id="Customer:1")
-    page = _walk(fetch, ["Customer"], 10, legacy)
-    assert [row["__primaryKey"] for row in page["data"]] == [2, 3]
-    assert page["nextPageToken"] is None
+    with pytest.raises(paging.PagingError, match="restart"):
+        _walk(fetch, ["Customer"], 10, paging.encode_cursor(after_id="Customer:1"))
     with pytest.raises(paging.PagingError):
         _walk(fetch, ["Customer"], 10, paging.encode_cursor(after_id=5))
+    assert calls == []

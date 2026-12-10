@@ -123,3 +123,48 @@ def test_detached_formats_keep_explicit_ones_and_inherit_the_spt_format():
         property_types, '{"cost": {"kind": "numeric"}}', "Money", spt
     )
     assert formats == {"cost": {"kind": "numeric"}, "price": {"kind": "currency", "currency": "EUR"}}
+
+
+def test_inlining_a_shared_property_keeps_local_settings_and_pins():
+    spt = {"api_name": "amount", "value_type": "money_v2", "render_hints": ["sortable"], "visibility": "prominent"}
+    pinned_body = {"api_name": "amount", "value_type": "money", "render_hints": [], "visibility": "normal"}
+    property_types = {
+        "total": {
+            "kind": "shared_property_type",
+            "shared_property_type": "amount",
+            "shared_property_pin": pinned_body,
+            "value_type_version": 3,
+            "editable": False,
+            "required": True,
+        },
+        "lines": {
+            "kind": "array",
+            "element": {"kind": "shared_property_type", "shared_property_type": "amount", "value_type_version": 3},
+        },
+        "draft_only": {"kind": "shared_property_type", "shared_property_type": "amount"},
+    }
+
+    detached = shared_property_detach._detach_spt_from_property_types(property_types, "amount", spt)
+
+    assert detached["total"] == {
+        "kind": "value_type",
+        "value_type": "money",
+        "render_hints": [],
+        "value_type_version": 3,
+        "editable": False,
+        "required": True,
+    }
+    assert detached["lines"]["element"] == {"kind": "value_type", "value_type": "money_v2", "value_type_version": 3}
+    assert detached["draft_only"] == {
+        "kind": "value_type",
+        "value_type": "money_v2",
+        "visibility": "prominent",
+        "render_hints": ["sortable"],
+    }
+
+
+def test_a_struct_shared_property_cannot_be_inlined_as_a_field():
+    struct_spt = {"api_name": "address", "struct_properties": {"city": {"kind": "value_type", "value_type": "text"}}}
+    rule = {"kind": "array", "element": {"kind": "shared_property_type", "shared_property_type": "address"}}
+    with pytest.raises(shared_property_detach.InvalidDefinition):
+        shared_property_detach._detach_spt_from_rule(rule, "address", struct_spt)

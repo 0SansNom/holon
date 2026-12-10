@@ -62,16 +62,15 @@ def interface_instance_key(row: dict) -> str:
 
 def interface_cursor_position(cursor: Optional[str]) -> Optional[tuple[str, str]]:
     """`(object_type, instance_id)` the next interface page starts after.
-    Also reads the earlier `"{object_type}:{id}"` tokens: definition
-    names never contain ':'."""
+    An earlier `"{object_type}:{id}"` token is refused: it continued a
+    different order, and resuming it here could skip instances."""
     if cursor is None:
         return None
     after = decode_cursor(cursor)
     if isinstance(after, dict) and isinstance(after.get("ot"), str) and after.get("id") is not None:
         return after["ot"], str(after["id"])
-    if isinstance(after, str) and ":" in after:
-        object_type, _, instance_id = after.partition(":")
-        return object_type, instance_id
+    if isinstance(after, str):
+        raise PagingError("pageToken comes from an earlier listing order: restart from the first page")
     raise PagingError("invalid pageToken")
 
 

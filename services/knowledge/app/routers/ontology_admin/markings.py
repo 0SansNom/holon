@@ -86,13 +86,18 @@ async def create_marking(
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_marking(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict("MarkingAlreadyExists", f"marking already exists: {request.name}")
+    grant = {
+        "resource_type": "marking",
+        "resource_urn": build_urn(principal.tenant_id, "global", "marking", request.name),
+        "relation": "admin",
+        "subject_urn": principal.urn,
+    }
+    granted = False
+
     async def grant_creator_admin(marking: dict) -> None:
-        await core.authz.write_relationship(
-            resource_type="marking",
-            resource_urn=build_urn(principal.tenant_id, "global", "marking", marking["name"]),
-            relation="admin",
-            subject_urn=principal.urn,
-        )
+        nonlocal granted
+        await core.authz.write_relationship(**grant)
+        granted = True
 
     try:
         return await ontology.create_marking(
@@ -103,8 +108,17 @@ async def create_marking(
             category_id=request.category_id,
             on_created=grant_creator_admin,
         )
-    except ValueError as exc:
-        raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
+    except BaseException as exc:
+        if granted:
+            # The marking rolled back: a later marking of the same name
+            # must not inherit this grant.
+            try:
+                await core.authz.delete_relationship(**grant)
+            except Exception:
+                logger.exception("could not remove the admin grant of rolled-back marking %s", grant["resource_urn"])
+        if isinstance(exc, ValueError):
+            raise ontology_http_error(exc, 'MarkingValidationFailed') from exc
+        raise
 
 
 @router.get("/markings")
