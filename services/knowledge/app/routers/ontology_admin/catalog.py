@@ -26,10 +26,12 @@ router = APIRouter()
 logger = logging.getLogger("knowledge.ontology_admin")
 
 
-async def _authorize_dataset_read(principal: Principal, name: str) -> str:
+async def _authorize_dataset_read(principal: Principal, name: str, workspace_id: str | None = None) -> str | None:
     """Read on a workspace the dataset was synced into, not on the one the
     caller names. A dataset synced into several workspaces is the same
-    table: read on any of them is enough. Returns that workspace's URN."""
+    table: read on any of them is enough. Returns that dataset's URN.
+    Until Knowledge catalogues a fresh sync, read on the caller's own
+    workspace stands in, and None is returned."""
     urns = [
         row["urn"]
         for row in await core.pool.fetch(
@@ -38,7 +40,10 @@ async def _authorize_dataset_read(principal: Principal, name: str) -> str:
         )
     ]
     if not urns:
-        raise HolonError.not_found("DatasetNotFound", f"dataset {name!r} has never been synced")
+        if workspace_id is None:
+            raise HolonError.not_found("DatasetNotFound", f"dataset {name!r} has never been synced")
+        await _authorize_workspace_read(principal, workspace_id)
+        return None
     for dataset_urn in urns[:-1]:
         try:
             await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
@@ -79,9 +84,13 @@ async def get_datasets(
 
 
 @router.get("/catalog/datasets/{name}/schema")
-async def get_dataset_schema(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
+async def get_dataset_schema(
+    name: str,
+    principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace),
+) -> dict:
     """Declared Iceberg columns (name, type, required). No row scan."""
-    await _authorize_dataset_read(principal, name)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
         return await asyncio.to_thread(resolver.dataset_schema, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -89,7 +98,11 @@ async def get_dataset_schema(name: str, principal: Principal = Depends(core.curr
 
 
 @router.get("/catalog/datasets/{name}/preview")
-async def preview_dataset(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
+async def preview_dataset(
+    name: str,
+    principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace),
+) -> dict:
     """One sample row's column names — what a "Create Object Type" form
     suggests a property mapping from, instead of asking a non-technical
     admin to type raw JSON keys from memory. Auth-only, like every other
@@ -97,7 +110,7 @@ async def preview_dataset(name: str, principal: Principal = Depends(core.current
     data the PDP has anything to enforce on, the sample value shown is
     illustrative only (never asserted to be safe to persist anywhere).
     """
-    await _authorize_dataset_read(principal, name)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
         rows = await asyncio.to_thread(resolver.fetch_generic, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -132,12 +145,16 @@ async def get_dataset_versions(name: str, principal: Principal = Depends(core.cu
 
 
 @router.get("/catalog/datasets/{name}/stats")
-async def get_dataset_stats(name: str, principal: Principal = Depends(core.current_principal)) -> dict:
+async def get_dataset_stats(
+    name: str,
+    principal: Principal = Depends(core.current_principal),
+    workspace_id: str = Depends(core.current_workspace),
+) -> dict:
     """The Iceberg table's real declared schema plus per-column stats
     (null/distinct counts, min/max) — heavier than `/preview` (a full
     scan + DuckDB aggregation, not one sample row), so its own endpoint.
     """
-    await _authorize_dataset_read(principal, name)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
         stats = await asyncio.to_thread(
             resolver.dataset_schema_and_stats, name, **core.iceberg_kwargs(principal.tenant_id)

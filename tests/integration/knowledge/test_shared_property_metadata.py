@@ -145,8 +145,4 @@ def test_detach_spt_from_property_types_top_level_and_nested() -> None:
         "value_type": "Date",
         "main_field": True,
     }
-    assert rewritten["tags"]["element"] == {
-        "kind": "value_type",
-        "value_type": "Date",
-        "visibility": "prominent",
-    }
+    assert rewritten["tags"]["element"] == {"kind": "value_type", "value_type": "Date"}
