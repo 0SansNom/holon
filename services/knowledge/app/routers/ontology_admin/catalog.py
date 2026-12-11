@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 
@@ -13,7 +14,7 @@ from pyiceberg.exceptions import NoSuchTableError
 from holon_common import EventActor, EventEnvelope, HolonError, Principal, build_urn
 from holon_common.correlation import current_correlation_id
 
-from ... import catalog, ontology, resolver
+from ... import catalog, ontology, policy, resolver
 from ... import core
 from ...ontology_http import ontology_http_error
 from ._auth import (
@@ -23,6 +24,54 @@ from ._auth import (
 
 router = APIRouter()
 logger = logging.getLogger("knowledge.ontology_admin")
+
+
+async def _authorize_dataset_read(principal: Principal, name: str, workspace_id: str | None = None) -> str | None:
+    """Read on a workspace the dataset was synced into, not on the one the
+    caller names. A dataset synced into several workspaces is the same
+    table: read on any of them is enough. Returns that dataset's URN.
+    Until Knowledge catalogues a fresh sync, read on the caller's own
+    workspace stands in, and None is returned."""
+    urns = [
+        row["urn"]
+        for row in await core.pool.fetch(
+            "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn",
+            principal.tenant_id, name,
+        )
+    ]
+    if not urns:
+        if workspace_id is None:
+            raise HolonError.not_found("DatasetNotFound", f"dataset {name!r} has never been synced")
+        await _authorize_workspace_read(principal, workspace_id)
+        return None
+    for dataset_urn in urns[:-1]:
+        try:
+            await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
+        except HolonError:
+            continue
+        return dataset_urn
+    await _authorize_workspace_read(principal, ontology.workspace_of(urns[-1]))
+    return urns[-1]
+
+
+async def _hidden_columns(principal: Principal, name: str) -> set[str]:
+    """Columns an ObjectType over this dataset, in any workspace it was
+    synced into, classifies at a level the caller may not read: their
+    values are withheld, as on object reads."""
+    hidden = await policy.hidden_levels(principal)
+    if not hidden:
+        return set()
+    columns: set[str] = set()
+    for row in await core.pool.fetch(
+        "SELECT ot.column_classification FROM object_type ot JOIN dataset d "
+        "ON d.tenant_id = ot.tenant_id AND d.urn = ot.source_dataset_urn "
+        "WHERE ot.tenant_id = $1 AND d.display_name = $2",
+        principal.tenant_id, name,
+    ):
+        declared = row["column_classification"]
+        declared = json.loads(declared) if isinstance(declared, str) else (declared or {})
+        columns |= {column for column, level in declared.items() if level in hidden}
+    return columns
 
 
 @router.get("/catalog/datasets")
@@ -41,7 +90,7 @@ async def get_dataset_schema(
     workspace_id: str = Depends(core.current_workspace),
 ) -> dict:
     """Declared Iceberg columns (name, type, required). No row scan."""
-    await _authorize_workspace_read(principal, workspace_id)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
         return await asyncio.to_thread(resolver.dataset_schema, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -61,7 +110,7 @@ async def preview_dataset(
     data the PDP has anything to enforce on, the sample value shown is
     illustrative only (never asserted to be safe to persist anywhere).
     """
-    await _authorize_workspace_read(principal, workspace_id)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
         rows = await asyncio.to_thread(resolver.fetch_generic, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -71,7 +120,13 @@ async def preview_dataset(
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
     if not rows:
         return {"columns": []}
-    return {"columns": [{"name": key, "sample": value} for key, value in rows[0].items()]}
+    hidden = await _hidden_columns(principal, name)
+    return {
+        "columns": [
+            {"name": key, "sample": None if key in hidden else value, **({"masked": True} if key in hidden else {})}
+            for key, value in rows[0].items()
+        ]
+    }
 
 
 @router.get("/catalog/datasets/{name}/versions")
@@ -81,13 +136,11 @@ async def get_dataset_versions(name: str, principal: Principal = Depends(core.cu
     always been recorded (`catalog._catalogue_sync` inserts one
     immutable `dataset_version` row per snapshot); this just exposes it.
     """
-    dataset_urn = await core.pool.fetchval(
-        "SELECT urn FROM dataset WHERE tenant_id = $1 AND display_name = $2 ORDER BY urn LIMIT 1",
-        principal.tenant_id, name,
-    )
-    if dataset_urn is None:
+    if not await core.pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM dataset WHERE tenant_id = $1 AND display_name = $2)", principal.tenant_id, name
+    ):
         return []
-    await _authorize_workspace_read(principal, ontology.workspace_of(dataset_urn))
+    dataset_urn = await _authorize_dataset_read(principal, name)
     return await catalog.list_dataset_versions(core.pool, principal.tenant_id, dataset_urn)
 
 
@@ -101,9 +154,9 @@ async def get_dataset_stats(
     (null/distinct counts, min/max) — heavier than `/preview` (a full
     scan + DuckDB aggregation, not one sample row), so its own endpoint.
     """
-    await _authorize_workspace_read(principal, workspace_id)
+    await _authorize_dataset_read(principal, name, workspace_id)
     try:
-        return await asyncio.to_thread(
+        stats = await asyncio.to_thread(
             resolver.dataset_schema_and_stats, name, **core.iceberg_kwargs(principal.tenant_id)
         )
     except (NoSuchTableError, ValueError) as exc:
@@ -111,6 +164,11 @@ async def get_dataset_stats(
         # (holon_common.iceberg_ident) — such a dataset could never
         # have been synced, same "not found" outcome as NoSuchTableError.
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
+    hidden = await _hidden_columns(principal, name)
+    for column in stats.get("columns") or []:
+        if column.get("name") in hidden:
+            column.update({"min": None, "max": None, "masked": True})
+    return stats
 
 
 class GenerateJoinDatasetRequest(BaseModel):

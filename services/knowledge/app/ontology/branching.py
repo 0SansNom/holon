@@ -31,6 +31,7 @@ async def list_branches(pool: asyncpg.Pool, object_type_urn: str) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+@governed
 async def create_branch(
     pool: asyncpg.Pool,
     *,
@@ -80,6 +81,7 @@ async def create_branch(
     return await get_branch(pool, object_type_urn, branch_name)
 
 
+@governed
 async def update_branch_draft(
     pool: asyncpg.Pool,
     *,
@@ -127,6 +129,7 @@ async def update_branch_draft(
     return await get_branch(pool, object_type_urn, branch_name)
 
 
+@governed
 async def rebase_branch(pool: asyncpg.Pool, *, object_type_urn: str, branch_name: str) -> dict:
     """Move an open branch's draft onto the current live version."""
     branch = await get_branch(pool, object_type_urn, branch_name)

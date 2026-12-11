@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
@@ -58,6 +58,57 @@ def interface_instance_key(row: dict) -> str:
     """Stable unique key across polymorphic interface collections."""
     ot = row.get("_objectType") or ""
     return f"{ot}:{instance_id_of(row)}"
+
+
+def interface_cursor_position(cursor: Optional[str]) -> Optional[tuple[str, str]]:
+    """`(object_type, instance_id)` the next interface page starts after.
+    An earlier `"{object_type}:{id}"` token is refused: it continued a
+    different order, and resuming it here could skip instances."""
+    if cursor is None:
+        return None
+    after = decode_cursor(cursor)
+    if isinstance(after, dict) and isinstance(after.get("ot"), str) and after.get("id") is not None:
+        return after["ot"], str(after["id"])
+    if isinstance(after, str):
+        raise PagingError("pageToken comes from an earlier listing order: restart from the first page")
+    raise PagingError("invalid pageToken")
+
+
+async def page_across_types(
+    object_types: list[str],
+    fetch: Callable[[str, Optional[str], int], Awaitable[list[dict]]],
+    *,
+    page_size: int,
+    cursor: Optional[str],
+) -> dict:
+    """One page over several ObjectTypes, in type-name order then each
+    type's own keyset order. `fetch(object_type, after_id, limit)` reads
+    that type's next rows; only as many rows as the page needs are read."""
+    size = clamp_page_size(page_size)
+    position = interface_cursor_position(cursor)
+    rows: list[dict] = []
+    for object_type in sorted(object_types):
+        after_id = None
+        if position is not None:
+            if object_type < position[0]:
+                continue
+            if object_type == position[0]:
+                after_id = position[1]
+        for row in await fetch(object_type, after_id, size + 1 - len(rows)):
+            row["_objectType"] = object_type
+            rows.append(row)
+        if len(rows) > size:
+            break
+    page = rows[:size]
+    next_token = None
+    if len(rows) > size:
+        last = page[-1]
+        next_token = encode_cursor(after_id={"ot": last["_objectType"], "id": str(instance_id_of(last))})
+    return {
+        "data": page,
+        "nextPageToken": next_token,
+        "pageSize": size if size <= MAX_PAGE_SIZE else DEFAULT_PAGE_SIZE,
+    }
 
 
 def encode_cursor(*, after_id: Any) -> str:

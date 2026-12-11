@@ -12,8 +12,8 @@ from holon_common import HolonError, Principal
 
 from ... import ontology
 from ... import core
-from ...paging import interface_instance_key
-from ..objects.paging_deps import page_response, paging_query
+from ... import paging
+from ..objects.paging_deps import paging_query
 from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
@@ -159,27 +159,33 @@ async def list_interface_objects(
     (seeded + self-serve) via `_type_handle` and reuses `_resolve_many`
     (serving-store-first, masking, live fallback). OT the principal cannot
     read are omitted, same "skip, don't 403 the whole list" posture as
-    graph traversal.
+    graph traversal. Pages go ObjectType by ObjectType (name order), each
+    in its serving-store order, and read only the rows the page needs.
     """
     page_size, cursor = page
     if await ontology.get_interface_type(core.pool, principal.tenant_id, name) is None:
         raise HolonError.not_found('InterfaceNotFound', f"unknown interface: {name}")
-    results: list[dict] = []
+    handles: dict[str, dict] = {}
+    expansions: dict[tuple[str, ...], set[str]] = {}
     for object_type in await ontology.list_object_types(core.pool, principal.tenant_id):
-        implements = object_type.get("implements") or []
-        expanded = await ontology.expand_implements(core.pool, principal.tenant_id, implements)
-        if name not in expanded:
+        implements = tuple(sorted(object_type.get("implements") or []))
+        if implements not in expansions:
+            expansions[implements] = await ontology.expand_implements(core.pool, principal.tenant_id, list(implements))
+        if name not in expansions[implements]:
             continue
-        object_type_name = object_type["name"]
-        handle = await core._type_handle(object_type_name, principal.tenant_id, workspace_id)
-        if handle is None:
+        handle = await core._type_handle(object_type["name"], principal.tenant_id, workspace_id)
+        if handle is None or not await core._is_authorized_read(principal, handle["urn"]):
             continue
-        if not await core._is_authorized_read(principal, handle["urn"]):
-            continue
-        rows = await core._resolve_many(
-            object_type_name, principal.tenant_id, handle["fetch_fn"], principal=principal,
+        handles[object_type["name"]] = handle
+
+    async def fetch(object_type_name: str, after_id: Optional[str], limit: int) -> list[dict]:
+        return await core._resolve_many(
+            object_type_name, principal.tenant_id, handles[object_type_name]["fetch_fn"],
+            principal=principal, after_id=after_id, limit=limit,
         )
-        for row in rows:
-            row["_objectType"] = object_type_name
-        results.extend(rows)
-    return page_response(results, page_size=page_size, cursor=cursor, key_of=interface_instance_key)
+
+    try:
+        return await paging.page_across_types(list(handles), fetch, page_size=page_size, cursor=cursor)
+    except paging.PagingError as exc:
+        raise HolonError.invalid_argument("InvalidPageCursor", str(exc)) from exc
+

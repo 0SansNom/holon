@@ -1,9 +1,11 @@
 """Workspace and project ReBAC grants."""
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, Depends
 
-from holon_common import HolonError, Principal
+from holon_common import HolonError, Principal, build_urn
 
 from .. import deps
 from ..access_ops import _apply_access_change, _require_grant_target
@@ -124,6 +126,26 @@ async def create_project_endpoint(request: CreateProjectRequest, principal: Prin
 async def list_projects_endpoint(principal: Principal = Depends(current_principal)) -> list[dict]:
     return await list_projects(deps.pool, principal.tenant_id)
 
+
+
+def _project_lookup_principals() -> set[str]:
+    configured = os.environ.get("HOLON_PROJECT_LOOKUP_PRINCIPALS")
+    if configured is not None:
+        return {urn.strip() for urn in configured.split(",") if urn.strip()}
+    return {build_urn(deps.TENANT_ID, "global", "service-account", "knowledge-project-validator")}
+
+
+@router.get("/internal/projects/{urn:path}")
+async def get_project_by_urn(urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    """Exact-URN existence check for services validating a project
+    reference in any tenant. Only the platform service accounts listed in
+    `HOLON_PROJECT_LOOKUP_PRINCIPALS` may call it."""
+    if principal.type != "service_account" or principal.urn not in _project_lookup_principals():
+        raise HolonError.forbidden("ProjectLookupForbidden", "project lookup by URN is internal")
+    project = await get_project(deps.pool, urn)
+    if project is None:
+        raise HolonError.not_found("ProjectNotFound", f"unknown project: {urn}")
+    return {key: project[key] for key in ("urn", "tenant_id", "workspace_id", "name")}
 
 
 @router.get("/projects/{name}")

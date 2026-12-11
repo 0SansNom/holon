@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Optional
+
+import regex
 
 from holon_common.urn import InvalidURNError, parse as parse_urn
 
@@ -25,10 +27,12 @@ _INT_LIKE = {"integer", "short", "byte", "long"}
 _FLOAT_LIKE = {"double", "decimal", "float"}
 _NUMERIC = _INT_LIKE | _FLOAT_LIKE
 # What `range` can meaningfully compare: numeric types directly, date/
-# timestamp (ISO-8601 strings compare correctly with plain `<`/`>` since
-# `_check_base_type` already validated them via `fromisoformat`), string
-# as a length constraint.
+# timestamp as parsed instants (naive timestamps read as UTC), string as
+# a length constraint.
 _RANGE_APPLICABLE = _NUMERIC | {"date", "timestamp", "string"}
+_TEMPORAL = {"date", "timestamp"}
+# `format_regex` is admin-supplied and runs on user values.
+FORMAT_REGEX_TIMEOUT_SECONDS = 0.1
 
 _ALLOWED_CONSTRAINT_KINDS = {"enum", "range", "rid", "uuid"}
 
@@ -56,9 +60,49 @@ def _validate_constraints(base_type: str, constraints: list) -> None:
                 raise InvalidDefinition(f"constraint #{index}: 'range' isn't meaningful for base_type {base_type!r}")
             if "min" not in constraint and "max" not in constraint:
                 raise InvalidDefinition(f"constraint #{index}: 'range' requires 'min' and/or 'max'")
+            bounds = {}
+            for key in ("min", "max"):
+                if constraint.get(key) is not None:
+                    bounds[key] = _range_bound(base_type, constraint[key], f"constraint #{index}: '{key}'")
+            if len(bounds) == 2 and bounds["min"] > bounds["max"]:
+                raise InvalidDefinition(f"constraint #{index}: 'min' is greater than 'max'")
         elif kind in ("rid", "uuid"):
             if base_type != "string":
                 raise InvalidDefinition(f"constraint #{index}: {kind!r} only applies to base_type='string'")
+
+def _instant(raw: str, base_type: str):
+    if base_type == "date":
+        return date.fromisoformat(raw)
+    parsed = datetime.fromisoformat(raw)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _range_bound(base_type: str, raw: Any, label: str):
+    """The comparable form of a `range` bound, refused when it can't be
+    compared with the base type's values."""
+    if base_type in _TEMPORAL:
+        if not isinstance(raw, str):
+            raise InvalidDefinition(f"{label} must be an ISO-8601 {base_type} string")
+        try:
+            return _instant(raw, base_type)
+        except ValueError as exc:
+            raise InvalidDefinition(f"{label} is not a valid ISO-8601 {base_type}") from exc
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise InvalidDefinition(f"{label} must be a number")
+    if base_type == "string" and (not isinstance(raw, int) or raw < 0):
+        raise InvalidDefinition(f"{label} must be a non-negative integer length for base_type 'string'")
+    return raw
+
+
+def matches_format(format_regex: str, value: str, *, substring: bool) -> Optional[bool]:
+    """None when the pattern takes too long on this value."""
+    try:
+        if substring:
+            return regex.search(format_regex, value, timeout=FORMAT_REGEX_TIMEOUT_SECONDS) is not None
+        return regex.fullmatch(format_regex, value, timeout=FORMAT_REGEX_TIMEOUT_SECONDS) is not None
+    except TimeoutError:
+        return None
+
 
 def _check_base_type(value: Any, base_type: str, name: str) -> Optional[str]:
     if base_type == "string":
@@ -117,12 +161,19 @@ def _check_constraint(value: Any, constraint: dict, base_type: str, name: str) -
             ok = isinstance(value, str) and value.lower() in {str(v).lower() for v in values}
         return None if ok else f"{value!r} is not one of {name!r}'s allowed values {values}"
     if kind == "range":
-        subject = len(value) if base_type == "string" else value
         minimum, maximum = constraint.get("min"), constraint.get("max")
-        if minimum is not None and subject < minimum:
-            return f"{value!r} is below {name!r}'s minimum ({minimum})"
-        if maximum is not None and subject > maximum:
-            return f"{value!r} is above {name!r}'s maximum ({maximum})"
+        try:
+            subject = len(value) if base_type == "string" else (
+                _instant(value, base_type) if base_type in _TEMPORAL else value
+            )
+            low = _range_bound(base_type, minimum, "min") if minimum is not None else None
+            high = _range_bound(base_type, maximum, "max") if maximum is not None else None
+            if low is not None and subject < low:
+                return f"{value!r} is below {name!r}'s minimum ({minimum})"
+            if high is not None and subject > high:
+                return f"{value!r} is above {name!r}'s maximum ({maximum})"
+        except (InvalidDefinition, TypeError, ValueError):
+            return f"{name!r} has a range constraint that cannot be compared with {value!r}"
         return None
     if kind == "rid":
         try:
@@ -157,11 +208,9 @@ def validate_value(value: Any, value_type_row: dict) -> Optional[str]:
         format_regex = value_type_row.get("format_regex")
         if format_regex:
             match_mode = value_type_row.get("format_regex_match") or "full"
-            matched = (
-                re.search(format_regex, value) is not None
-                if match_mode == "substring"
-                else re.fullmatch(format_regex, value) is not None
-            )
+            matched = matches_format(format_regex, value, substring=match_mode == "substring")
+            if matched is None:
+                return f"{name!r}'s required format took too long to check on this value"
             if not matched:
                 mode_label = "substring" if match_mode == "substring" else "full"
                 return (

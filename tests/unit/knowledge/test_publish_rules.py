@@ -548,17 +548,22 @@ def test_property_type_shapes(monkeypatch):
 
 
 class _Resp:
-    def __init__(self, code: int):
+    def __init__(self, code: int, body: dict | None = None):
         self.status_code = code
+        self._body = body or {}
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
             raise RuntimeError(f"http {self.status_code}")
 
+    def json(self) -> dict:
+        return self._body
+
 
 class _Client:
-    def __init__(self, code: int):
+    def __init__(self, code: int, body: dict | None = None):
         self.code = code
+        self.body = body
         self.url = ""
 
     async def __aenter__(self):
@@ -567,29 +572,46 @@ class _Client:
     async def __aexit__(self, *_args):
         return None
 
-    async def get(self, url, headers=None):
+    async def get(self, url, headers=None, params=None):
         self.url = url
-        return _Resp(self.code)
+        return _Resp(self.code, self.body)
+
+
+def _scope(project_urn: str, tenant_id: str = "acme"):
+    return types._validate_project_scope(
+        identity_url="http://identity", project_urn=project_urn, identity_token="t", tenant_id=tenant_id
+    )
 
 
 def test_project_scope_asks_identity(monkeypatch):
-    client = _Client(200)
+    urn = "hl:acme:global:project:ops"
+    client = _Client(200, {"urn": urn})
     monkeypatch.setattr(types.httpx, "AsyncClient", lambda **_kwargs: client)
-    _run(types._validate_project_scope(
-        identity_url="http://identity", project_urn="hl:acme:global:project:ops", identity_token="t"
-    ))
-    assert client.url.endswith("/projects/ops")
+    _run(_scope(urn))
+    assert client.url == f"http://identity/internal/projects/{urn}"
 
     monkeypatch.setattr(types.httpx, "AsyncClient", lambda **_kwargs: _Client(404))
-    _raises(lambda: _run(types._validate_project_scope(
-        identity_url="http://identity", project_urn="hl:acme:global:project:missing", identity_token="t"
-    )), "unknown project")
+    _raises(lambda: _run(_scope("hl:acme:global:project:missing")), "unknown project")
 
     monkeypatch.setattr(types.httpx, "AsyncClient", lambda **_kwargs: _Client(500))
     with pytest.raises(RuntimeError, match="http 500"):
-        _run(types._validate_project_scope(
-            identity_url="http://identity", project_urn="hl:acme:global:project:ops", identity_token="t"
-        ))
+        _run(_scope(urn))
+
+
+def test_project_scope_refuses_another_tenant_or_type(monkeypatch):
+    client = _Client(200, {"urn": "hl:other:global:project:ops"})
+    monkeypatch.setattr(types.httpx, "AsyncClient", lambda **_kwargs: client)
+    _raises(lambda: _run(_scope("hl:other:global:project:ops")), "unknown project")
+    _raises(lambda: _run(_scope("hl:acme:global:workspace:ops")), "unknown project")
+    _raises(lambda: _run(_scope("not-a-urn")), "invalid project_urn")
+    assert client.url == ""
+
+
+def test_project_scope_requires_identity_to_name_the_same_urn(monkeypatch):
+    monkeypatch.setattr(
+        types.httpx, "AsyncClient", lambda **_kwargs: _Client(200, {"urn": "hl:acme:global:project:other"})
+    )
+    _raises(lambda: _run(_scope("hl:acme:global:project:ops")), "unknown project")
 
 
 # --- derived properties ---
@@ -726,7 +748,7 @@ def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
     monkeypatch.setattr(publishing, "_validate_project_scope", validate_project_scope)
     project = "hl:acme:global:project:analytics"
     common = dict(
-        draft={"property_mapping": {"id": "id"}, "primary_key": "id"}, current=None, object_type_name="Thing",
+        draft={"tenant_id": "acme", "property_mapping": {"id": "id"}, "primary_key": "id"}, current=None, object_type_name="Thing",
         implements=[], derived_properties={}, project_urn=project, markings=[], property_formats={},
         conditional_formats={}, property_types={}, identity_url="http://identity", identity_token="t",
     )
@@ -734,3 +756,27 @@ def test_publish_does_not_call_identity_again_under_the_lock(monkeypatch):
     assert calls == []
     asyncio.run(publishing.run_publish_validations(None, checked_project_urn=None, **common))
     assert calls == [project]
+
+
+def test_a_link_path_that_reaches_no_object_type_is_refused(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        derived, "walk_link_path", lambda *_args: SimpleNamespace(broken_hop=None, broken_at=None, end_urn=None)
+    )
+    spec = {"total": {"kind": "link_aggregate", "aggregate": "sum", "path": ["orders"], "property": "amount"}}
+    _raises(lambda: _derived(monkeypatch, spec), "does not reach an ObjectType")
+
+
+def test_a_nested_rule_that_is_not_an_object_is_refused(monkeypatch):
+    _raises(
+        lambda: _types(monkeypatch, {"address": {"kind": "struct", "properties": {"city": "text"}}}),
+        "must be an object",
+    )
+
+
+def test_date_ranges_compare_dates():
+    row = {"name": "Due", "base_type": "date", "constraints": [{"kind": "range", "min": "2024-01-01"}]}
+    values._validate_constraints("date", row["constraints"])
+    assert values.validate_value("2024-01-02", row) is None
+    assert values.validate_value("2023-12-31", row)

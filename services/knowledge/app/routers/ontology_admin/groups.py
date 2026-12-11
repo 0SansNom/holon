@@ -106,9 +106,34 @@ class UpdateObjectSetRequest(BaseModel):
     visibility: Optional[str] = None
 
 
+async def _governs(principal: Principal, workspace_id: str) -> bool:
+    try:
+        await _authorize_ontology_governance(principal, workspace_id)
+    except HolonError:
+        return False
+    return True
+
+
+async def _visible_object_set(principal: Principal, obj_set: Optional[dict]) -> bool:
+    """A hidden set exists only for its workspace's governors."""
+    if obj_set is None:
+        return False
+    return obj_set.get("visibility") != "hidden" or await _governs(principal, obj_set["workspace_id"])
+
+
 @router.get("/object-sets")
 async def list_object_sets(principal: Principal = Depends(core.current_principal)) -> list[dict]:
-    return await ontology.list_object_sets(core.pool, principal.tenant_id)
+    governs: dict[str, bool] = {}
+    visible = []
+    for obj_set in await ontology.list_object_sets(core.pool, principal.tenant_id):
+        if obj_set.get("visibility") == "hidden":
+            workspace = obj_set["workspace_id"]
+            if workspace not in governs:
+                governs[workspace] = await _governs(principal, workspace)
+            if not governs[workspace]:
+                continue
+        visible.append(obj_set)
+    return visible
 
 
 @router.post("/object-sets", status_code=201)
@@ -134,7 +159,7 @@ async def create_object_set(request: ObjectSetRequest, principal: Principal = De
 @router.get("/object-sets/{name}")
 async def get_object_set(name: str, principal: Principal = Depends(core.current_principal), workspace_id: str = Depends(core.current_workspace)) -> dict:
     row = await ontology.get_object_set_by_name(core.pool, principal.tenant_id, name)
-    if row is None:
+    if not await _visible_object_set(principal, row):
         raise HolonError.not_found('ObjectSetNotFound', f"unknown object set: {name}")
     return row
 

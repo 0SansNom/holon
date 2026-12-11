@@ -66,3 +66,45 @@ def test_interface_key_avoids_id_collisions():
     )
     assert len(page2["data"]) == 1
     assert page2["nextPageToken"] is None
+
+
+def _store(rows_by_type: dict[str, list[int]]):
+    calls: list[tuple] = []
+
+    async def fetch(object_type, after_id, limit):
+        calls.append((object_type, after_id, limit))
+        ids = [i for i in rows_by_type[object_type] if after_id is None or i > int(after_id)]
+        return [{"__primaryKey": i} for i in ids[:limit]]
+
+    return fetch, calls
+
+
+def _walk(fetch, types, page_size, cursor=None):
+    import asyncio
+
+    return asyncio.run(paging.page_across_types(types, fetch, page_size=page_size, cursor=cursor))
+
+
+def test_interface_pages_read_only_what_the_page_needs():
+    fetch, calls = _store({"Customer": [1, 2, 3], "Account": [7, 8], "Vendor": [4]})
+    seen = []
+    cursor = None
+    while True:
+        page = _walk(fetch, ["Vendor", "Customer", "Account"], 2, cursor)
+        seen += [(row["_objectType"], row["__primaryKey"]) for row in page["data"]]
+        cursor = page["nextPageToken"]
+        if cursor is None:
+            break
+    assert seen == [("Account", 7), ("Account", 8), ("Customer", 1), ("Customer", 2), ("Customer", 3), ("Vendor", 4)]
+    assert calls[0] == ("Account", None, 3)
+    assert ("Customer", "2", 3) in calls
+    assert max(limit for _, _, limit in calls) == 3
+
+
+def test_interface_page_refuses_the_earlier_cursor_format():
+    fetch, calls = _store({"Customer": [1, 2, 3]})
+    with pytest.raises(paging.PagingError, match="restart"):
+        _walk(fetch, ["Customer"], 10, paging.encode_cursor(after_id="Customer:1"))
+    with pytest.raises(paging.PagingError):
+        _walk(fetch, ["Customer"], 10, paging.encode_cursor(after_id=5))
+    assert calls == []
