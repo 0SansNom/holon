@@ -89,8 +89,11 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
 
         @staticmethod
         def parse_remote(url):
+            fetched.append(url)
             return {"idp": {"entityId": url}}
 
+    fetched: list[str] = []
+    monkeypatch.setattr(saml, "_idp_cache", {})
     monkeypatch.setitem(
         __import__("sys").modules,
         "onelogin.saml2.idp_metadata_parser",
@@ -101,6 +104,24 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
     monkeypatch.delenv("HOLON_SAML_IDP_METADATA_XML", raising=False)
     monkeypatch.setenv("HOLON_SAML_IDP_METADATA_URL", "https://idp/meta")
     assert saml._settings_dict()["idp"]["entityId"] == "https://idp/meta"
+    assert saml._idp_settings()["entityId"] == "https://idp/meta"
+    assert fetched == ["https://idp/meta"]
+    monkeypatch.setattr(saml, "_IDP_METADATA_TTL_SECONDS", 0.0)
+    saml._idp_settings()
+    assert fetched == ["https://idp/meta", "https://idp/meta"]
+
+    class _FilledWhileWaiting:
+        def __enter__(self):
+            saml._idp_cache[("url", "https://idp/meta")] = (float("inf"), {"entityId": "from-other-thread"})
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(saml, "_IDP_METADATA_TTL_SECONDS", 3600.0)
+    saml._idp_cache.clear()
+    monkeypatch.setattr(saml, "_idp_refresh", _FilledWhileWaiting())
+    assert saml._idp_settings()["entityId"] == "from-other-thread"
+    assert len(fetched) == 2
 
     state = {"errors": [], "authenticated": True, "assertion_id": "aid"}
 
@@ -405,6 +426,9 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
     assert seed._verify_client_secret_hash("x", "not-a-hash") is False
     assert seed._verify_client_secret_hash("x", "nope$1$aa$bb") is False
     assert seed._verify_client_secret_hash("x", "pbkdf2$1$abc$YQ") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$many$YQ==$YQ==") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$0$YQ==$YQ==") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$1$YQ==$") is False
     assert seed.tenant_urn("acme") == "hl:acme:global:tenant:acme"
     assert seed.workspace_urn("acme", "main") == "hl:acme:global:workspace:main"
     assert seed.project_urn("acme", "main", "billing").endswith(":project:billing")
@@ -543,6 +567,9 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
     with pytest.raises(HolonError) as disabled:
         _run(governance._authorize_workspace_governance(actor, "acme", "main"))
     assert disabled.value.error_name == "WorkspaceDisabled"
+    deps.authz.authorize = AsyncMock(return_value=_decision(True))
+    reenable = governance._authorize_workspace_governance(actor, "acme", "main", allow_disabled=True)
+    assert _run(reenable).endswith(":workspace:main")
     monkeypatch.setattr(governance, "get_workspace", AsyncMock(return_value={"tenant_id": "acme", "status": "active"}))
     deps.authz.authorize = AsyncMock(return_value=_decision(False))
     with pytest.raises(HolonError):

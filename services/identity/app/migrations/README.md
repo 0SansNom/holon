@@ -27,6 +27,14 @@ in a new `NNNN_*.sql` file.
   that's no longer open. If a change genuinely needs a savepoint, use
   `SAVEPOINT`/`RELEASE SAVEPOINT` inside the already-open transaction,
   never a nested `BEGIN`.
+- Start a file that takes table locks (`ALTER TABLE`, `CREATE INDEX`)
+  with `SET LOCAL lock_timeout = '5s';` and `SET LOCAL statement_timeout`.
+  The first bounds the wait for a lock, not how long the lock is then
+  held; the second bounds each statement (index build, validation scan),
+  which blocks writes to its table until the file commits. `CREATE INDEX
+  CONCURRENTLY` is not available: each file runs in a transaction. For a
+  large table, build the index CONCURRENTLY by hand before deploying and
+  write the migration with `IF NOT EXISTS`.
 - Never edit or delete a merged migration file, even to fix a typo in a
   comment — the runner records a SHA-256 **checksum** and fails boot if
   an already-applied file’s contents change. Ship a follow-up migration

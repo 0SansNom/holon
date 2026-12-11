@@ -5,7 +5,6 @@ Manages authentication, tenant/workspace/principal registration, and token issua
 
 from __future__ import annotations
 
-import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -48,7 +47,6 @@ from .seed import ensure_instance_bootstrap
 from .token_revocation import hydrate_local_denylist_from_db
 
 configure_json_logging(SERVICE_NAME)
-logger = logging.getLogger("identity")
 
 
 @asynccontextmanager
