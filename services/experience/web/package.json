@@ -28,7 +28,7 @@
     "@tanstack/react-table": "^8.21.3",
     "echarts": "^6.1.0",
     "echarts-for-react": "^3.1.0",
-    "framer-motion": "^14.14.0",
+    "framer-motion": "^15.0.1",
     "mapbox-gl": "^3.36.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
