@@ -51,7 +51,7 @@ async def create_value_type(request: ValueTypeRequest, principal: Principal = De
     await _authorize_ontology_governance(principal, workspace_id)
     if await ontology.get_value_type(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('ValueTypeAlreadyExists', f"value type already exists: {request.name}")
-    project_urn = await _validate_optional_project_urn(request.project_urn)
+    project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         created = await ontology.create_value_type(
             core.pool,
@@ -210,7 +210,7 @@ async def update_value_type(
     await _authorize_value_type(principal, current["urn"], "write")
     project_urn = None
     if not request.clear_project_urn and request.project_urn is not None:
-        project_urn = await _validate_optional_project_urn(request.project_urn)
+        project_urn = await _validate_optional_project_urn(request.project_urn, principal.tenant_id)
     try:
         updated = await ontology.update_value_type(
             core.pool,

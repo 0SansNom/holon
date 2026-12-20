@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncpg
 import httpx
+from holon_common import parse_urn
+from holon_common.urn import InvalidURNError
 
 from .errors import InvalidDefinition, UnknownReference
 from .publishing_validate_formats import (
@@ -50,6 +52,8 @@ async def _validate_property_types(
         in_array: bool = False,
         allow_field_column: bool = True,
     ) -> None:
+        if not isinstance(rule, dict):
+            raise InvalidDefinition(f"property_types entry for {property_name!r} must be an object")
         nested = in_struct or in_array
         kind = rule.get("kind")
         _validate_property_control_metadata(
@@ -126,19 +130,29 @@ async def _validate_property_types(
             raise InvalidDefinition(f"property_types entry for {property_name!r} names a property this ObjectType doesn't have")
         await _validate_leaf(property_name, rule)
 
-async def _validate_project_scope(*, identity_url: str, project_urn: str, identity_token: str) -> None:
+async def _validate_project_scope(*, identity_url: str, project_urn: str, identity_token: str, tenant_id: str) -> None:
     """Enforced at publish time, same tier as the other validations.
     Knowledge never reads Identity's database directly — same
     cross-service boundary this build keeps everywhere else (Qdrant
     indexing calls Knowledge's HTTP API rather than its Postgres, the
     exact same reasoning applies here in reverse).
+
+    The URN must belong to `tenant_id` (the caller's), and Identity is
+    asked for that exact URN, not for a name in the validator's tenant.
     """
-    local_name = project_urn.rsplit(":", 1)[-1]
+    try:
+        parsed = parse_urn(project_urn)
+    except InvalidURNError as exc:
+        raise InvalidDefinition(f"invalid project_urn: {project_urn!r}") from exc
+    if parsed.type != "project" or parsed.tenant != tenant_id:
+        raise UnknownReference(f"unknown project: {project_urn!r}")
     async with httpx.AsyncClient(timeout=10.0) as client:
         response = await client.get(
-            f"{identity_url}/projects/{local_name}", headers={"Authorization": f"Bearer {identity_token}"}
+            f"{identity_url}/internal/projects/{project_urn}",
+            headers={"Authorization": f"Bearer {identity_token}"},
         )
     if response.status_code == 404:
         raise UnknownReference(f"unknown project: {project_urn!r}")
     response.raise_for_status()
-
+    if response.json().get("urn") != project_urn:
+        raise UnknownReference(f"unknown project: {project_urn!r}")
