@@ -111,9 +111,8 @@ export function PipelineDetailPage() {
   const [lastSucceededId, setLastSucceededId] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [scheduleDraft, setScheduleDraft] = useState<string>(
-    pipeline?.schedule_interval_minutes != null ? String(pipeline.schedule_interval_minutes) : "",
-  );
+  // null = untouched: show the server value, which may arrive after mount.
+  const [scheduleDraft, setScheduleDraft] = useState<string | null>(null);
 
   if (isPending) {
     return (
@@ -134,10 +133,15 @@ export function PipelineDetailPage() {
   const scheduleMinutes = pipeline.schedule_interval_minutes;
 
   async function commitSchedule() {
+    if (scheduleDraft === null) return;
     const minutes = scheduleDraft.trim() === "" ? null : Number(scheduleDraft);
-    if (minutes === scheduleMinutes) return;
+    if (minutes === scheduleMinutes) {
+      setScheduleDraft(null);
+      return;
+    }
     try {
       await setSchedule.mutateAsync({ name, scheduleIntervalMinutes: minutes });
+      setScheduleDraft(null);
     } catch (err) {
       setRunError(getErrorMessage(err));
     }
@@ -233,7 +237,7 @@ export function PipelineDetailPage() {
             min={1}
             small
             placeholder="manual"
-            value={scheduleDraft}
+            value={scheduleDraft ?? (scheduleMinutes != null ? String(scheduleMinutes) : "")}
             onChange={(e) => setScheduleDraft(e.target.value)}
             onBlur={() => void commitSchedule()}
             disabled={setSchedule.isPending}
