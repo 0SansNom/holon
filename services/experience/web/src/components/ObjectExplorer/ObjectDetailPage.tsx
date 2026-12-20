@@ -37,6 +37,7 @@ import { ObjectViewOverview } from "./ObjectViewOverview";
 import { ObjectMediaGallery } from "./ObjectMediaGallery";
 import { collectObjectMediaItems } from "./objectMedia";
 import { ActionInvokeDialog } from "./ActionInvokeDialog";
+import { submitActionDialog } from "./actionDialogSubmit";
 import { ObjectViewEditorDialog } from "./ObjectViewEditorDialog";
 import { ObjectViewWidgetHost, type ObjectViewHostContext } from "./ObjectViewWidgetHost";
 import {
@@ -109,6 +110,7 @@ export function ObjectDetailPage() {
   const [reason, setReason] = useState("");
   const [actionParameters, setActionParameters] = useState<Record<string, unknown>>({});
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
 
   const viewMode: ObjectViewMode = useMemo(() => {
@@ -211,6 +213,7 @@ export function ObjectDetailPage() {
   function selectAction(actionName: string) {
     const action = relevantActions.find((a) => a.name === actionName);
     setActiveActionName(actionName);
+    setActionError(null);
     setActionParameters(
       prefillActionParameters(action?.parameters, {
         principalUrn,
@@ -274,25 +277,29 @@ export function ObjectDetailPage() {
 
   async function submitAction() {
     if (!activeActionName) return;
-    try {
-      const action = relevantActions.find((a) => a.name === activeActionName);
-      const actionName = action?.parameters !== undefined ? activeActionName : activeActionName.split(".")[1];
-      const response = await invokeAction.mutateAsync({ id, actionName, reason, parameters: actionParameters });
-      const status = (response as { status?: string }).status;
-      setResult({
-        ok: true,
-        message:
-          status === "pending_approval"
-            ? "Submitted for approval (high-risk Action)."
-            : "Applied immediately.",
-      });
-    } catch (err) {
-      setResult({ ok: false, message: getErrorMessage(err) });
-    } finally {
-      setActiveActionName(null);
-      setReason("");
-      setActionParameters({});
-    }
+    await submitActionDialog(
+      async () => {
+        const action = relevantActions.find((a) => a.name === activeActionName);
+        const actionName = action?.parameters !== undefined ? activeActionName : activeActionName.split(".")[1];
+        const response = await invokeAction.mutateAsync({ id, actionName, reason, parameters: actionParameters });
+        const status = (response as { status?: string }).status;
+        setResult({
+          ok: true,
+          message:
+            status === "pending_approval"
+              ? "Submitted for approval (high-risk Action)."
+              : "Applied immediately.",
+        });
+      },
+      { close: closeActionDialog, showError: setActionError },
+    );
+  }
+
+  function closeActionDialog() {
+    setActiveActionName(null);
+    setReason("");
+    setActionParameters({});
+    setActionError(null);
   }
 
   async function submitInlineEdit(action: ActionDefinition, value: unknown) {
@@ -572,7 +579,8 @@ export function ObjectDetailPage() {
         currentObject={object as Record<string, unknown> | undefined}
         onReasonChange={setReason}
         onParametersChange={setActionParameters}
-        onClose={() => setActiveActionName(null)}
+        error={actionError}
+        onClose={closeActionDialog}
         onSubmit={() => void submitAction()}
       />
 
