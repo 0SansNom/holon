@@ -484,7 +484,6 @@ export function ObjectDetailPage() {
               <ObjectViewOverview
                 object={object}
                 objectType={objectType}
-                objectTypeName={type}
                 maskedFields={maskedFields}
                 fkFieldTargets={fkFieldTargets}
                 formatsBySourceKey={formatsBySourceKey}
