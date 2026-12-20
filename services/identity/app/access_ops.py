@@ -129,7 +129,7 @@ async def _relationship_held(
     """True when this exact subject already holds the relation."""
     wanted = spicedb_object_id(subject_urn)
     rows = await deps.authz.read_relationships(
-        resource_type=resource_type, resource_urn=resource_urn, relation=relation,
+        resource_type=resource_type, resource_urn=resource_urn, relation=relation, subject_urn=subject_urn,
     )
     for rel in rows:
         subject = rel.get("subject") or {}
@@ -139,6 +139,20 @@ async def _relationship_held(
         if (subject.get("optionalRelation") or None) == (optional_subject_relation or None):
             return True
     return False
+
+
+async def _held_relations(*, resource_type: str, subject_urn: str) -> set[tuple[str, str]]:
+    """(resource object id, relation) pairs this principal holds directly, in one read."""
+    wanted = spicedb_object_id(subject_urn)
+    rows = await deps.authz.read_relationships(resource_type=resource_type, subject_urn=subject_urn)
+    held: set[tuple[str, str]] = set()
+    for rel in rows:
+        subject = rel.get("subject") or {}
+        obj = subject.get("object") or {}
+        if obj.get("objectId") != wanted or subject.get("optionalRelation"):
+            continue
+        held.add(((rel.get("resource") or {}).get("objectId", ""), rel.get("relation", "")))
+    return held
 
 
 async def _apply_access_change(

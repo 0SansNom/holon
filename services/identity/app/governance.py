@@ -81,6 +81,18 @@ async def _authorize_principal_governance(principal: Principal, tenant_id: str) 
     if not decision.allowed:
         raise HolonError.forbidden("PermissionDenied", decision.reason)
 
+async def _authorize_tenant_audit(principal: Principal, tenant_id: str) -> None:
+    """The audit trail spans every workspace of the tenant: tenant ``approve``,
+    or ``approve`` on the tenant's only workspace (it then governs it all)."""
+    try:
+        await _authorize_principal_governance(principal, tenant_id)
+        return
+    except HolonError:
+        workspaces = await list_workspaces(deps.pool, tenant_id)
+        if len(workspaces) != 1:
+            raise
+    await _authorize_workspace_governance(principal, tenant_id, workspaces[0]["workspace_id"])
+
 async def _resolve_workspace_governance(
     principal: Principal, *, tenant_id: str, workspace_id: str | None
 ) -> tuple[str, str]:

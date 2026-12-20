@@ -8,7 +8,9 @@ from holon_common import HolonError, set_session_cookie
 from holon_common.audit import emit_audit
 
 from . import deps
-from .access_ops import _apply_access_change, provision_principal
+from holon_common.spicedb_id import spicedb_object_id
+
+from .access_ops import _apply_access_change, _held_relations, provision_principal
 from .directory import (
     VALID_WORKSPACE_RELATIONS,
     get_tenant,
@@ -84,12 +86,17 @@ async def _complete_federated_login(
     # Group → workspace relation sync (admin/editor/viewer). Highest privilege wins;
     # alternate relations on the same workspace are removed for this principal.
     # Workspaces that disappeared from the IdP token are revoked (day-2 SSO).
+    # One read of this principal's own workspace tuples: only relations it
+    # actually holds are revoked, instead of scanning every workspace.
+    held = await _held_relations(resource_type="workspace", subject_urn=principal.urn)
     desired_ids = set(workspace_roles)
     for ws in await list_workspaces(deps.pool, principal.tenant_id):
         if ws["workspace_id"] in desired_ids:
             continue
         w_urn = workspace_urn(principal.tenant_id, ws["workspace_id"])
         for relation in VALID_WORKSPACE_RELATIONS:
+            if (spicedb_object_id(w_urn), relation) not in held:
+                continue
             await _apply_access_change(
                 granted=False,
                 target=principal,
@@ -117,6 +124,8 @@ async def _complete_federated_login(
             workspace_id=workspace_id,
         )
         for other in VALID_WORKSPACE_RELATIONS - {relation}:
+            if (spicedb_object_id(w_urn), other) not in held:
+                continue
             await _apply_access_change(
                 granted=False,
                 target=principal,
