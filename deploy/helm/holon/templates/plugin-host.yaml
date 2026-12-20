@@ -31,6 +31,9 @@ spec:
           image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}/knowledge:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["uvicorn", "app.plugin_host:app", "--host", "0.0.0.0", "--port", "8000"]
+          # Root only to start each plugin as UID 65534 (plugin_sandbox._identity).
+          securityContext:
+            runAsUser: 0
           ports:
             - containerPort: 8000
               name: http
