@@ -16,6 +16,7 @@ import {
   isActionTypeCreateValid,
   parseActionTypeJsonFields,
   type ActionTypeFormState,
+  actionTypeBranchDefinition,
 } from "./actionTypeForm";
 import { isEphemeralTestName } from "./ephemeralResources";
 import { parseTypeClassesInput } from "./typeClassUtils";
@@ -213,25 +214,7 @@ export function ActionTypesTab() {
         <BranchesDialog
           kind="action_type"
           resourceName={branching.name}
-          currentDefinition={{
-            target_object_type: branching.target_object_type,
-            target_interface: branching.target_interface,
-            required_permission: branching.required_permission,
-            risk_level: branching.risk_level,
-            description: branching.description,
-            parameters: branching.parameters,
-            edits: branching.edits,
-            submission_criteria: branching.submission_criteria,
-            function_side_effect: branching.function_side_effect,
-            writeback_dataset: branching.writeback_dataset,
-            edit_function: branching.edit_function,
-            sections: branching.sections,
-            type_classes: branching.type_classes ?? [],
-            lifecycle_status: branching.lifecycle_status,
-            deprecation_reason: branching.deprecation_reason,
-            deprecation_deadline: branching.deprecation_deadline,
-            replacement_urn: branching.replacement_urn,
-          }}
+          currentDefinition={actionTypeBranchDefinition(branching)}
           onClose={() => setBranching(null)}
         />
       )}

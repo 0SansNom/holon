@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { ActionType } from "../../api/knowledge";
 import {
+  actionTypeBranchDefinition,
   DEFAULT_ACTION_TYPE_FORM,
   isActionTypeCreateValid,
   parseActionTypeJsonFields,
@@ -32,5 +34,31 @@ describe("isActionTypeCreateValid", () => {
         targetObjectType: "Ticket",
       }),
     ).toBe(true);
+  });
+});
+
+describe("actionTypeBranchDefinition", () => {
+  it("carries notify_webhook so approving a branch does not clear it", () => {
+    const at: ActionType = {
+      tenant_id: "acme",
+      name: "Ticket.escalate",
+      target_object_type: "Ticket",
+      required_permission: "write",
+      risk_level: "low",
+      description: "Escalate",
+      parameters: [],
+      edits: [],
+      submission_criteria: [],
+      function_side_effect: null,
+      writeback_dataset: null,
+      notify_webhook: "https://hooks.slack.example/T1",
+      created_at: "2026-01-01T00:00:00Z",
+    };
+
+    const definition = actionTypeBranchDefinition(at);
+
+    expect(definition.notify_webhook).toBe("https://hooks.slack.example/T1");
+    expect(definition).not.toHaveProperty("tenant_id");
+    expect(definition).not.toHaveProperty("created_at");
   });
 });
