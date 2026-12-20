@@ -8,6 +8,7 @@ schema → create_table → empty overwrite → catalog registration.
 from __future__ import annotations
 
 import re
+import os
 import time
 from dataclasses import dataclass
 
@@ -105,13 +106,15 @@ def create_empty_join_table(
     )
     arrow_table = pa.Table.from_pylist([], schema=schema)
     identifier = iceberg_table_identifier(tenant_id, table_name)
-    try:
-        catalog.load_table(identifier)
-    except NoSuchTableError:
+    legacy_owner = os.environ.get("HOLON_ICEBERG_LEGACY_TENANT", "").strip()
+    if legacy_owner and tenant_id == legacy_owner:
         try:
-            catalog.rename_table(iceberg_legacy_identifier(table_name), identifier)
-        except (NoSuchTableError, AttributeError):
-            pass
+            catalog.load_table(identifier)
+        except NoSuchTableError:
+            try:
+                catalog.rename_table(iceberg_legacy_identifier(table_name), identifier)
+            except (NoSuchTableError, AttributeError):
+                pass
     table = catalog.create_table_if_not_exists(identifier, schema=schema)
 
     for attempt in range(1, _OVERWRITE_RETRIES + 1):
