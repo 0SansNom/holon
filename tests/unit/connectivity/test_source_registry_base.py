@@ -146,7 +146,7 @@ def test_resolve_source_secret_passes_through(monkeypatch) -> None:
 
 def test_assert_dataset_available_skips_own_table() -> None:
     pool = MagicMock()
-    pool.fetchval = AsyncMock(side_effect=[None, None, None, None, None])
+    pool.fetchval = AsyncMock(return_value=None)
 
     asyncio.run(
         assert_dataset_available(
@@ -157,7 +157,7 @@ def test_assert_dataset_available_skips_own_table() -> None:
         )
     )
 
-    assert pool.fetchval.await_count == 5
+    assert pool.fetchval.await_count == 7
     peer_sql = [c.args[0] for c in pool.fetchval.await_args_list[1:]]
     assert all("FROM sql_source " not in q for q in peer_sql)
     assert any("generic_rest_source" in q for q in peer_sql)

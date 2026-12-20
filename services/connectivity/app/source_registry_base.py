@@ -141,11 +141,15 @@ async def assert_dataset_available(
     name: str,
     reserved_dataset_names: frozenset[str] = frozenset(),
     exclude_table: Optional[str] = None,
+    exclude_stream: Optional[str] = None,
+    exclude_pipeline: Optional[str] = None,
 ) -> None:
-    """Refuse a dataset name already reserved, owned by a plugin, or another source.
+    """Refuse a dataset name already reserved, or owned by a plugin, a source,
+    an active Kafka stream or a pipeline step of this tenant.
 
-    ``exclude_table`` is the caller's own ``*_source`` table so re-register
-    via ``ON CONFLICT`` does not collide with itself.
+    Iceberg tables are keyed by (tenant, name), so each name has one writer.
+    ``exclude_table`` / ``exclude_stream`` / ``exclude_pipeline`` name the
+    caller itself, so a re-register does not collide with itself.
     """
     if exclude_table is not None and exclude_table not in _ALLOWED_SOURCE_TABLES:
         raise ValueError(f"unknown source table {exclude_table!r}")
@@ -180,6 +184,26 @@ async def assert_dataset_available(
             raise SourceConflictError(
                 f"dataset {name!r} is already claimed by active {label} {conflicting!r}"
             )
+
+    stream = await pool.fetchval(
+        "SELECT name FROM kafka_stream_source WHERE tenant_id = $1 AND dataset_name = $2 "
+        "AND status = 'active' AND name IS DISTINCT FROM $3 LIMIT 1",
+        tenant_id,
+        name,
+        exclude_stream,
+    )
+    if stream is not None:
+        raise SourceConflictError(f"dataset {name!r} is already claimed by active Kafka stream {stream!r}")
+
+    producer = await pool.fetchval(
+        "SELECT d.name FROM pipeline_definition d, jsonb_array_elements(d.steps) step "
+        "WHERE d.tenant_id = $1 AND step->>'output_dataset' = $2 AND d.name IS DISTINCT FROM $3 LIMIT 1",
+        tenant_id,
+        name,
+        exclude_pipeline,
+    )
+    if producer is not None:
+        raise SourceConflictError(f"dataset {name!r} is already written by pipeline {producer!r}")
 
 
 def make_property_cursor_commit(
@@ -266,11 +290,6 @@ def make_column_cursor_commit(
     return _commit
 
 
-def _require_source_table(table: str) -> None:
-    if table not in _ALLOWED_SOURCE_TABLES:
-        raise ValueError(f"unknown source table {table!r}")
-
-
 async def get_source_row(
     pool: asyncpg.Pool, *, table: str, public_columns: str, tenant_id: str, name: str
 ) -> Optional[dict]:
@@ -309,6 +328,8 @@ async def set_source_status_row(
     status: str,
 ) -> Optional[dict]:
     _require_source_table(table)
+    if status == "active":
+        await assert_dataset_available(pool, tenant_id=tenant_id, name=name, exclude_table=table)
     await pool.execute(
         f"UPDATE {table} SET status = $1 WHERE tenant_id = $2 AND name = $3",
         status,
