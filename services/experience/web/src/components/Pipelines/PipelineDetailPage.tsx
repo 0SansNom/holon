@@ -99,6 +99,36 @@ function RunCard({ run }: { run: PipelineRun }) {
   );
 }
 
+function PipelineScheduleInput({
+  scheduleMinutes,
+  disabled,
+  onCommit,
+}: {
+  scheduleMinutes: number | null;
+  disabled: boolean;
+  onCommit: (minutes: number | null) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<string>(scheduleMinutes != null ? String(scheduleMinutes) : "");
+  return (
+    <InputGroup
+      type="number"
+      min={1}
+      step={1}
+      small
+      placeholder="manual"
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        const trimmed = draft.trim();
+        const minutes = trimmed === "" ? null : Number(trimmed);
+        void onCommit(minutes);
+      }}
+      disabled={disabled}
+      style={{ width: 84 }}
+    />
+  );
+}
+
 export function PipelineDetailPage() {
   const { name } = useParams({ from: "/shell/pipelines/$name" });
   const navigate = useNavigate();
@@ -111,9 +141,6 @@ export function PipelineDetailPage() {
   const [lastSucceededId, setLastSucceededId] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [scheduleDraft, setScheduleDraft] = useState<string>(
-    pipeline?.schedule_interval_minutes != null ? String(pipeline.schedule_interval_minutes) : "",
-  );
 
   if (isPending) {
     return (
@@ -133,9 +160,13 @@ export function PipelineDetailPage() {
 
   const scheduleMinutes = pipeline.schedule_interval_minutes;
 
-  async function commitSchedule() {
-    const minutes = scheduleDraft.trim() === "" ? null : Number(scheduleDraft);
+  async function commitSchedule(minutes: number | null) {
+    if (minutes !== null && (!Number.isInteger(minutes) || minutes <= 0)) {
+      setRunError("Schedule interval must be a positive whole number of minutes.");
+      return;
+    }
     if (minutes === scheduleMinutes) return;
+    setRunError(null);
     try {
       await setSchedule.mutateAsync({ name, scheduleIntervalMinutes: minutes });
     } catch (err) {
@@ -228,16 +259,11 @@ export function PipelineDetailPage() {
         </div>
         <div className="hl-flex-row hl-items-center hl-gap-sm">
           <span className="hl-text-muted-sm">Run every</span>
-          <InputGroup
-            type="number"
-            min={1}
-            small
-            placeholder="manual"
-            value={scheduleDraft}
-            onChange={(e) => setScheduleDraft(e.target.value)}
-            onBlur={() => void commitSchedule()}
+          <PipelineScheduleInput
+            key={`${pipeline.name}:${scheduleMinutes ?? ""}`}
+            scheduleMinutes={scheduleMinutes ?? null}
             disabled={setSchedule.isPending}
-            style={{ width: 84 }}
+            onCommit={commitSchedule}
           />
           <span className="hl-text-muted-sm">minutes — blank for manual only</span>
         </div>
