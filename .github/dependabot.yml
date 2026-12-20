@@ -23,6 +23,10 @@ updates:
       - /tests
     schedule:
       interval: weekly
+    ignore:
+      # Registered models are joblib pickles tied to the scikit-learn version.
+      - dependency-name: "scikit-learn"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       pip-minor-patch:
         update-types: [minor, patch]

@@ -17,5 +17,7 @@ anthropic==2.22.0
 voyageai==0.5.0
 sentence-transformers==6.3.0
 qdrant-client==1.20.1
-scikit-learn==1.10.0
+# Registered models are joblib pickles: a scikit-learn upgrade can stop
+# them loading. Upgrade only with a plan to re-register them.
+scikit-learn==1.9.1
 boto3==1.45.2
