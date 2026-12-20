@@ -13,7 +13,6 @@ import httpx
 
 from holon_common import (
     CircuitBreaker,
-    CircuitBreakerOpenError,
     EventConsumer,
     Principal,
     active_jwt,
@@ -116,6 +115,67 @@ async def _spawn_next_session(
     )
 
 
+def _chain_depths(payload: dict) -> Optional[tuple[int, int]]:
+    """(depth, max_chain_depth) from a completion event, or None when malformed."""
+    depth = payload.get("causation_depth", 0)
+    max_chain_depth = payload.get("max_chain_depth", 10)
+    for value in (depth, max_chain_depth):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+    if depth < 0:
+        return None
+    return depth, min(max(1, max_chain_depth), 10)
+
+
+async def _handle_event(
+    event,
+    client: httpx.AsyncClient,
+    breaker: CircuitBreaker,
+    *,
+    intelligence_url: str,
+    jwt_secret: str,
+) -> None:
+    if event.event_type != "intelligence.agent.session_completed":
+        return
+    if not event.payload.get("chain_trigger"):
+        return
+    depths = _chain_depths(event.payload)
+    if depths is None:
+        logger.warning(
+            "agent chain event %s has an invalid causation_depth/max_chain_depth; not chaining", event.event_id
+        )
+        return
+    depth, max_chain_depth = depths
+    next_depth = depth + 1
+    if next_depth > max_chain_depth:
+        logger.info(
+            "agent chain cut off after depth %d (max_chain_depth=%d) for session %s — loop guard",
+            depth, max_chain_depth, event.payload.get("session_urn"),
+        )
+        emit_audit(
+            category="action",
+            action="automation.agent_chain.cutoff",
+            outcome="deny",
+            tenant_id=event.tenant_id,
+            resource_type="agent_session",
+            resource_urn=event.payload.get("session_urn"),
+            reason="max_chain_depth",
+            extra={"depth": depth, "max_chain_depth": max_chain_depth},
+        )
+        return
+    await _spawn_next_session(
+        client,
+        breaker,
+        tenant_id=event.tenant_id,
+        causation_id=event.event_id,
+        causation_depth=next_depth,
+        max_chain_depth=max_chain_depth,
+        on_behalf_of=event.payload.get("on_behalf_of"),
+        intelligence_url=intelligence_url,
+        jwt_secret=jwt_secret,
+    )
+
+
 async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_secret: str) -> None:
     """Consume Intelligence session completion events to spawn chained agent sessions."""
     async with httpx.AsyncClient(
@@ -125,40 +185,13 @@ async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_
 
         await consumer.start()
         async for event in consumer:
+            commit = True
             try:
-                if event.event_type != "intelligence.agent.session_completed":
-                    continue
-                if not event.payload.get("chain_trigger"):
-                    continue
-                depth = event.payload.get("causation_depth", 0)
-                max_chain_depth = event.payload.get("max_chain_depth", 10)
-                next_depth = depth + 1
-                if next_depth > max_chain_depth:
-                    logger.info(
-                        "agent chain cut off after depth %d (max_chain_depth=%d) for session %s — loop guard",
-                        depth, max_chain_depth, event.payload.get("session_urn"),
-                    )
-                    emit_audit(
-                        category="action",
-                        action="automation.agent_chain.cutoff",
-                        outcome="deny",
-                        tenant_id=event.tenant_id,
-                        resource_type="agent_session",
-                        resource_urn=event.payload.get("session_urn"),
-                        reason="max_chain_depth",
-                        extra={"depth": depth, "max_chain_depth": max_chain_depth},
-                    )
-                    continue
-                await _spawn_next_session(
-                    client,
-                    breaker,
-                    tenant_id=event.tenant_id,
-                    causation_id=event.event_id,
-                    causation_depth=next_depth,
-                    max_chain_depth=max_chain_depth,
-                    on_behalf_of=event.payload.get("on_behalf_of"),
-                    intelligence_url=intelligence_url,
-                    jwt_secret=jwt_secret,
+                await _handle_event(
+                    event, client, breaker, intelligence_url=intelligence_url, jwt_secret=jwt_secret
                 )
-            except (httpx.HTTPError, CircuitBreakerOpenError):
+            except Exception as exc:  # noqa: BLE001 — one bad event must not stop the trigger
                 logger.exception("agent chain trigger failed to spawn the next session for event %s", event.event_id)
+                commit = await consumer.quarantine_envelope(event, exc)
+            if commit:
+                await consumer.commit()

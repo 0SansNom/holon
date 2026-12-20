@@ -501,6 +501,8 @@ services:
       <<: *app-env
       HOLON_DB_URL: postgresql://holon:${POSTGRES_PASSWORD}@postgres:5432/holon_automation
       HOLON_MINTABLE_PRINCIPAL_URNS: automation-workflow-engine,ingest-bot
+      # Saga test hook (reason "__simulate_failure__"); ignored when HOLON_ENV=production.
+      HOLON_AUTOMATION_FAILURE_HOOK: ${HOLON_AUTOMATION_FAILURE_HOOK:-true}
       HOLON_CONNECTIVITY_URL: http://connectivity:8000
       HOLON_KNOWLEDGE_URL: http://knowledge:8000
       HOLON_INTELLIGENCE_URL: http://intelligence:8000

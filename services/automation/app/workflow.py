@@ -7,6 +7,7 @@ and declared compensation steps.
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from typing import Optional
 
@@ -22,6 +23,7 @@ from holon_common import (
     Principal,
     active_jwt,
     build_urn,
+    is_production,
     issue_token,
     outbox,
 )
@@ -33,6 +35,13 @@ logger = logging.getLogger("automation.workflow")
 _TIMEOUT_SECONDS = 10.0
 
 WRITEBACK_FAILURE_SENTINEL = "__simulate_failure__"
+FAILURE_HOOK_ENV = "HOLON_AUTOMATION_FAILURE_HOOK"
+
+
+def failure_hook_enabled() -> bool:
+    """The saga test hook needs an explicit opt-in and is never active in production."""
+    raw = (os.environ.get(FAILURE_HOOK_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes"} and not is_production()
 
 
 def _mint(principal: Principal, jwt_secret: str, *, ttl_seconds: int = 60) -> str:
@@ -165,8 +174,7 @@ async def _run_workflow(
     )
 
     try:
-        # Test failure sentinel hook
-        if reason == WRITEBACK_FAILURE_SENTINEL:
+        if reason == WRITEBACK_FAILURE_SENTINEL and failure_hook_enabled():
             raise httpx.HTTPError("simulated downstream failure")
         await _notify_generic_write_target(
             client, connectivity_breaker,
@@ -225,6 +233,19 @@ async def _run_workflow(
     )
 
 
+async def _record_failed_execution(
+    pool: asyncpg.Pool, *, tenant_id: str, approval_id: int, action_name: str, error: str
+) -> None:
+    try:
+        await pool.execute(
+            "INSERT INTO workflow_execution (tenant_id, approval_id, action_name, status, error) "
+            "VALUES ($1, $2, $3, 'failed', $4)",
+            tenant_id, approval_id, action_name, error,
+        )
+    except Exception:  # noqa: BLE001 — the DLQ copy is the durable record when Postgres is down
+        logger.exception("could not record failed workflow for approval %s", approval_id)
+
+
 async def consume_events(
     pool: asyncpg.Pool,
     consumer: EventConsumer,
@@ -278,6 +299,15 @@ async def consume_events(
                     knowledge_url=knowledge_url,
                     jwt_secret=jwt_secret,
                 )
-            except Exception:
-                logger.exception("failed to process workflow trigger for event %s, skipping", event.event_id)
+            except Exception as exc:  # noqa: BLE001 — one bad event must not stop the engine
+                logger.exception("failed to process workflow trigger for event %s", event.event_id)
+                approval_id = event.payload.get("approval_id")
+                if approval_id is not None:
+                    await _record_failed_execution(
+                        pool, tenant_id=event.tenant_id, approval_id=approval_id,
+                        action_name=str(event.payload.get("action_name", "")), error=str(exc),
+                    )
+                # Kept on the DLQ for replay; without a DLQ copy the offset stays uncommitted.
+                if not await consumer.quarantine_envelope(event, exc):
+                    continue
             await consumer.commit()
