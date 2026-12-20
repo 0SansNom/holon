@@ -71,12 +71,9 @@ async def _forget_parents(change: Change) -> None:
     urn = previous.get("urn")
     if not urn:
         return
-    await core.authz.delete_relationship(
-        resource_type=resource_type,
-        resource_urn=urn,
-        relation="parent_workspace",
-        subject_type="workspace",
-        subject_urn=ontology.workspace_urn(change.tenant_id, _workspace(change, previous)),
+    await core.authz.set_single_subject(
+        resource_type=resource_type, resource_urn=urn, relation="parent_workspace", subject_type="workspace",
+        subject_urn=None,
     )
     await core.authz.set_single_subject(
         resource_type=resource_type, resource_urn=urn, relation="parent_project", subject_type="project",
@@ -104,6 +101,6 @@ async def _join_links(change: Change) -> None:
 def register() -> None:
     for registry in ("relation_types", "value_types", "shared_property_types", "object_types"):
         subscribe(registry, "before_commit", _on_change)
-    for registry in ("relation_types", "shared_property_types"):
+    for registry in ("relation_types", "value_types", "shared_property_types"):
         subscribe(registry, "after_commit", _after_change)
     subscribe("relation_types", "after_commit", _join_links)

@@ -1024,3 +1024,26 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
         _run(_login())
     assert disabled.value.error_name == "PrincipalDisabled"
     assert any(item["outcome"] == "success" for item in audits)
+
+
+def test_project_lookup_by_urn_is_limited_to_the_validator(monkeypatch) -> None:
+    from app.routers import access
+
+    project = {"urn": "hl:beta:main:project:p", "tenant_id": "beta", "workspace_id": "main", "name": "p", "id": 1}
+    monkeypatch.setattr(access, "get_project", AsyncMock(return_value=project))
+    validator = _principal(
+        f"hl:{deps.TENANT_ID}:global:service-account:knowledge-project-validator", "service_account", deps.TENANT_ID
+    )
+    assert _run(access.get_project_by_urn(project["urn"], validator)) == {
+        key: project[key] for key in ("urn", "tenant_id", "workspace_id", "name")
+    }
+    other = _principal("hl:acme:global:service-account:etl", "service_account")
+    with pytest.raises(HolonError) as denied:
+        _run(access.get_project_by_urn(project["urn"], other))
+    assert denied.value.status_code == 403
+    monkeypatch.setenv("HOLON_PROJECT_LOOKUP_PRINCIPALS", f" {other.urn} ,")
+    assert _run(access.get_project_by_urn(project["urn"], other))["urn"] == project["urn"]
+    monkeypatch.setattr(access, "get_project", AsyncMock(return_value=None))
+    with pytest.raises(HolonError) as missing:
+        _run(access.get_project_by_urn(project["urn"], other))
+    assert missing.value.status_code == 404

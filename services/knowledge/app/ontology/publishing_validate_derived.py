@@ -107,7 +107,10 @@ async def _validate_derived_properties(
                 related_property = value.get("property")
                 if not related_property:
                     raise InvalidDefinition(f"derived property {property_name!r}: aggregate {aggregate!r} requires a 'property'")
-                assert related_urn is not None
+                if related_urn is None:
+                    raise UnknownReference(
+                        f"derived property {property_name!r}: the link path does not reach an ObjectType"
+                    )
                 related_definition = await get_object_type(pool, related_urn)
                 if related_definition is None or related_property not in related_definition["property_mapping"]:
                     raise UnknownReference(
