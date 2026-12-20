@@ -567,6 +567,11 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
     with pytest.raises(HolonError) as disabled:
         _run(governance._authorize_workspace_governance(actor, "acme", "main"))
     assert disabled.value.error_name == "WorkspaceDisabled"
+    deps.authz.authorize = AsyncMock(return_value=_decision(False))
+    with pytest.raises(HolonError) as reenable_denied:
+        _run(governance._authorize_workspace_governance(actor, "acme", "main", allow_disabled=True))
+    assert reenable_denied.value.status_code == 403
+    assert reenable_denied.value.error_name == "PermissionDenied"
     deps.authz.authorize = AsyncMock(return_value=_decision(True))
     reenable = governance._authorize_workspace_governance(actor, "acme", "main", allow_disabled=True)
     assert _run(reenable).endswith(":workspace:main")

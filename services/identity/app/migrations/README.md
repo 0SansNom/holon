@@ -34,7 +34,9 @@ in a new `NNNN_*.sql` file.
   which blocks writes to its table until the file commits. `CREATE INDEX
   CONCURRENTLY` is not available: each file runs in a transaction. For a
   large table, build the index CONCURRENTLY by hand before deploying and
-  write the migration with `IF NOT EXISTS`.
+  write the migration with `IF NOT EXISTS`. Add a foreign key `NOT VALID`
+  in one file and `VALIDATE CONSTRAINT` in a later one: validation then
+  runs without the `ALTER TABLE` lock, and writes go on.
 - Never edit or delete a merged migration file, even to fix a typo in a
   comment — the runner records a SHA-256 **checksum** and fails boot if
   an already-applied file’s contents change. Ship a follow-up migration
