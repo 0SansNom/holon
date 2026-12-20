@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import logging
 import os
 import secrets
 from typing import Any
@@ -12,7 +11,6 @@ from urllib.parse import urlencode
 
 import asyncpg
 
-logger = logging.getLogger("identity.oidc")
 
 
 def oidc_enabled() -> bool:
@@ -74,7 +72,11 @@ async def exchange_code(pool: asyncpg.Pool, *, code: str, state: str) -> dict[st
     """Exchange authorization code for tokens and fetch userinfo claims."""
     import httpx
 
-    pending = await pool.fetchrow("DELETE FROM oidc_pending_state WHERE state = $1 RETURNING verifier, redirect_uri", state)
+    pending = await pool.fetchrow(
+        "DELETE FROM oidc_pending_state WHERE state = $1 AND created_at >= now() - interval '10 minutes' "
+        "RETURNING verifier, redirect_uri",
+        state,
+    )
     if pending is None:
         raise ValueError("invalid or expired OIDC state")
     meta = await discover()

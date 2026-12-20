@@ -28,11 +28,15 @@ async def _authorize_bootstrap_governance(principal: Principal) -> None:
     if not decision.allowed:
         raise HolonError.forbidden("PermissionDenied", decision.reason)
 
-async def _authorize_workspace_governance(principal: Principal, tenant_id: str, workspace_id: str) -> str:
+async def _authorize_workspace_governance(
+    principal: Principal, tenant_id: str, workspace_id: str, *, allow_disabled: bool = False
+) -> str:
+    """`allow_disabled`: only for changing the workspace's own status, so a
+    disabled workspace can be enabled again."""
     ws = await get_workspace(deps.pool, tenant_id, workspace_id)
     if ws is None or ws["tenant_id"] != tenant_id:
         raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
-    if ws["status"] != "active":
+    if ws["status"] != "active" and not allow_disabled:
         raise HolonError.invalid_argument('WorkspaceDisabled', "workspace is disabled")
     w_urn = workspace_urn(tenant_id, workspace_id)
     decision = await deps.authz.authorize(

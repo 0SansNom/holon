@@ -194,7 +194,7 @@ async def workspaces_set_status(
     ws = await get_workspace(deps.pool, tenant_id, workspace_id)
     if ws is None:
         raise HolonError.not_found('WorkspaceNotFound', f"unknown workspace: {workspace_id}")
-    await _authorize_workspace_governance(principal, tenant_id, workspace_id)
+    await _authorize_workspace_governance(principal, tenant_id, workspace_id, allow_disabled=True)
     updated = await set_workspace_status(deps.pool, tenant_id, workspace_id, request.status)
     return updated  # type: ignore[return-value]
 
@@ -298,7 +298,8 @@ async def principals_set_status(
         actor=principal,
         tenant_id=target.tenant_id,
     )
-    assert updated is not None
+    if updated is None:
+        raise HolonError.not_found('PrincipalNotFound', f"unknown principal: {principal_urn}")
     return {k: updated[k] for k in ("urn", "type", "tenant_id", "display_name", "status")}
 
 

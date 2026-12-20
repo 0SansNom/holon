@@ -5,6 +5,7 @@ The registry (tenants, workspaces, projects, principals) lives in ``directory``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
@@ -86,9 +87,12 @@ def _verify_client_secret_hash(candidate: str, stored: str) -> bool:
             return False
         salt = base64.urlsafe_b64decode(salt_b64)
         expected = base64.urlsafe_b64decode(hash_b64)
+        rounds = int(iterations)
     except (ValueError, base64.binascii.Error):
         return False
-    derived = hashlib.pbkdf2_hmac("sha256", candidate.encode(), salt, int(iterations), dklen=len(expected))
+    if rounds < 1 or not expected:
+        return False
+    derived = hashlib.pbkdf2_hmac("sha256", candidate.encode(), salt, rounds, dklen=len(expected))
     return secrets.compare_digest(derived, expected)
 
 
@@ -96,13 +100,13 @@ async def verify_and_migrate_secret(pool: asyncpg.Pool, row: asyncpg.Record, can
     """Verify secret against stored hash, migrating legacy plaintext if needed."""
     stored_hash = row["client_secret_hash"]
     if stored_hash:
-        return _verify_client_secret_hash(candidate, stored_hash)
+        return await asyncio.to_thread(_verify_client_secret_hash, candidate, stored_hash)
     legacy = row["client_secret"]
     if legacy is None or not secrets.compare_digest(legacy, candidate):
         return False
     await pool.execute(
         "UPDATE principal SET client_secret_hash = $1, client_secret = NULL WHERE urn = $2",
-        hash_client_secret(candidate),
+        await asyncio.to_thread(hash_client_secret, candidate),
         row["urn"],
     )
     return True
