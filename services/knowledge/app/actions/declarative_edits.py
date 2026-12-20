@@ -13,6 +13,42 @@ from .declarative_criteria import _deep_set, _object_type_and_instance_id_from_i
 from .hardcoded import _event
 
 
+async def _lock_instance(conn: asyncpg.Connection, tenant_id: str, object_type: str, instance_id: str) -> None:
+    """Serializes every Action write on one instance until the transaction ends."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"action-instance:{tenant_id}:{object_type}:{instance_id}",
+    )
+
+
+async def _materialized_property(
+    conn: asyncpg.Connection, tenant_id: str, object_type: str, instance_id: str, property_name: str
+) -> Any:
+    """The serving-store value of one property, as reads assemble it.
+
+    A dotted-path edit merges into this when the property has no edit row
+    yet; an edit row replaces the whole column on read.
+    """
+    from .. import ontology, serving_store
+    from ..struct_values import assemble_struct_value
+
+    row = await serving_store.get_instance(conn, object_type, tenant_id, instance_id)
+    if row is None:
+        return None
+    definition = await ontology.get_object_type_by_name(conn, tenant_id, object_type) or {}
+    column = (definition.get("property_mapping") or {}).get(property_name)
+    rule = (definition.get("property_types") or {}).get(property_name) or {}
+    if rule.get("kind") == "struct":
+        return assemble_struct_value(rule, row, column)
+    value = row.get(column or property_name)
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
 async def _write_instance_edits(
     conn: asyncpg.Connection,
     tenant_id: str,
@@ -50,6 +86,8 @@ async def _write_instance_edits(
                 existing_val = json.loads(existing_row["property_value"])
             elif base_instance is not None:
                 existing_val = base_instance.get(top)
+            else:
+                existing_val = await _materialized_property(conn, tenant_id, object_type, instance_id, top)
             if not isinstance(existing_val, dict):
                 existing_val = {}
             top_level[top] = existing_val
@@ -370,14 +408,6 @@ async def revert_declarative_action(
     if (definition or {}).get("writeback_dataset"):
         raise ValueError("this Action writes back to an external dataset — the external write cannot be undone, so it cannot be reverted")
 
-    later = await pool.fetchval(
-        "SELECT 1 FROM action_invocation WHERE tenant_id = $1 AND instance_urn = $2 AND edits IS NOT NULL "
-        "AND reverted_at IS NULL AND id > $3 LIMIT 1",
-        tenant_id, row["instance_urn"], invocation_id,
-    )
-    if later:
-        raise ValueError("a later action has been applied to this object since — only the most recent edit can be reverted")
-
     object_type, instance_id = _object_type_and_instance_id_from_instance_urn(row["instance_urn"])
     prior_values = row["prior_values"]
     if isinstance(prior_values, str):
@@ -410,6 +440,26 @@ async def revert_declarative_action(
     )
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Checked again under the lock Action writes take: a concurrent
+            # apply or revert of this instance must not be overwritten.
+            await _lock_instance(conn, tenant_id, object_type, instance_id)
+            locked = await conn.fetchrow(
+                "SELECT reverted_at FROM action_invocation WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                invocation_id, tenant_id,
+            )
+            if locked is None:
+                raise LookupError(f"action invocation {invocation_id} not found")
+            if locked["reverted_at"] is not None:
+                raise ValueError(f"invocation {invocation_id} was already reverted")
+            later = await conn.fetchval(
+                "SELECT 1 FROM action_invocation WHERE tenant_id = $1 AND instance_urn = $2 AND edits IS NOT NULL "
+                "AND reverted_at IS NULL AND id > $3 LIMIT 1",
+                tenant_id, row["instance_urn"], invocation_id,
+            )
+            if later:
+                raise ValueError(
+                    "a later action has been applied to this object since — only the most recent edit can be reverted"
+                )
             for property_name, prior in property_priors.items():
                 if prior["existed"]:
                     await conn.execute(

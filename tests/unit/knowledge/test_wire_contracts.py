@@ -273,6 +273,7 @@ class _Pool:
         return [self.row] if self.row else []
 
     async def fetchrow(self, *args):
+        self.executed.append(args)
         return self.row
 
 
@@ -285,7 +286,8 @@ def test_glossary_and_query_log_use_the_pool():
         pool, tenant_id="acme", term="client", definition="A customer", synonyms=["customer"], related_object_type_urn=None
     ))
     assert created == row
-    assert pool.executed
+    assert "RETURNING" in pool.executed[-1][0]
+    assert "ORDER BY (lower(term) = lower($2)) DESC" in pool.executed[0][0]
 
     missing = _Pool(None)
     assert _run(glossary.get_term(missing, "acme", "nope")) is None

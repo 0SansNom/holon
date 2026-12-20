@@ -109,6 +109,10 @@ async def approve_approval(
             decider=principal,
             note=request.note,
         )
+    except actions.ActionValidationError as exc:
+        raise exc.to_holon_error() from exc
+    except LookupError as exc:
+        raise HolonError.not_found('ApprovalTargetNotFound', str(exc), approval_id=approval_id) from exc
     except ValueError as exc:
         raise HolonError.conflict('ApprovalConflict', str(exc)) from exc
 
