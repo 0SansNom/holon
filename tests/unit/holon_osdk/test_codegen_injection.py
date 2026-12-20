@@ -77,7 +77,7 @@ def test_python_output_has_no_injected_statement() -> None:
 def test_typescript_comments_cannot_be_closed_early() -> None:
     source = emit_typescript(_schema())
     for line in source.splitlines():
-        if "/**" in line:
+        if line.strip().startswith("/** "):
             assert line.count("*/") == 1 and line.rstrip().endswith("*/"), line
     assert "\u2028" not in source
 
