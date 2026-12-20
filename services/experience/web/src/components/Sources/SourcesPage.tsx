@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useState } from "react";
 import { Tab, Tabs, type TabId } from "@blueprintjs/core";
 import { DataSourcesTab } from "./DataSourcesTab";
 import { ConnectionsTab } from "./ConnectionsTab";
@@ -29,10 +29,12 @@ export function SourcesPage() {
 
   // The page stays mounted when the palette navigates here again, so an
   // intent for the other tab has to switch to it.
-  useEffect(() => {
+  const [seenIntent, setSeenIntent] = useState(intent);
+  if (intent !== seenIntent) {
+    setSeenIntent(intent);
     const tab = intent ? TAB_BY_INTENT[intent] : undefined;
     if (tab) setSelectedTabId(tab);
-  }, [intent]);
+  }
 
   return (
     <RegistryPage

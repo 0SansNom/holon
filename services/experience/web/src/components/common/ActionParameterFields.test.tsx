@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActionParameter } from "../../api/knowledge";
 import { ActionParameterFields } from "./ActionParameterFields";
@@ -30,7 +30,9 @@ let latest: Record<string, unknown> = {};
 
 function Harness({ parameters, initial = {} }: { parameters: ActionParameter[]; initial?: Record<string, unknown> }) {
   const [values, setValues] = useState<Record<string, unknown>>(initial);
-  latest = values;
+  useEffect(() => {
+    latest = values;
+  });
   return (
     <QueryClientProvider client={new QueryClient()}>
       <ActionParameterFields parameters={parameters} values={values} onChange={setValues} />

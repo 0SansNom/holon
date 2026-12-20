@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { describe, expect, it } from "vitest";
 import { ObjectTypePropertyEditor } from "./PropertyEditor";
 import { buildEditableProperties, type EditableProperty } from "./propertyEditorUtils";
@@ -12,7 +12,9 @@ function Harness({ initialSelected }: { initialSelected: string }) {
     buildEditableProperties({ id: "id", status: "status", status_code: "status_code" }),
   );
   const [selected, setSelected] = useState<string | null>(initialSelected);
-  latest = properties;
+  useEffect(() => {
+    latest = properties;
+  });
   return (
     <ObjectTypePropertyEditor
       properties={properties}

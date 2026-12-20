@@ -53,7 +53,10 @@ function ObjectReferenceFieldInner({
   const { data: page } = useObjectsPage(objectType, BROWSE_PAGE_SIZE, null, !objectSet);
   const { data: setEval } = useEvaluateObjectSet(objectSet ?? "", !!objectSet);
   const { data: search } = useSearch(objectSet ? "" : searchTerm, { objectType, size: SEARCH_SIZE });
-  const rows: Array<Record<string, unknown>> = (objectSet ? setEval?.data : page?.data) ?? [];
+  const rows = useMemo<Array<Record<string, unknown>>>(
+    () => (objectSet ? setEval?.data : page?.data) ?? [],
+    [objectSet, setEval, page],
+  );
 
   const hasValue = value !== undefined && value !== null && value !== "";
   const inRows = hasValue && rows.some((r) => String(r.id) === String(value));
