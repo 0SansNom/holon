@@ -18,6 +18,13 @@ import {
 import type { PropertyFormatRule, PropertyTypeRule, SharedPropertyType } from "../../api/knowledge";
 
 describe("propertyEditorUtils", () => {
+  it("drops a loaded badge format once the format is cleared", () => {
+    const badge: PropertyFormatRule = { kind: "badge", colors: { open: "success" } };
+    const [prop] = buildEditableProperties({ status: "status" }, {}, { status: badge });
+    expect(serializePropertyEditor([prop!]).property_formats.status).toEqual(badge);
+    expect(serializePropertyEditor([{ ...prop!, formatKind: "" }]).property_formats.status).toBeUndefined();
+  });
+
   it("round-trips mapping, value type, format, and visibility", () => {
     const mapping = { id: "id", lifetimeValue: "lifetime_value", segment: "segment" };
     const types: Record<string, PropertyTypeRule> = {
