@@ -67,6 +67,7 @@ test-knowledge-unit:
 		tests/unit/knowledge/test_writeback_targets.py \
 		tests/unit/knowledge/test_ontology_errors.py \
 		tests/unit/knowledge/test_ontology_registry.py \
+		tests/unit/knowledge/test_ontology_review_fixes.py \
 		--cov=app.ontology.urns \
 		--cov=app.ontology.properties \
 		--cov=app.ontology.governance \

@@ -267,7 +267,9 @@ async def reconcile_forever(pool, *, interval: float = RECONCILE_INTERVAL_SECOND
 async def _columns(conn, table: str) -> frozenset[str]:
     if table not in _columns_cache:
         rows = await conn.fetch(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = $1", table
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = $1",
+            table,
         )
         _columns_cache[table] = frozenset(row["column_name"] for row in rows)
     return _columns_cache[table]

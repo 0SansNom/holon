@@ -6,6 +6,7 @@ provision a principal go through ``access_ops.provision_principal``.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import Optional
 
@@ -155,6 +156,7 @@ async def insert_principal(
     urn = build_urn(tenant_id, "global", type_segment, local_name)
     secret = client_secret if client_secret is not None else secrets.token_urlsafe(32)
     db_type = "service_account" if type in ("service_account", "service-account") else type
+    secret_hash = await asyncio.to_thread(hash_client_secret, secret)
     await pool.execute(
         """
         INSERT INTO principal (urn, type, tenant_id, display_name, on_behalf_of, country, client_secret, client_secret_hash, status, oidc_sub, external_id)
@@ -166,7 +168,7 @@ async def insert_principal(
         display_name,
         on_behalf_of,
         country,
-        hash_client_secret(secret),
+        secret_hash,
         oidc_sub,
         external_id,
     )

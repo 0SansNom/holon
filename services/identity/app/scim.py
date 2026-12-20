@@ -272,13 +272,22 @@ async def delete_user(request: Request, scim_id: str) -> None:
 
 
 
-async def _group_members(pool: asyncpg.Pool, authz, group_urn: str) -> list[dict[str, Any]]:
-    """Retrieve member principals for a group."""
-    relationships = await authz.read_relationships(resource_type="principal", resource_urn=group_urn, relation="member")
-    rows = await pool.fetch("SELECT urn, display_name FROM principal")
+async def _principal_index(pool: asyncpg.Pool, tenant_id: str) -> dict:
+    """The tenant's principals by SpiceDB object id. SCIM only ever adds
+    same-tenant members (`patch_group`)."""
     from holon_common.spicedb_id import index_by_spicedb_object_id
 
-    by_object_id = index_by_spicedb_object_id(rows)
+    rows = await pool.fetch("SELECT urn, display_name FROM principal WHERE tenant_id = $1", tenant_id)
+    return index_by_spicedb_object_id(rows)
+
+
+async def _group_members(
+    pool: asyncpg.Pool, authz, group_urn: str, *, by_object_id: Optional[dict] = None
+) -> list[dict[str, Any]]:
+    """Retrieve member principals for a group."""
+    relationships = await authz.read_relationships(resource_type="principal", resource_urn=group_urn, relation="member")
+    if by_object_id is None:
+        by_object_id = await _principal_index(pool, _scim_tenant_id())
     members = []
     for rel in relationships:
         subject = rel.get("subject", {}).get("object", {})
@@ -328,8 +337,9 @@ async def list_groups(request: Request, filter: Optional[str] = None) -> dict:
             raise _scim_error(400, f"unsupported filter attribute: {attr!r}")
 
     resources = []
+    by_object_id = await _principal_index(pool, tenant_id) if rows else {}
     for row in rows:
-        members = await _group_members(pool, request.app.state.authz, row["urn"])
+        members = await _group_members(pool, request.app.state.authz, row["urn"], by_object_id=by_object_id)
         resources.append(_group_resource(row, members))
     return {"schemas": [_LIST_SCHEMA], "totalResults": len(resources), "Resources": resources}
 

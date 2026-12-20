@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import asyncpg
 
 from .errors import InvalidDefinition, UnknownReference
-from .governance import governed
+from .governance import before_commit, governed
 
 DEFAULT_CATEGORY_NAME = "Default"
 
@@ -128,7 +128,9 @@ async def create_marking(
     name: str,
     description: str = "",
     category_id: Optional[str] = None,
+    on_created: Optional[Callable[[dict], Awaitable[None]]] = None,
 ) -> dict:
+    """`on_created` runs before commit: if it fails, no marking is created."""
     if category_id is None:
         category = await ensure_default_category(pool, tenant_id)
         category_id = category["id"]
@@ -140,7 +142,10 @@ async def create_marking(
 
     marking_id = uuid.uuid4()
     await _insert_marking(pool, marking_id, tenant_id, name, description, category_id)
-    return await get_marking(pool, tenant_id, name)
+    marking = await get_marking(pool, tenant_id, name)
+    if on_created is not None:
+        before_commit(lambda: on_created(marking))
+    return marking
 
 
 async def _insert_marking(pool, marking_id, tenant_id, name, description, category_id) -> None:

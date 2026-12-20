@@ -10,6 +10,8 @@ pyiceberg[pyarrow,s3fs]==0.12.0
 pyarrow==26.0.1
 duckdb==2.0.1
 httpx==0.29.0
+# Value Type format_regex runs with a timeout (admin pattern, user values).
+regex==2026.1.15
 prometheus-client==0.26.0
 opentelemetry-sdk==1.45.2
 opentelemetry-exporter-otlp-proto-http==1.45.2
