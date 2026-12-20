@@ -1,6 +1,8 @@
 """Token minting, session login/logout, JWKS, whoami, audit."""
 from __future__ import annotations
 
+import base64
+
 from fastapi import APIRouter, Depends, Form, Request, Response
 
 from holon_common import HolonError, Principal, build_urn, decode_token, clear_session_cookie, set_session_cookie
@@ -172,6 +174,11 @@ async def revocation_snapshot(request: Request) -> dict:
 
 
 
+def _b64url_int(value: int) -> str:
+    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
 @router.get("/.well-known/jwks.json")
 async def jwks() -> dict:
     """Public JWKS for RS256 verify pods — private keys stay on Identity only.
@@ -185,7 +192,6 @@ async def jwks() -> dict:
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.backends import default_backend
-        import base64
     except ImportError as exc:
         raise HolonError.unavailable("JwksUnavailable", "cryptography required for JWKS") from exc
 
@@ -193,11 +199,6 @@ async def jwks() -> dict:
     for kid, pem in load_jwt_verify_keys().items():
         public = serialization.load_pem_public_key(pem.encode(), backend=default_backend())
         numbers = public.public_numbers()
-
-        def _b64url_int(value: int) -> str:
-            raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
-            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
         keys.append(
             {
                 "kty": "RSA",

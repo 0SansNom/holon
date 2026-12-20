@@ -5,7 +5,6 @@ pattern as Knowledge `core.py`. Route handlers live in `routers/`.
 """
 from __future__ import annotations
 
-import logging
 import os
 import time
 from collections import OrderedDict
@@ -23,13 +22,9 @@ from holon_common import (
     mark_principal_disabled,
 )
 
-from .seed import (
-    get_tenant,
-    workspace_urn as workspace_urn,
-)
+from .seed import get_tenant
 
 SERVICE_NAME = "identity-platform"
-logger = logging.getLogger("identity")
 
 TENANT_ID = os.environ["HOLON_TENANT_ID"]
 WORKSPACE_ID = os.environ["HOLON_WORKSPACE_ID"]
