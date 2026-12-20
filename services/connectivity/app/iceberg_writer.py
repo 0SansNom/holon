@@ -5,6 +5,7 @@ Supports table overwrite (full refresh) and append (incremental batch) write mod
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from dataclasses import dataclass
@@ -312,10 +313,14 @@ def _without_null_fields(schema: pa.Schema) -> pa.Schema:
 
 
 def _ensure_prefixed_identifier(catalog, tenant_id: str, table_name: str) -> tuple[str, str]:
-    """Rename `raw.<table>` → `raw.<tenant>__<table>` when the legacy
-    unprefixed table is the only one present (in-place upgrade).
+    """Return `raw.<tenant>__<table>`, only renaming a legacy unprefixed
+    `raw.<table>` when `tenant_id` matches the explicitly configured
+    `HOLON_ICEBERG_LEGACY_TENANT` owner.
     """
     new_id = iceberg_table_identifier(tenant_id, table_name)
+    legacy_owner = os.environ.get("HOLON_ICEBERG_LEGACY_TENANT", "").strip()
+    if not legacy_owner or tenant_id != legacy_owner:
+        return new_id
     try:
         catalog.load_table(new_id)
         return new_id

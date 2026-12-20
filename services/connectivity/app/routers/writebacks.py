@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncpg
 from fastapi import APIRouter, Depends
 
-from holon_common import HolonError, Principal, build_urn
+from holon_common import HolonError, Principal, build_urn, is_production
 from holon_common.audit import emit_audit
 
 from .. import deps, write_target_registry
@@ -35,7 +35,7 @@ async def close_source_customer_account(
     """
     _require_workflow_engine(principal)
     await _authorize_workspace(principal, "write")
-    if request.reason == CLOSE_ACCOUNT_FAILURE_SENTINEL:
+    if not is_production() and request.reason == CLOSE_ACCOUNT_FAILURE_SENTINEL:
         raise HolonError.internal('InternalError', "simulated downstream failure")
 
     conn = await asyncpg.connect(_source_db_url())

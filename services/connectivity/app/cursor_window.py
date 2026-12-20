@@ -159,8 +159,17 @@ class CursorAdvance:
 class CursorTracker:
     """`advance_cursor` fed batch by batch, so a sync never holds every row at once."""
 
-    def __init__(self, *, cursor_property: str, last_cursor: Optional[str], boundary_keys: Optional[str]) -> None:
+    def __init__(
+        self,
+        *,
+        cursor_property: str,
+        last_cursor: Optional[str],
+        boundary_keys: Optional[str],
+        case_insensitive: bool = False,
+    ) -> None:
         self._cursor_property = cursor_property
+        self._cursor_property_lower = cursor_property.lower()
+        self._case_insensitive = case_insensitive
         self._last_cursor = last_cursor
         self._seen = parse_boundary_keys(boundary_keys)
         self._last_key = _cursor_key(last_cursor) if last_cursor is not None else None
@@ -168,11 +177,20 @@ class CursorTracker:
         self._newest_raw: Any = None
         self._boundary_ids: set[str] = set()
 
+    def _read_cursor(self, record: dict) -> Any:
+        if self._cursor_property in record:
+            return record[self._cursor_property]
+        if self._case_insensitive:
+            for key, value in record.items():
+                if isinstance(key, str) and key.lower() == self._cursor_property_lower:
+                    return value
+        return None
+
     def keep(self, records: list[dict]) -> list[dict]:
         """Rows at or after the stored cursor, except identities already stored at it."""
         kept: list[dict] = []
         for record in records:
-            raw = record.get(self._cursor_property)
+            raw = self._read_cursor(record)
             if raw is None:
                 if self._last_key is None:
                     kept.append(record)

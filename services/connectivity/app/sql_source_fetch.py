@@ -157,6 +157,7 @@ async def fetch_for_dataset(
             cursor_property=row["cursor_property"],
             last_cursor=row["last_cursor_value"],
             boundary_keys=row["cursor_boundary_keys"],
+            case_insensitive=(dialect == "snowflake"),
         )
         if row["cursor_property"]
         else None

@@ -7,7 +7,7 @@ from app import sql_drivers
 from app.source_registry_base import SourceConfigError
 
 _FORBIDDEN_STMT = re.compile(
-    r"\b(insert|update|delete|truncate|alter|drop|create|grant|revoke|call|execute)\b",
+    r"\b(insert|update|delete|truncate|alter|drop|create|grant|revoke|call|execute|exec|merge)\b",
     re.IGNORECASE,
 )
 _COPY_STMT = re.compile(r"(^\s*copy\b|\bcopy\s+\S+\s+(from|to)\b)", re.IGNORECASE)
@@ -29,7 +29,7 @@ _MYSQL_FORBIDDEN = re.compile(
 # SQL Server linked-server / extended-proc helpers. OPENROWSET is separate:
 # dedicated pools forbid it; serverless SQL pools use it to read storage files.
 _MSSQL_FORBIDDEN = re.compile(
-    r"\b(opendatasource\s*\(|openquery\s*\(|xp_\w+|sp_oacreate\b)",
+    r"\b(opendatasource\s*\(|openquery\s*\(|xp_\w+|sp_oacreate\b|sp_executesql\b|waitfor\b|declare\b|set\b)",
     re.IGNORECASE,
 )
 _MSSQL_OPENROWSET = re.compile(r"\bopenrowset\s*\(", re.IGNORECASE)
@@ -47,19 +47,29 @@ _SNOWFLAKE_FORBIDDEN = re.compile(
 )
 
 
+_COMMENTS_AND_STRINGS = re.compile(
+    r"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|\\'|[^'])*'",
+)
+
+
+def _strip_comments_and_strings(sql: str) -> str:
+    return _COMMENTS_AND_STRINGS.sub(" ", sql)
+
+
 def _require_select_only(query: str, dialect: str = "postgres") -> None:
     stripped = query.strip().rstrip(";").strip()
     if ";" in stripped:
         raise SourceConfigError("query must be a single SELECT statement — no semicolons")
-    head = stripped.split(None, 1)[0].upper() if stripped else ""
+    cleaned = _strip_comments_and_strings(stripped).strip()
+    head = cleaned.split(None, 1)[0].upper() if cleaned else ""
     if head not in {"SELECT", "WITH"}:
         raise SourceConfigError("query must start with SELECT or WITH — this connector is read-only")
     if (
-        _FORBIDDEN_STMT.search(stripped)
-        or _COPY_STMT.search(stripped)
-        or _FORBIDDEN_FUNCS.search(stripped)
-        or _FOR_LOCK.search(stripped)
-        or _SELECT_INTO.search(stripped)
+        _FORBIDDEN_STMT.search(cleaned)
+        or _COPY_STMT.search(cleaned)
+        or _FORBIDDEN_FUNCS.search(cleaned)
+        or _FOR_LOCK.search(cleaned)
+        or _SELECT_INTO.search(cleaned)
     ):
         raise SourceConfigError("query must be a read-only SELECT — writes, locks, and file helpers are not allowed")
     try:
@@ -67,14 +77,14 @@ def _require_select_only(query: str, dialect: str = "postgres") -> None:
     except ValueError as exc:
         raise SourceConfigError(str(exc)) from exc
     d = sql_drivers.wire_dialect(stored)
-    if d == "mysql" and _MYSQL_FORBIDDEN.search(stripped):
+    if d == "mysql" and _MYSQL_FORBIDDEN.search(cleaned):
         raise SourceConfigError("query must be a read-only SELECT — MySQL file helpers are not allowed")
     if d == "mssql" and (
-        _MSSQL_FORBIDDEN.search(stripped)
-        or (stored != "azure_synapse_serverless" and _MSSQL_OPENROWSET.search(stripped))
+        _MSSQL_FORBIDDEN.search(cleaned)
+        or (stored != "azure_synapse_serverless" and _MSSQL_OPENROWSET.search(cleaned))
     ):
         raise SourceConfigError("query must be a read-only SELECT — SQL Server file helpers are not allowed")
-    if d == "snowflake" and _SNOWFLAKE_FORBIDDEN.search(stripped):
+    if d == "snowflake" and _SNOWFLAKE_FORBIDDEN.search(cleaned):
         raise SourceConfigError(
             "query must be a read-only SELECT — Snowflake stage and SYSTEM$ helpers are not allowed"
         )
