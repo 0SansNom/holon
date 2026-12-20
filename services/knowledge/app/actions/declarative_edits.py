@@ -374,17 +374,11 @@ async def revert_declarative_action(
     property."
     """
     preview = await pool.fetchrow(
-        "SELECT id, action_name, instance_urn, edits, reverted_at, actor_urn FROM action_invocation WHERE id = $1 AND tenant_id = $2",
+        "SELECT action_name, instance_urn FROM action_invocation WHERE id = $1 AND tenant_id = $2",
         invocation_id, tenant_id,
     )
     if preview is None:
         raise LookupError(f"action invocation {invocation_id} not found")
-    if preview["edits"] is None:
-        raise ValueError("this invocation made no declarative edits and cannot be reverted")
-    if preview["reverted_at"] is not None:
-        raise ValueError(f"invocation {invocation_id} was already reverted")
-    if preview["actor_urn"] != actor.urn:
-        raise ValueError("only the user who applied this action can revert it")
 
     from . import _get_action_definition
 
@@ -446,14 +440,14 @@ async def revert_declarative_action(
                     await conn.execute(
                         "UPDATE object_instance_edit SET property_value = $1::jsonb, set_by_action_urn = $2, "
                         "set_by_urn = $3, set_at = $4 WHERE tenant_id = $5 AND object_type = $6 "
-                        "AND instance_id = $7 AND property_name = $8 AND invocation_id = $9",
-                        json.dumps(prior["value"]), "revert", actor.urn, at, tenant_id, object_type, instance_id, property_name, invocation_id,
+                        "AND instance_id = $7 AND property_name = $8",
+                        json.dumps(prior["value"]), "revert", actor.urn, at, tenant_id, object_type, instance_id, property_name,
                     )
                 else:
                     await conn.execute(
                         "DELETE FROM object_instance_edit WHERE tenant_id = $1 AND object_type = $2 "
-                        "AND instance_id = $3 AND property_name = $4 AND invocation_id = $5",
-                        tenant_id, object_type, instance_id, property_name, invocation_id,
+                        "AND instance_id = $3 AND property_name = $4",
+                        tenant_id, object_type, instance_id, property_name,
                     )
             if structural:
                 await revert_structural(

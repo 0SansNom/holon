@@ -194,8 +194,11 @@ class EventConsumer:
                 registry.validate(envelope.event_type, envelope.schema_version, envelope.payload)
             except Exception as exc:  # noqa: BLE001 — a poison message must not kill the consumer loop
                 logger.exception("skipping message: failed envelope/registry validation")
-                if await self._quarantine(raw_value, exc):
-                    await self.commit()
+                attempt = 0
+                while not await self._quarantine(raw_value, exc):
+                    await asyncio.sleep(min(30.0, 0.5 * (2 ** min(attempt, 6))))
+                    attempt += 1
+                await self.commit()
                 continue
             set_correlation_id(envelope.correlation_id)
             yield envelope

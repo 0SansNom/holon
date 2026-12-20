@@ -34,9 +34,9 @@ class _FakeConsumer:
 
 
 @pytest.mark.unit
-def test_agent_chain_trigger_commits_filtered_and_succeeded_but_not_transient_errors() -> None:
+def test_agent_chain_trigger_retries_then_quarantines_without_skipping_offsets() -> None:
     ev_other = SimpleNamespace(event_id="e1", event_type="other", tenant_id="acme", payload={})
-    ev_ok = SimpleNamespace(
+    ev_retry_ok = SimpleNamespace(
         event_id="e2",
         event_type="intelligence.agent.session_completed",
         tenant_id="acme",
@@ -48,20 +48,32 @@ def test_agent_chain_trigger_commits_filtered_and_succeeded_but_not_transient_er
         tenant_id="acme",
         payload={"chain_trigger": True, "causation_depth": 0, "max_chain_depth": 3},
     )
-    consumer = _FakeConsumer([ev_other, ev_ok, ev_fail])
+    consumer = _FakeConsumer([ev_other, ev_retry_ok, ev_fail])
+    attempts: dict[str, int] = {}
 
     async def fake_spawn(*args, **kwargs):
-        if kwargs["causation_id"] == "e3":
+        cid = kwargs["causation_id"]
+        attempts[cid] = attempts.get(cid, 0) + 1
+        if cid == "e2" and attempts[cid] == 1:
+            raise httpx.ConnectError("transient")
+        if cid == "e3":
             raise httpx.ConnectError("down")
 
     with patch.object(agent_chain_trigger, "_spawn_next_session", side_effect=fake_spawn):
         asyncio.run(
             agent_chain_trigger.consume_events(
-                consumer, intelligence_url="http://intel", jwt_secret="secret" * 8
+                consumer,
+                intelligence_url="http://intel",
+                jwt_secret="secret" * 8,
+                max_transient_retries=2,
+                retry_base_delay=0.0,
             )
         )
 
-    assert consumer.commit.await_count == 2
+    assert attempts == {"e2": 2, "e3": 3}
+    assert consumer.commit.await_count == 3
+    consumer.quarantine_envelope.assert_awaited_once()
+    assert consumer.quarantine_envelope.await_args.args[0] is ev_fail
 
 
 @pytest.mark.unit
@@ -112,7 +124,7 @@ def test_workflow_sentinel_disabled_in_production(monkeypatch) -> None:
 
 
 @pytest.mark.unit
-def test_workflow_consume_does_not_commit_on_transient_failure() -> None:
+def test_workflow_consume_retries_then_quarantines_before_advancing() -> None:
     ev = SimpleNamespace(
         event_id="ev1",
         event_type="knowledge.action.invoked",
@@ -129,7 +141,7 @@ def test_workflow_consume_does_not_commit_on_transient_failure() -> None:
 
     with patch.object(
         workflow, "_fetch_writeback_dataset", new_callable=AsyncMock, side_effect=httpx.ReadTimeout("timeout")
-    ):
+    ) as fetch:
         asyncio.run(
             workflow.consume_events(
                 pool,
@@ -138,11 +150,14 @@ def test_workflow_consume_does_not_commit_on_transient_failure() -> None:
                 connectivity_url="http://conn",
                 knowledge_url="http://know",
                 jwt_secret="s" * 32,
+                max_transient_retries=2,
+                retry_base_delay=0.0,
             )
         )
 
-    consumer.commit.assert_not_awaited()
-    consumer.quarantine_envelope.assert_not_awaited()
+    assert fetch.await_count == 3
+    consumer.quarantine_envelope.assert_awaited_once()
+    consumer.commit.assert_awaited_once()
 
 
 @pytest.mark.unit

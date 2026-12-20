@@ -77,15 +77,12 @@ def _escape_comment(text: str) -> str:
 
 
 def _escape_docstring(text: str) -> str:
-    escaped = (
+    return (
         text.replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\\", "\\\\")
-        .replace('"""', '\\"\\"\\"')
+        .replace('"', '\\"')
     )
-    if escaped.endswith('"'):
-        escaped = escaped[:-1] + '\\"'
-    return escaped
 
 
 def _field_comment(prop: PropertyType, shared_property_types: dict[str, SharedPropertyType]) -> str:

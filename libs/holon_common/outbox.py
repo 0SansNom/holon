@@ -77,12 +77,14 @@ async def relay_forever(
     """
     while True:
         try:
-            async with pool.acquire() as conn, conn.transaction():
-                rows = await conn.fetch(
-                    "SELECT id, envelope FROM event_outbox WHERE published_at IS NULL "
-                    "ORDER BY id ASC LIMIT 50 FOR UPDATE SKIP LOCKED"
-                )
-                for row in rows:
+            while True:
+                async with pool.acquire() as conn, conn.transaction():
+                    row = await conn.fetchrow(
+                        "SELECT id, envelope FROM event_outbox WHERE published_at IS NULL "
+                        "ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
+                    )
+                    if row is None:
+                        break
                     envelope: Optional[EventEnvelope] = None
                     try:
                         envelope = EventEnvelope.model_validate_json(row["envelope"])

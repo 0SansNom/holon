@@ -38,6 +38,17 @@ if "pyiceberg" not in sys.modules:
     sys.modules["pyiceberg.exceptions"] = _exc
     sys.modules["pyiceberg.expressions"] = _expr
 
+if "pyarrow" not in sys.modules:
+    _pa = types.ModuleType("pyarrow")
+    _pa.__path__ = []  # type: ignore[attr-defined]
+    sys.modules["pyarrow"] = _pa
+    sys.modules["pyarrow.compute"] = types.ModuleType("pyarrow.compute")
+
+if "app.actions.metrics" not in sys.modules:
+    _m = types.ModuleType("app.actions.metrics")
+    _m.ACTION_EVENTS = MagicMock()  # type: ignore[attr-defined]
+    sys.modules["app.actions.metrics"] = _m
+
 from app import catalog, catalog_reindex, search_query, writeback_targets  # noqa: E402
 from app.ontology import authz_seed, markings  # noqa: E402
 
@@ -172,5 +183,169 @@ def test_drain_instance_reindex_queue_releases_tx_before_reindex_and_requeues_fa
     with patch.object(catalog_reindex, "reindex_instances", side_effect=fake_reindex):
         count = asyncio.run(catalog_reindex.drain_instance_reindex_queue(pool, "http://os", "pw"))
 
-    assert count == 1
+    assert count == 0
     assert events == ["tx_enter", "tx_exit", "reindex", "requeue:1"]
+
+
+@pytest.mark.unit
+def test_write_instance_edits_preserves_sibling_struct_fields_from_base_instance() -> None:
+    from datetime import datetime, timezone
+
+    from holon_common import Principal
+    from app.actions import declarative_edits
+
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(return_value=None)
+    conn.execute = AsyncMock()
+    actor = Principal(urn="hl:acme:global:user:a", type="user", tenant_id="acme", display_name="A")
+
+    with (
+        patch(
+            "app.serving_store.get_instance",
+            new_callable=AsyncMock,
+            return_value={"addr_col": {"street": "1 Main St", "city": "Paris"}},
+        ),
+        patch(
+            "app.ontology.get_object_type_by_name",
+            new_callable=AsyncMock,
+            return_value={"property_mapping": {"address": "addr_col"}},
+        ),
+    ):
+        result, _prior = asyncio.run(
+            declarative_edits._write_instance_edits(
+                conn,
+                "acme",
+                "Customer",
+                "c1",
+                {"address.city": "Lyon"},
+                action_urn="hl:acme:global:action-type:Customer.move",
+                actor=actor,
+                at=datetime.now(timezone.utc),
+            )
+        )
+
+    assert result == {"address": {"street": "1 Main St", "city": "Lyon"}}
+
+
+@pytest.mark.unit
+def test_revert_declarative_action_locks_and_supports_chained_reverts() -> None:
+    from holon_common import Principal
+    from app.actions import declarative_edits
+
+    executed: list[tuple[str, tuple]] = []
+    actor = Principal(urn="hl:acme:global:user:a", type="user", tenant_id="acme", display_name="A")
+
+    class _Tx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+    class _Conn:
+        def transaction(self):
+            return _Tx()
+
+        async def fetchrow(self, sql, *args):
+            executed.append((sql, args))
+            return {
+                "id": 1,
+                "action_name": "Customer.edit",
+                "instance_urn": "hl:acme:main:object:Customer/c1",
+                "actor_urn": actor.urn,
+                "reverted_at": None,
+                "edits": json.dumps({"status": "active"}),
+                "prior_values": json.dumps({"status": {"existed": True, "value": "pending"}}),
+            }
+
+        async def fetchval(self, sql, *args):
+            executed.append((sql, args))
+            return None
+
+        async def execute(self, sql, *args):
+            executed.append((sql, args))
+            return "UPDATE 1"
+
+    class _Acq:
+        async def __aenter__(self):
+            return _Conn()
+
+        async def __aexit__(self, *_):
+            return False
+
+    pool = MagicMock()
+    pool.fetchrow = AsyncMock(
+        return_value={"action_name": "Customer.edit", "instance_urn": "hl:acme:main:object:Customer/c1"}
+    )
+    pool.acquire.return_value = _Acq()
+
+    with (
+        patch("app.actions._get_action_definition", new_callable=AsyncMock, return_value={}),
+        patch.object(declarative_edits.outbox, "enqueue", new_callable=AsyncMock),
+    ):
+        res = asyncio.run(
+            declarative_edits.revert_declarative_action(
+                pool, invocation_id=1, tenant_id="acme", workspace_id="main", actor=actor
+            )
+        )
+
+    assert res["status"] == "reverted"
+    sqls = [sql for sql, _ in executed]
+    assert any("pg_advisory_xact_lock" in s for s in sqls)
+    assert any("FOR UPDATE" in s for s in sqls)
+    update_edit_sqls = [s for s in sqls if "UPDATE object_instance_edit" in s]
+    assert len(update_edit_sqls) == 1
+    assert "invocation_id" not in update_edit_sqls[0]
+    assert any("UPDATE action_invocation SET reverted_at = $1 WHERE id = $2 AND tenant_id = $3 AND reverted_at IS NULL" in s for s in sqls)
+
+
+@pytest.mark.unit
+def test_replay_plan_rejects_hidden_frozen_source_column(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_TENANT_ID", "acme")
+    monkeypatch.setenv("HOLON_WORKSPACE_ID", "main")
+    monkeypatch.setenv("HOLON_JWT_SECRET", "s" * 32)
+    monkeypatch.setenv("HOLON_DB_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setenv("HOLON_KAFKA_BOOTSTRAP", "localhost:9092")
+    monkeypatch.setenv("HOLON_SPICEDB_URL", "http://spicedb")
+    monkeypatch.setenv("HOLON_SPICEDB_PRESHARED_KEY", "tok")
+    monkeypatch.setenv("HOLON_OPA_URL", "http://opa")
+    monkeypatch.setenv("HOLON_OPENSEARCH_URL", "http://os")
+    monkeypatch.setenv("HOLON_OPENSEARCH_PASSWORD", "pw")
+    monkeypatch.setenv("HOLON_S3_ENDPOINT", "http://minio")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ak")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "sk")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("HOLON_ICEBERG_CATALOG_URI", "http://iceberg")
+    monkeypatch.setenv("HOLON_ICEBERG_WAREHOUSE", "s3://wh")
+
+    from holon_common import HolonError, Principal
+    from app.routers import execute as execute_router
+
+    principal = Principal(urn="hl:acme:global:user:a", type="user", tenant_id="acme", display_name="A")
+    plan = {
+        "operation": "group_by",
+        "object_type": "Employee",
+        "source_column": "salary_col",
+    }
+
+    with (
+        patch.object(
+            execute_router.core,
+            "pool",
+            MagicMock(fetchrow=AsyncMock(return_value={"plan": json.dumps(plan), "tenant_id": "acme"})),
+        ),
+        patch.object(
+            execute_router.core,
+            "_object_type_urn_for",
+            new_callable=AsyncMock,
+            return_value="hl:acme:main:object-type:Employee",
+        ),
+        patch.object(execute_router.core, "_authorize_object_type", new_callable=AsyncMock),
+        patch.object(execute_router, "_require_replay_visibility", new_callable=AsyncMock),
+        patch.object(execute_router, "_hidden_column", new_callable=AsyncMock, return_value=True),
+        pytest.raises(HolonError) as exc_info,
+    ):
+        asyncio.run(execute_router.replay_plan("hash1", principal))
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.error_name == "PropertyNotReadable"

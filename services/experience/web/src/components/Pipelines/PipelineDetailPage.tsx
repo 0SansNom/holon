@@ -99,7 +99,14 @@ function RunCard({ run }: { run: PipelineRun }) {
   );
 }
 
-function PipelineScheduleInput({
+export function validatePipelineScheduleMinutes(minutes: number | null): string | null {
+  if (minutes !== null && (!Number.isInteger(minutes) || minutes <= 0)) {
+    return "Schedule interval must be a positive whole number of minutes.";
+  }
+  return null;
+}
+
+export function PipelineScheduleInput({
   scheduleMinutes,
   disabled,
   onCommit,
@@ -161,12 +168,13 @@ export function PipelineDetailPage() {
   const scheduleMinutes = pipeline.schedule_interval_minutes;
 
   async function commitSchedule(minutes: number | null) {
-    if (minutes !== null && (!Number.isInteger(minutes) || minutes <= 0)) {
-      setRunError("Schedule interval must be a positive whole number of minutes.");
+    const validationError = validatePipelineScheduleMinutes(minutes);
+    if (validationError) {
+      setRunError(validationError);
       return;
     }
-    if (minutes === scheduleMinutes) return;
     setRunError(null);
+    if (minutes === scheduleMinutes) return;
     try {
       await setSchedule.mutateAsync({ name, scheduleIntervalMinutes: minutes });
     } catch (err) {

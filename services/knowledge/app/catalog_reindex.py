@@ -184,7 +184,7 @@ async def drain_instance_reindex_queue(pool: asyncpg.Pool, opensearch_url: str, 
                     for r in failed_rows
                 ],
             )
-    return len(claimed)
+    return len(claimed) - len(failed_rows)
 
 
 async def drain_instance_reindex_queue_forever(

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import datetime
 import decimal
-import os
 import time
 from typing import Optional
 
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
 
-from holon_common.iceberg_ident import iceberg_read_identifiers, iceberg_table_identifier
+from holon_common.iceberg_ident import (
+    iceberg_read_identifiers,
+    iceberg_table_identifier,
+    legacy_iceberg_enabled_for,
+)
 
 _LOAD_TABLE_RETRIES = 4
 _LOAD_TABLE_RETRY_DELAY_SECONDS = 1.5
@@ -62,10 +65,9 @@ def read_table(
     catalog = _load_catalog(catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
     last_missing: Optional[NoSuchTableError] = None
     table = None
-    legacy_owner = os.environ.get("HOLON_ICEBERG_LEGACY_TENANT", "").strip()
     identifiers = (
         iceberg_read_identifiers(tenant_id, table_name)
-        if legacy_owner and tenant_id == legacy_owner
+        if legacy_iceberg_enabled_for(tenant_id)
         else (iceberg_table_identifier(tenant_id, table_name),)
     )
     for identifier in identifiers:

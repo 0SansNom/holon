@@ -133,6 +133,9 @@ def test_cursor_tracker_case_insensitive_for_snowflake() -> None:
         ("WITH c AS (SELECT 1 AS a) MERGE INTO t USING c ON t.a = c.a", "postgres"),
         ("SELECT 1 WAITFOR DELAY '0:0:5'", "mssql"),
         ("SELECT 1 DECLARE @x INT", "mssql"),
+        ("SELECT 'a\\' UNION SELECT pg_read_file('/etc/passwd') -- '", "postgres"),
+        ("SELECT 1 /*!50000 INTO OUTFILE '/tmp/pwn' */", "mysql"),
+        ("SELECT 1 /*!50000 SLEEP(10) */", "mysql"),
     ],
 )
 def test_sql_validation_blocks_exec_merge_and_mssql_bypass(query: str, dialect: str) -> None:

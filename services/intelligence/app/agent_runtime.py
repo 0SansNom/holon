@@ -285,7 +285,7 @@ async def run_turn(
         SET turn_in_progress = TRUE, turn_started_at = now(), updated_at = now()
         WHERE urn = $1 AND status = 'running'
           AND (turn_in_progress = FALSE OR turn_started_at < now() - interval '15 minutes')
-        RETURNING consumed
+        RETURNING consumed, turn_started_at
         """,
         session_urn,
     )
@@ -294,6 +294,7 @@ async def run_turn(
             "SessionTurnInProgress",
             f"another turn is already running for session {session_urn}",
         )
+    lock_token = locked["turn_started_at"]
 
     budget = session["budget"]
     consumed = dict(json.loads(locked["consumed"]) if isinstance(locked["consumed"], str) else locked["consumed"])
@@ -389,8 +390,10 @@ async def run_turn(
         }
     finally:
         await pool.execute(
-            "UPDATE agent_session SET turn_in_progress = FALSE, turn_started_at = NULL, updated_at = now() WHERE urn = $1",
+            "UPDATE agent_session SET turn_in_progress = FALSE, turn_started_at = NULL, updated_at = now() "
+            "WHERE urn = $1 AND turn_started_at = $2",
             session_urn,
+            lock_token,
         )
 
 

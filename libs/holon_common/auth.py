@@ -192,6 +192,20 @@ def _parse_key_map(raw: str, *, what: str) -> dict[str, str]:
     return mapping
 
 
+def _resolve_key_map_source(raw: str) -> str:
+    """Resolve a secret-ref pointing at either a JSON map or a plain value.
+
+    Only unescape `\\n` when the fetched value is not JSON so literal newlines
+    never break `json.loads` inside `_parse_key_map`.
+    """
+    if _looks_like_secret_ref(raw) and not raw.startswith("{"):
+        from .secrets import get_secret
+
+        fetched = get_secret(raw).strip()
+        return fetched if fetched.startswith("{") else fetched.replace("\\n", "\n")
+    return raw
+
+
 def load_jwt_secrets() -> tuple[dict[str, str], str]:
     """Returns (kid→signing material, active_kid).
 
@@ -204,9 +218,7 @@ def load_jwt_secrets() -> tuple[dict[str, str], str]:
     if alg == "RS256":
         multi = (os.environ.get("HOLON_JWT_PRIVATE_KEYS") or os.environ.get("HOLON_JWT_SECRETS") or "").strip()
         if multi:
-            if _looks_like_secret_ref(multi) and not multi.strip().startswith("{"):
-                multi = _resolve_secret_material(multi)
-            mapping = _parse_key_map(multi, what="HOLON_JWT_PRIVATE_KEYS")
+            mapping = _parse_key_map(_resolve_key_map_source(multi), what="HOLON_JWT_PRIVATE_KEYS")
             active = os.environ.get("HOLON_JWT_ACTIVE_KID") or next(iter(mapping))
             if active not in mapping:
                 raise ValueError(f"HOLON_JWT_ACTIVE_KID {active!r} not in private key map")
@@ -220,9 +232,7 @@ def load_jwt_secrets() -> tuple[dict[str, str], str]:
 
     multi = (os.environ.get("HOLON_JWT_SECRETS") or "").strip() or None
     if multi:
-        if _looks_like_secret_ref(multi) and not multi.strip().startswith("{"):
-            multi = _resolve_secret_material(multi)
-        mapping = _parse_key_map(multi, what="HOLON_JWT_SECRETS")
+        mapping = _parse_key_map(_resolve_key_map_source(multi), what="HOLON_JWT_SECRETS")
         active = os.environ.get("HOLON_JWT_ACTIVE_KID") or next(iter(mapping))
         if active not in mapping:
             raise ValueError(f"HOLON_JWT_ACTIVE_KID {active!r} not in HOLON_JWT_SECRETS")
@@ -257,6 +267,18 @@ def clear_jwt_verify_keys_cache() -> None:
         _LAST_VERIFY_KEYS_FORCE_REFRESH = 0.0
 
 
+def _has_fresh_rs256_verify_keys_cache() -> bool:
+    ttl = _jwt_verify_keys_cache_ttl()
+    if ttl <= 0:
+        return False
+    multi = (os.environ.get("HOLON_JWT_PUBLIC_KEYS") or "").strip()
+    singular = (os.environ.get("HOLON_JWT_PUBLIC_KEY") or "").strip()
+    cache_key = ("RS256", multi, singular)
+    with _VERIFY_KEYS_CACHE_LOCK:
+        cached = _VERIFY_KEYS_CACHE.get(cache_key)
+        return cached is not None and (time.monotonic() - cached[0]) < ttl
+
+
 def load_jwt_verify_keys(*, force_refresh: bool = False) -> dict[str, str]:
     """kid→verify material (HMAC secret or public PEM)."""
     alg = jwt_algorithm()
@@ -272,14 +294,7 @@ def load_jwt_verify_keys(*, force_refresh: bool = False) -> dict[str, str]:
                 if cached is not None and (now - cached[0]) < ttl:
                     return dict(cached[1])
         if multi:
-            raw = multi
-            if _looks_like_secret_ref(raw) and not raw.startswith("{"):
-                from .secrets import get_secret
-
-                raw = get_secret(raw).strip()
-                if not raw.startswith("{"):
-                    raw = raw.replace("\\n", "\n")
-            mapping = _parse_key_map(raw, what="HOLON_JWT_PUBLIC_KEYS")
+            mapping = _parse_key_map(_resolve_key_map_source(multi), what="HOLON_JWT_PUBLIC_KEYS")
         elif singular:
             mapping = {"default": _resolve_secret_material(singular)}
         else:
@@ -459,10 +474,8 @@ def make_principal_dependency(
                 "AuthenticationRequired",
                 "authentication required (Authorization: Bearer <token> header or session cookie)",
             )
-        # Under RS256, decode_token ignores `secrets` and loads public keys
-        # from the environment (possibly via remote secret refs) so run it
-        # off the event loop when asymmetric keys may be resolved.
-        if jwt_algorithm() == "RS256":
+        # Under RS256, only hop to a worker thread when the public-key cache is cold.
+        if jwt_algorithm() == "RS256" and not _has_fresh_rs256_verify_keys_cache():
             principal = await asyncio.to_thread(decode_token, token, secret, secrets=secrets)
         else:
             principal = decode_token(token, secret, secrets=secrets)

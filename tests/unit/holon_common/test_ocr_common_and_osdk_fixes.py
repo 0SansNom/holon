@@ -102,12 +102,12 @@ def test_outbox_uses_skip_locked_and_quarantines_invalid_envelope() -> None:
         def transaction(self):
             return _Tx()
 
-        async def fetch(self, sql: str):
+        async def fetchrow(self, sql: str):
             queries.append(sql)
             if not self.fetched:
                 self.fetched = True
-                return [{"id": 7, "envelope": json.dumps({"event_type": "bad", "tenant_id": "t1"})}]
-            return []
+                return {"id": 7, "envelope": json.dumps({"event_type": "bad", "tenant_id": "t1"})}
+            return None
 
         async def execute(self, sql: str, *args):
             executed.append((sql, args))
@@ -138,10 +138,51 @@ def test_outbox_uses_skip_locked_and_quarantines_invalid_envelope() -> None:
             await task
 
     asyncio.run(_run())
-    assert any("FOR UPDATE SKIP LOCKED" in q for q in queries)
+    assert any("LIMIT 1 FOR UPDATE SKIP LOCKED" in q for q in queries)
     dlq.publish.assert_awaited_once()
     assert any("UPDATE event_outbox SET published_at = now()" in sql and args == (7,) for sql, args in executed)
     producer.publish.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_load_jwt_secrets_handles_json_secret_ref_with_escaped_newlines(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_JWT_ALG", "RS256")
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", "vault:secret/jwt#priv")
+    monkeypatch.setenv("HOLON_JWT_ACTIVE_KID", "k1")
+
+    with patch(
+        "holon_common.secrets.get_secret",
+        return_value=json.dumps({"k1": "-----BEGIN PRIVATE KEY-----\\nXYZ\\n-----END PRIVATE KEY-----"}),
+    ):
+        mapping, active = auth.load_jwt_secrets()
+    assert active == "k1"
+    assert "\nXYZ\n" in mapping["k1"]
+
+
+@pytest.mark.unit
+def test_osdk_emit_python_handles_trailing_quotes() -> None:
+    for suffix in ('hello"""', 'hello""', 'hello\\"', 'hello"'):
+        schema = OntologySchema(
+            value_types={"str": ValueType(name="str", base_type="string", format_regex=None)},
+            shared_property_types={},
+            object_types=[
+                ObjectTypeSchema(
+                    name="Edge",
+                    description=suffix,
+                    property_mapping={},
+                    property_types={},
+                )
+            ],
+            action_types=[],
+            interface_types=[],
+            relation_types=[],
+        )
+        code = emit_python(schema)
+        tree = ast.parse(code)
+        edge_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Edge")
+        assert len(edge_cls.body) == 2
+        assert isinstance(edge_cls.body[0], ast.Expr)
+        assert ast.literal_eval(edge_cls.body[0].value) == suffix
 
 
 @pytest.mark.unit

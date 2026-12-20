@@ -72,9 +72,12 @@ def test_run_turn_rejects_concurrent_turn_and_returns_turn_delta() -> None:
             )
     assert exc_info.value.status_code == 409
 
-    # Case 2: lock acquired -> returns per-turn token delta and releases lock
+    # Case 2: lock acquired -> returns per-turn token delta and releases only its own lock
+    lock_ts = datetime.now(timezone.utc)
     pool = MagicMock()
-    pool.fetchrow = AsyncMock(return_value={"consumed": json.dumps(session["consumed"])})
+    pool.fetchrow = AsyncMock(
+        return_value={"consumed": json.dumps(session["consumed"]), "turn_started_at": lock_ts}
+    )
     pool.execute = AsyncMock()
     llm = MagicMock()
     llm.complete = AsyncMock(
@@ -103,7 +106,10 @@ def test_run_turn_rejects_concurrent_turn_and_returns_turn_delta() -> None:
         )
     assert res["consumed"]["tokens"] == 1050
     assert res["tokens"] == {"input": 40, "output": 10}
-    assert any("turn_in_progress = FALSE" in call.args[0] for call in pool.execute.await_args_list)
+    release_calls = [c for c in pool.execute.await_args_list if "turn_in_progress = FALSE" in c.args[0]]
+    assert len(release_calls) == 1
+    assert "AND turn_started_at = $2" in release_calls[0].args[0]
+    assert release_calls[0].args[2] == lock_ts
 
 
 @pytest.mark.unit
@@ -134,3 +140,34 @@ def test_record_response_tokens_uses_turn_delta_not_cumulative(monkeypatch) -> N
             )
         )
     rec.assert_awaited_once_with(deps.pool, tenant_id="acme", tokens=50)
+
+
+@pytest.mark.unit
+def test_replay_agent_session_enforces_spend_and_records_tokens() -> None:
+    from app.routers import sessions
+
+    principal = Principal(urn="hl:acme:global:user:a", type="user", tenant_id="acme", display_name="A")
+    events_order: list[str] = []
+
+    async def fake_enforce(p):
+        events_order.append("enforce_spend")
+
+    async def fake_replay(*args, **kwargs):
+        events_order.append("replay_session")
+        return {"sessionUrn": "s1", "tokens": {"input": 12, "output": 8}}
+
+    async def fake_record(p, body):
+        events_order.append(f"record:{body['tokens']['input'] + body['tokens']['output']}")
+
+    with (
+        patch.object(sessions, "require_intelligence_enabled"),
+        patch.object(sessions.agent_runtime, "get_session", new_callable=AsyncMock, return_value={"agent_urn": principal.urn}),
+        patch.object(sessions, "_authorize_agent_session", new_callable=AsyncMock),
+        patch.object(sessions, "enforce_spend", side_effect=fake_enforce),
+        patch.object(sessions.agent_runtime, "replay_session", side_effect=fake_replay),
+        patch.object(sessions, "record_response_tokens", side_effect=fake_record),
+    ):
+        body = asyncio.run(sessions.replay_agent_session("s1", principal))
+
+    assert body["tokens"] == {"input": 12, "output": 8}
+    assert events_order == ["enforce_spend", "replay_session", "record:20"]
