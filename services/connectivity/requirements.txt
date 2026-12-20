@@ -4,7 +4,7 @@ asyncpg==0.32.0
 aiomysql==0.3.2
 aioodbc==0.5.0
 pyjwt==2.15.1
-cryptography==50.0.2
+cryptography==51.0.1
 pydantic==2.14.4
 aiokafka==0.15.0
 pyiceberg[pyarrow,s3fs]==0.12.0
