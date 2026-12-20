@@ -44,9 +44,30 @@ secretBackend: kubernetes
 #   HOLON_OIDC_CLIENT_SECRET (if oidc.enabled), VOYAGE_API_KEY (if HOLON_EMBEDDING_PROVIDER=voyage)
 existingSecret: holon-secrets
 
+# existingSecret keys each pod receives (missing keys are skipped). Every
+# service gets `common`, plus its own services.<name>.secretEnv list. Add a
+# key here (or to a service) to expose it; nothing else in the Secret reaches
+# the pods.
+secretEnv:
+  common:
+    - HOLON_JWT_SECRET
+    - HOLON_JWT_SECRETS
+    - HOLON_JWT_PUBLIC_KEYS
+    - HOLON_JWT_PUBLIC_KEY
+    - HOLON_SPICEDB_PRESHARED_KEY
+    - HOLON_METRICS_TOKEN
+    - VAULT_ADDR
+    - VAULT_TOKEN
+    - VAULT_ROLE_ID
+    - VAULT_SECRET_ID
+
 # JWT algorithm. HS256 (default here) uses HOLON_JWT_SECRET in existingSecret.
-# values-production.yaml requires RS256: put HOLON_JWT_PRIVATE_KEYS +
-# HOLON_JWT_PUBLIC_KEYS in the secret and keep requireAsymmetric: true.
+# values-production.yaml requires RS256: put HOLON_JWT_PUBLIC_KEYS (every
+# kid) and one HOLON_JWT_PRIVATE_KEYS_<SERVICE> per service (JSON kid->PEM,
+# that service's own kids only) in the secret and keep requireAsymmetric:
+# true. A service's kids default to its name (services.<name>.jwtKids); the
+# chart publishes them with services.<name>.mintablePrincipals as
+# HOLON_JWT_SERVICE_KIDS, so only Identity's key can sign user tokens.
 jwt:
   algorithm: HS256
   requireAsymmetric: false
@@ -107,6 +128,28 @@ pluginHost:
   port: 8007
   # Cluster RuntimeClass (e.g. gVisor) for the plugin pod. Empty = node default.
   runtimeClassName: ""
+  # Runs as root with all capabilities dropped except these (start each
+  # plugin as UID 65534, then kill it).
+  capabilities: ["SETUID", "SETGID", "KILL"]
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 4Gi
+
+# Default container resources; override per service with services.<name>.resources
+# (or pluginHost.resources).
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+probes:
+  # startupProbe budget (x 10s) for migrations and dependency waits at boot.
+  startupFailureThreshold: 60
 
 # Optional Prometheus Operator CRs. Off by default — enable when your
 # cluster has ServiceMonitor / PrometheusRule CRDs. Artefacts also live
@@ -118,25 +161,50 @@ observability:
   prometheusRule:
     enabled: false
 
+# mintablePrincipals: service accounts/agents the service may sign tokens for
+# (HOLON_MINTABLE_PRINCIPAL_URNS; under RS256 also its kids' scope).
 services:
   identity:
     replicas: 2
     port: 8001
+    mintablePrincipals: []
+    secretEnv:
+      - HOLON_OIDC_CLIENT_SECRET
+      - HOLON_SCIM_BEARER_TOKEN
+      - HOLON_SAML_SP_PRIVATE_KEY
+      - HOLON_BOOTSTRAP_ADMIN_SECRET
+      - HOLON_BOOTSTRAP_ADMIN_RESET_SECRET
   connectivity:
     # Multi-replica OK: scheduler uses Postgres advisory lock; quiesce is shared.
     replicas: 2
     port: 8002
+    mintablePrincipals: [connectivity-pipeline-runner]
+    secretEnv: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
   knowledge:
     replicas: 2
     port: 8003
+    mintablePrincipals: [knowledge-project-validator, knowledge-model-caller]
+    secretEnv: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, HOLON_OPENSEARCH_PASSWORD, HOLON_PLUGIN_HOST_TOKEN]
   experience:
     replicas: 2
     port: 8004
+    mintablePrincipals: [ingest-bot]
   automation:
     replicas: 2
     port: 8005
+    mintablePrincipals: [automation-workflow-engine, ingest-bot]
   intelligence:
     replicas: 1
     port: 8006
     # Cluster must define this RuntimeClass (e.g. gVisor). Empty = node default.
     runtimeClassName: ""
+    mintablePrincipals: [intelligence-indexer, ingest-bot]
+    secretEnv: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ANTHROPIC_API_KEY, VOYAGE_API_KEY]
+    # Same as Compose: read-only root, writable /tmp and ~/.cache.
+    readOnlyRootFilesystem: true
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 2Gi

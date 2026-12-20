@@ -23,6 +23,9 @@ spec:
         app.kubernetes.io/component: knowledge-plugins
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- if .Values.pluginHost.runtimeClassName }}
       runtimeClassName: {{ .Values.pluginHost.runtimeClassName | quote }}
       {{- end }}
@@ -31,9 +34,14 @@ spec:
           image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}/knowledge:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["uvicorn", "app.plugin_host:app", "--host", "0.0.0.0", "--port", "8000"]
-          # Root only to start each plugin as UID 65534 (plugin_sandbox._identity).
+          # Root only to start each plugin as UID 65534 (plugin_sandbox._identity):
+          # it keeps just the capabilities to switch user and kill the plugin.
           securityContext:
             runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: {{ toJson (.Values.pluginHost.capabilities | default (list "SETUID" "SETGID" "KILL")) }}
           ports:
             - containerPort: 8000
               name: http
@@ -46,6 +54,10 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret }}
                   key: HOLON_PLUGIN_HOST_TOKEN
+          {{- with .Values.pluginHost.resources | default .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /ready

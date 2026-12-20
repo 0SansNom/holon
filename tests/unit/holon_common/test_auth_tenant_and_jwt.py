@@ -240,3 +240,123 @@ def test_disabled_principal_is_rejected_by_principal_dependency(monkeypatch) -> 
         asyncio.run(dep(_Request()))
     assert exc.value.status_code == 401
     assert exc.value.error_name == "PrincipalDisabled"
+
+
+@pytest.fixture(autouse=True)
+def _reset_verify_key_cache() -> None:
+    from holon_common.auth import reset_jwt_verify_key_cache
+
+    reset_jwt_verify_key_cache()
+    yield
+    reset_jwt_verify_key_cache()
+
+
+def _rs256_env(monkeypatch, keys: dict[str, tuple[str, str]]) -> None:
+    monkeypatch.delenv("HOLON_ENV", raising=False)
+    monkeypatch.delenv("HOLON_JWT_SERVICE_KIDS", raising=False)
+    monkeypatch.setenv("HOLON_JWT_ALG", "RS256")
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", json.dumps({kid: pair[0] for kid, pair in keys.items()}))
+    monkeypatch.setenv("HOLON_JWT_PUBLIC_KEYS", json.dumps({kid: pair[1] for kid, pair in keys.items()}))
+
+
+def test_rs256_verify_keys_are_resolved_once(monkeypatch) -> None:
+    from holon_common import auth
+
+    pair = _rsa_pem_pair()
+    _rs256_env(monkeypatch, {"k1": pair})
+    calls = []
+    real = auth.load_jwt_verify_keys
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(auth, "load_jwt_verify_keys", counting)
+    sa = Principal(urn="hl:acme:global:service-account:bot", type="service_account", tenant_id="acme", display_name="Bot")
+    token = issue_token(sa, pair[0], kid="k1", secrets={"k1": pair[0]})
+    for _ in range(3):
+        assert decode_token(token, "unused").urn == sa.urn
+    assert len(calls) == 1
+
+
+def test_rs256_stale_keys_refresh_in_background_and_survive_failures(monkeypatch) -> None:
+    import asyncio
+
+    from holon_common import auth
+
+    pair = _rsa_pem_pair()
+    _rs256_env(monkeypatch, {"k1": pair})
+    monkeypatch.setenv("HOLON_JWT_VERIFY_KEYS_TTL_SECONDS", "0")
+    monkeypatch.setattr(auth, "_VERIFY_KEYS_RETRY_SECONDS", 0.0)
+    first = auth.cached_jwt_verify_keys()
+
+    def failing():
+        raise RuntimeError("vault down")
+
+    monkeypatch.setattr(auth, "load_jwt_verify_keys", failing)
+
+    async def serve() -> dict:
+        keys = auth.cached_jwt_verify_keys()
+        await asyncio.sleep(0.05)
+        return keys
+
+    assert asyncio.run(serve()) == first
+    # Outside an event loop the refresh runs inline; a failure keeps the keys.
+    assert auth.cached_jwt_verify_keys() == first
+
+    monkeypatch.setattr(auth, "load_jwt_verify_keys", lambda: {"k2": "new"})
+    assert auth.cached_jwt_verify_keys() == {"k2": "new"}
+
+
+def test_rs256_unresolvable_keys_are_503(monkeypatch) -> None:
+    from holon_common import auth
+
+    _rs256_env(monkeypatch, {"k1": _rsa_pem_pair()})
+
+    def failing():
+        raise ConnectionError("vault down")
+
+    monkeypatch.setattr(auth, "load_jwt_verify_keys", failing)
+    with pytest.raises(HolonError) as exc:
+        decode_token("x.y.z", "unused")
+    assert exc.value.status_code == 503
+    assert exc.value.error_name == "JwtKeysUnavailable"
+
+
+def test_service_kid_cannot_sign_users_or_other_principals(monkeypatch) -> None:
+    identity_pair, service_pair = _rsa_pem_pair(), _rsa_pem_pair()
+    _rs256_env(monkeypatch, {"identity": identity_pair, "connectivity": service_pair})
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", json.dumps({"connectivity": ["connectivity-pipeline-runner"]}))
+    keys = {"identity": identity_pair[0], "connectivity": service_pair[0]}
+
+    runner = Principal(
+        urn="hl:acme:global:service-account:connectivity-pipeline-runner",
+        type="service_account",
+        tenant_id="acme",
+        display_name="Runner",
+    )
+    token = issue_token(runner, keys["connectivity"], kid="connectivity", secrets=keys)
+    assert decode_token(token, "unused").urn == runner.urn
+
+    admin = Principal(urn="hl:acme:global:user:admin", type="user", tenant_id="acme", display_name="Admin")
+    forged_user = issue_token(admin, keys["connectivity"], kid="connectivity", secrets=keys, allow_user=True)
+    other = Principal(urn="hl:acme:global:service-account:other", type="service_account", tenant_id="acme", display_name="O")
+    forged_sa = issue_token(other, keys["connectivity"], kid="connectivity", secrets=keys)
+    for forged in (forged_user, forged_sa):
+        with pytest.raises(HolonError) as exc:
+            decode_token(forged, "unused")
+        assert exc.value.status_code == 401
+        assert exc.value.error_name == "JwtKidNotAllowed"
+
+    user_token = issue_token(admin, keys["identity"], kid="identity", secrets=keys, allow_user=True)
+    assert decode_token(user_token, "unused").urn == admin.urn
+
+
+def test_service_kid_policy_accepts_comma_lists_and_rejects_non_objects(monkeypatch) -> None:
+    from holon_common.auth import jwt_service_kid_policy
+
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"a": "x, y", "b": null}')
+    assert jwt_service_kid_policy() == {"a": {"x", "y"}, "b": set()}
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", "[]")
+    with pytest.raises(ValueError):
+        jwt_service_kid_policy()

@@ -15,12 +15,20 @@ remains supported as the single active key with kid `default`.
 Services boot via `active_jwt()` and pass `kid`+`secrets` into `issue_token`
 so the active kid is stamped; `decode_token` looks up the header kid then
 verifies — 401 if kid missing/unknown.
+
+**Signing confinement (RS256).** Each non-Identity service holds only its
+own private key; `HOLON_JWT_SERVICE_KIDS` maps those kids to the
+principals they may sign for, and `decode_token` refuses a user token or
+any other principal signed with them.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
+import threading
 import time
 import uuid
 from typing import Any, Iterable, Mapping, Optional
@@ -30,6 +38,8 @@ from fastapi import Request, Response
 from pydantic import BaseModel, Field
 
 from .errors import HolonError
+
+logger = logging.getLogger("holon_common.auth")
 
 COOKIE_NAME = "holon_session"
 SESSION_COOKIE_TTL_SECONDS = 3600
@@ -248,6 +258,109 @@ def load_jwt_verify_keys() -> dict[str, str]:
     return secrets
 
 
+_VERIFY_KEY_ENV = ("HOLON_JWT_ALG", "HOLON_JWT_PUBLIC_KEYS", "HOLON_JWT_PUBLIC_KEY")
+_VERIFY_KEYS_RETRY_SECONDS = 30.0
+_verify_keys_lock = threading.Lock()
+_verify_keys_cache: dict[str, Any] = {"env": None, "keys": None, "loaded_at": 0.0, "refreshing": False}
+
+
+def _verify_keys_ttl() -> float:
+    return float(os.environ.get("HOLON_JWT_VERIFY_KEYS_TTL_SECONDS") or 300)
+
+
+def _store_verify_keys(env: tuple, keys: dict[str, str]) -> None:
+    with _verify_keys_lock:
+        _verify_keys_cache.update(env=env, keys=keys, loaded_at=time.monotonic(), refreshing=False)
+
+
+async def _refresh_verify_keys(env: tuple) -> None:
+    try:
+        keys = await asyncio.to_thread(load_jwt_verify_keys)
+    except Exception:
+        logger.exception("JWT verify key refresh failed; keeping the current keys")
+        with _verify_keys_lock:
+            # Retry soon rather than on every request.
+            _verify_keys_cache["loaded_at"] = time.monotonic() - _verify_keys_ttl() + _VERIFY_KEYS_RETRY_SECONDS
+            _verify_keys_cache["refreshing"] = False
+        return
+    _store_verify_keys(env, keys)
+
+
+def cached_jwt_verify_keys() -> dict[str, str]:
+    """`load_jwt_verify_keys()` resolved once, then refreshed in the background.
+
+    Public keys may be secret-store refs (Vault, AWS, k8s) whose lookup is
+    blocking network I/O: it must not run on every request. After the TTL
+    (`HOLON_JWT_VERIFY_KEYS_TTL_SECONDS`, default 300) the current keys keep
+    serving while a worker thread re-resolves them; a failed refresh keeps
+    them too.
+    """
+    env = tuple(os.environ.get(name) for name in _VERIFY_KEY_ENV)
+    with _verify_keys_lock:
+        keys = _verify_keys_cache["keys"] if _verify_keys_cache["env"] == env else None
+        stale = keys is not None and time.monotonic() - _verify_keys_cache["loaded_at"] >= _verify_keys_ttl()
+        start_refresh = stale and not _verify_keys_cache["refreshing"]
+        if start_refresh:
+            _verify_keys_cache["refreshing"] = True
+    if keys is None:
+        try:
+            keys = load_jwt_verify_keys()
+        except Exception as exc:  # noqa: BLE001 — secret stores raise httpx/boto/KeyError alike
+            raise HolonError.unavailable("JwtKeysUnavailable", "jwt verification keys unavailable") from exc
+        _store_verify_keys(env, keys)
+        return keys
+    if start_refresh:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(_refresh_verify_keys(env))
+        else:
+            asyncio.run(_refresh_verify_keys(env))
+            with _verify_keys_lock:
+                keys = _verify_keys_cache["keys"]
+    return keys
+
+
+def reset_jwt_verify_key_cache() -> None:
+    """Test helper."""
+    with _verify_keys_lock:
+        _verify_keys_cache.update(env=None, keys=None, loaded_at=0.0, refreshing=False)
+
+
+def jwt_service_kid_policy() -> dict[str, set[str]]:
+    """`HOLON_JWT_SERVICE_KIDS`: JSON `{"kid": ["urn or local name", ...]}`.
+
+    Kids listed here belong to non-Identity services. A token signed with
+    one of them is accepted only for a non-user principal on that kid's
+    list, so a service key cannot mint users or other identities. Kids not
+    listed are Identity's.
+    """
+    raw = (os.environ.get("HOLON_JWT_SERVICE_KIDS") or "").strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("HOLON_JWT_SERVICE_KIDS must be a JSON object of kid -> list of principals")
+    policy: dict[str, set[str]] = {}
+    for kid, principals in parsed.items():
+        if isinstance(principals, str):
+            principals = principals.split(",")
+        policy[str(kid)] = {str(p).strip() for p in principals or [] if str(p).strip()}
+    return policy
+
+
+def _enforce_service_kid_policy(kid: str, payload: Mapping[str, Any]) -> None:
+    policy = jwt_service_kid_policy()
+    if kid not in policy:
+        return
+    if payload.get("type") == "user":
+        raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign user tokens", kid=kid)
+    if not _principal_mint_allowed(str(payload.get("sub") or ""), policy[kid]):
+        raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign for this principal", kid=kid)
+
+
 def active_jwt() -> tuple[str, str, dict[str, str]]:
     """Returns `(active_sign_key, active_kid, sign_keys_map)` for service boot.
 
@@ -351,12 +464,13 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
     alg = jwt_algorithm()
     try:
         if alg == "RS256":
-            verify_map = load_jwt_verify_keys()
+            verify_map = cached_jwt_verify_keys()
         elif secrets:
             verify_map = secrets
         else:
             verify_map = None
 
+        kid = None
         if verify_map is not None:
             header = jwt.get_unverified_header(token)
             kid = header.get("kid") or "default"
@@ -366,6 +480,8 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
         else:
             verify_key = secret
         payload = jwt.decode(token, verify_key, algorithms=[alg])
+        if kid is not None:
+            _enforce_service_kid_policy(kid, payload)
     except HolonError:
         raise
     except jwt.PyJWTError as exc:
