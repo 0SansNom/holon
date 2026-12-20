@@ -112,9 +112,12 @@ def _load_session() -> Optional[dict]:
 
 
 def _save_session(session: dict) -> None:
-    SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SESSION_PATH.write_text(json.dumps(session))
-    SESSION_PATH.chmod(0o600)
+    SESSION_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Created 0600 so the token is never readable by others, even briefly.
+    fd = os.open(SESSION_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(json.dumps(session))
 
 
 def _require_token() -> str:

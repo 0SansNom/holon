@@ -12,11 +12,14 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   images:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         service: [identity, connectivity, knowledge, experience, automation, intelligence]
@@ -46,6 +49,7 @@ jobs:
             type=sha,prefix=
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -58,13 +62,14 @@ jobs:
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: ghcr.io/${{ github.repository }}/${{ matrix.service }}:${{ github.ref_name }}
+          image: ghcr.io/${{ github.repository }}/${{ matrix.service }}@${{ steps.build.outputs.digest }}
           format: spdx-json
           artifact-name: sbom-${{ matrix.service }}.spdx.json
 
   chart:
     runs-on: ubuntu-latest
     needs: images
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
