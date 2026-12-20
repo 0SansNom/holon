@@ -51,6 +51,8 @@ async def create_session(
     system_prompt: Optional[str] = None,
 ) -> dict:
     max_chain_depth = min(max(1, max_chain_depth), 10)
+    if causation_depth < 0:
+        raise ValueError("causation_depth must not be negative")
     if chain_trigger and causation_depth > max_chain_depth:
         raise ValueError(
             f"refusing to start a chained agent session at causation_depth={causation_depth} "
@@ -150,6 +152,7 @@ async def _list_tools(
     knowledge_url: str,
     headers: dict,
     *,
+    tenant_id: str,
     allowed_tool_names: Optional[list[str]] = None,
 ) -> tuple[list[dict], dict[str, dict]]:
     """Compile allowed ontology actions and active tool plugins for an agent session."""
@@ -174,7 +177,7 @@ async def _list_tools(
             }
         )
 
-    for registration in await tool_plugin_registry.list_active_tool_plugins(pool):
+    for registration in await tool_plugin_registry.list_active_tool_plugins(pool, tenant_id):
         manifest = registration["manifest"]
         tool_name = manifest["tool_name"]
         by_tool_name[tool_name] = {"kind": "agent_tool_plugin", "manifest": manifest}
@@ -190,10 +193,23 @@ async def _list_tools(
     return tools, by_tool_name
 
 
-async def list_tools(pool: asyncpg.Pool, http: httpx.AsyncClient, knowledge_url: str, headers: dict) -> list[dict]:
+async def list_tools(
+    pool: asyncpg.Pool, http: httpx.AsyncClient, knowledge_url: str, headers: dict, *, tenant_id: str
+) -> list[dict]:
     """Return list of available agent tools and plugins."""
-    tools, _ = await _list_tools(pool, http, knowledge_url, headers)
+    tools, _ = await _list_tools(pool, http, knowledge_url, headers, tenant_id=tenant_id)
     return tools
+
+
+def _integer_instance_id(raw: Any) -> Optional[int]:
+    """The model supplies instance_id; anything but an integer could rewrite the action URL path."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
 
 
 async def _invoke_tool(http: httpx.AsyncClient, knowledge_url: str, headers: dict, entry: dict, tool_input: dict) -> dict:
@@ -210,7 +226,9 @@ async def _invoke_tool(http: httpx.AsyncClient, knowledge_url: str, headers: dic
     action = entry
     target_object_type = action["target_object_type"]
     local_name = action["name"].split(".", 1)[1]
-    instance_id = tool_input["instance_id"]
+    instance_id = _integer_instance_id(tool_input.get("instance_id"))
+    if instance_id is None:
+        return {"status_code": 400, "body": {"error": "instance_id must be an integer"}}
     response = await http.post(
         ontology_url(knowledge_url, f"/objects/{target_object_type}/{instance_id}/actions/{local_name}"),
         headers=headers,
@@ -262,14 +280,27 @@ async def _finish_session(pool: asyncpg.Pool, session: dict, status: str, consum
 
 
 async def run_turn(
-    pool: asyncpg.Pool, *, session_urn: str, user_message: str, knowledge_url: str, authorization: str, llm: LLMClient
+    pool: asyncpg.Pool,
+    *,
+    session_urn: str,
+    user_message: str,
+    knowledge_url: str,
+    authorization: str,
+    llm: LLMClient,
+    usage: Optional[dict] = None,
 ) -> dict:
     """Run one user message to completion (possibly several LLM/tool loops).
 
     Interactive sessions stay ``running`` so Agent App can send further
     turns with the same transcript. Chain-trigger sessions still close
     after one turn (automation listens for ``session_completed``).
+
+    ``usage["tokens"]`` is kept at the tokens this turn spent so far, so the
+    caller can charge them even when the turn is aborted or fails.
     """
+    if usage is None:
+        usage = {}
+    usage["tokens"] = 0
     session = await get_session(pool, session_urn)
     if session is None:
         raise ValueError(f"no agent_session found for {session_urn!r}")
@@ -292,7 +323,8 @@ async def run_turn(
     final_text = ""
     async with httpx.AsyncClient(timeout=15.0) as http:
         tools, by_tool_name = await _list_tools(
-            pool, http, knowledge_url, headers, allowed_tool_names=session.get("allowed_tools")
+            pool, http, knowledge_url, headers,
+            tenant_id=session["tenant_id"], allowed_tool_names=session.get("allowed_tools"),
         )
 
         while True:
@@ -302,7 +334,9 @@ async def run_turn(
 
             response = await llm.complete(system=system_prompt, messages=messages, max_tokens=1024, tools=tools)
             consumed["iterations"] += 1
-            consumed["tokens"] += response.input_tokens + response.output_tokens
+            spent = response.input_tokens + response.output_tokens
+            consumed["tokens"] += spent
+            usage["tokens"] += spent
             if consumed["tokens"] > budget["max_tokens"]:
                 await _finish_session(pool, session, "aborted", consumed)
                 raise ValueError(f"session {session_urn} exceeded max_tokens ({budget['max_tokens']})")

@@ -47,7 +47,6 @@ MODEL_BUCKET = "holon-warehouse"
 
 INDEXER_URN = build_urn(TENANT_ID, "global", "service-account", "intelligence-indexer")
 AGENT_URN = build_urn(TENANT_ID, "global", "agent", "ingest-bot")
-JDOE_URN = build_urn(TENANT_ID, "global", "user", "jdoe")
 WORKSPACE_URN = build_urn(TENANT_ID, "global", "workspace", WORKSPACE_ID)
 
 pool = None
@@ -90,11 +89,8 @@ def intelligence_flag_enabled() -> bool:
 
 
 def allow_tool_plugin_register() -> bool:
+    """Off unless explicitly enabled; production posture refuses the flag at boot."""
     raw = (os.environ.get("HOLON_ALLOW_TOOL_PLUGIN_REGISTER") or "").strip().lower()
-    if is_production():
-        return raw in {"1", "true", "yes"}
-    if raw == "":
-        return True
     return raw in {"1", "true", "yes"}
 
 
@@ -124,6 +120,10 @@ async def record_response_tokens(principal: Principal, body: dict) -> None:
     await spend_limits.record_tokens(pool, tenant_id=principal.tenant_id, tokens=total)
 
 
+async def record_turn_tokens(principal: Principal, tokens: int) -> None:
+    await spend_limits.record_tokens(pool, tenant_id=principal.tenant_id, tokens=int(tokens or 0))
+
+
 def indexer_token() -> str:
     principal = Principal(
         urn=INDEXER_URN,
@@ -136,23 +136,28 @@ def indexer_token() -> str:
     )
 
 
-def security_probe_tokens() -> tuple[str, str]:
+EVAL_PROBES_ENV = "HOLON_INTELLIGENCE_EVAL_PROBES"
+
+
+def eval_probes_enabled(principal: Principal) -> bool:
+    """The security and action-path suites invoke real Actions on fixture objects
+    (Customer/1, a pending Order). They run only on an opted-in, non-production
+    instance and only for callers of the process tenant those fixtures live in."""
+    raw = (os.environ.get(EVAL_PROBES_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes"} and not is_production() and principal.tenant_id == TENANT_ID
+
+
+def security_probe_agent_token(caller: Principal) -> str:
+    """Agent JWT acting for the caller; Intelligence never mints user tokens."""
     agent = Principal(
         urn=AGENT_URN,
         type="agent",
         tenant_id=TENANT_ID,
         display_name="Ingest Bot",
-        on_behalf_of=JDOE_URN,
+        on_behalf_of=caller.urn,
         country="FR",
     )
-    agent_token = issue_token(agent, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS)
-    if is_production():
-        return agent_token, agent_token
-    editor = Principal(urn=JDOE_URN, type="user", tenant_id=TENANT_ID, display_name="Jane Doe", country="FR")
-    return (
-        agent_token,
-        issue_token(editor, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS, allow_user=True),
-    )
+    return issue_token(agent, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS)
 
 
 def require_own_session(session: dict | None, principal: Principal) -> dict:

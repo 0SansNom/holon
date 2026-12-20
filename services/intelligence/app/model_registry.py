@@ -36,14 +36,8 @@ class ModelNotActive(ModelRegistryError):
 
 
 def joblib_models_allowed() -> bool:
-    """Return whether joblib model deserialization is allowed."""
-    from holon_common.security_posture import is_production
-
+    """joblib/pickle load runs arbitrary code: off unless explicitly enabled, in every environment."""
     raw = (os.environ.get("HOLON_ALLOW_JOBLIB_MODELS") or "").strip().lower()
-    if is_production():
-        return raw in {"1", "true", "yes"}
-    if raw == "":
-        return True
     return raw in {"1", "true", "yes"}
 
 
