@@ -18,6 +18,7 @@ Expected usage in a service:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import asyncpg
@@ -76,33 +77,57 @@ async def relay_forever(
     """
     while True:
         try:
-            async with pool.acquire() as conn:
+            async with pool.acquire() as conn, conn.transaction():
                 rows = await conn.fetch(
                     "SELECT id, envelope FROM event_outbox WHERE published_at IS NULL "
-                    "ORDER BY id ASC LIMIT 50"
+                    "ORDER BY id ASC LIMIT 50 FOR UPDATE SKIP LOCKED"
                 )
                 for row in rows:
-                    envelope = EventEnvelope.model_validate_json(row["envelope"])
+                    envelope: Optional[EventEnvelope] = None
                     try:
+                        envelope = EventEnvelope.model_validate_json(row["envelope"])
                         registry.validate(envelope.event_type, envelope.schema_version, envelope.payload)
-                    except (registry.UnknownEventTypeError, registry.UnknownSchemaVersionError, ValidationError) as exc:
-                        logger.exception("poison outbox row %s failed registry validation, skipping", row["id"])
+                    except (registry.UnknownEventTypeError, registry.UnknownSchemaVersionError, ValidationError, ValueError) as exc:
+                        logger.exception("poison outbox row %s failed envelope/registry validation, skipping", row["id"])
+                        quarantined = True
                         if dlq_producer is not None:
+                            if envelope is not None:
+                                orig_topic = envelope.topic()
+                                orig_event_type = envelope.event_type
+                                tenant_id = envelope.tenant_id
+                                raw_payload = envelope.payload
+                            else:
+                                raw = row["envelope"]
+                                try:
+                                    parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+                                except (ValueError, TypeError):
+                                    parsed = None
+                                if isinstance(parsed, dict):
+                                    orig_event_type = str(parsed.get("event_type") or "unknown")
+                                    tenant_id = str(parsed.get("tenant_id") or "unknown")
+                                    raw_payload = parsed
+                                else:
+                                    orig_event_type = "unknown"
+                                    tenant_id = "unknown"
+                                    raw_payload = {"_unparseable": str(raw)}
+                                orig_topic = "unknown"
                             try:
                                 await dlq_producer.publish(
                                     make_dlq_envelope(
-                                        original_topic=envelope.topic(),
-                                        original_event_type=envelope.event_type,
-                                        tenant_id=envelope.tenant_id,
+                                        original_topic=orig_topic,
+                                        original_event_type=orig_event_type,
+                                        tenant_id=tenant_id,
                                         error=str(exc),
-                                        raw_payload=envelope.payload,
+                                        raw_payload=raw_payload,
                                     )
                                 )
                             except Exception:
+                                quarantined = False
                                 logger.exception("failed to publish quarantined outbox row %s to DLQ", row["id"])
-                        await conn.execute(
-                            "UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"]
-                        )
+                        if quarantined:
+                            await conn.execute(
+                                "UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"]
+                            )
                         continue
                     await producer.publish(envelope)  # broker/network errors propagate — see docstring
                     await conn.execute(

@@ -173,7 +173,6 @@ class EventConsumer:
             *self._topics,
             bootstrap_servers=self._bootstrap_servers,
             group_id=self._group_id,
-            value_deserializer=lambda v: json.loads(v.decode("utf-8")),
             auto_offset_reset=self._auto_offset_reset,
             enable_auto_commit=False,
         )
@@ -187,12 +186,15 @@ class EventConsumer:
         if self._consumer is None:
             raise RuntimeError("EventConsumer.start() must be called before iterating")
         async for msg in self._consumer:
+            raw_value: Any = msg.value
             try:
-                envelope = EventEnvelope.model_validate(msg.value)
+                if isinstance(msg.value, (bytes, bytearray)):
+                    raw_value = json.loads(msg.value.decode("utf-8"))
+                envelope = EventEnvelope.model_validate(raw_value)
                 registry.validate(envelope.event_type, envelope.schema_version, envelope.payload)
             except Exception as exc:  # noqa: BLE001 — a poison message must not kill the consumer loop
                 logger.exception("skipping message: failed envelope/registry validation")
-                if await self._quarantine(msg.value, exc):
+                if await self._quarantine(raw_value, exc):
                     await self.commit()
                 continue
             set_correlation_id(envelope.correlation_id)
