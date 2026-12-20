@@ -23,6 +23,7 @@ from holon_common.correlation import instrument_correlation
 from holon_common.readiness import check_kafka_bootstrap, check_opa, check_postgres, check_spicedb, report_ready
 from holon_common.service_runtime import (
     boot_postgres,
+    flush_durable_audit,
     reset_durable_audit,
     start_principal_status,
     stop_principal_status,
@@ -119,6 +120,7 @@ async def lifespan(app: FastAPI):
 
     yield
     await stop_principal_status(status_handle)
+    await flush_durable_audit()
     await app.state.pool.close()
     await app.state.client.aclose()
 

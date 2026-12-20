@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 import asyncpg
 from pydantic import ValidationError
@@ -54,6 +55,86 @@ async def enqueue(conn: asyncpg.Connection, envelope: EventEnvelope) -> None:
     )
 
 
+_BATCH_SIZE = 50
+_PURGE_INTERVAL_SECONDS = 600.0
+_PURGE_BATCH = 1000
+
+
+def _retention_hours() -> float:
+    return float(os.environ.get("HOLON_OUTBOX_RETENTION_HOURS") or 168)
+
+
+async def _quarantine(row, envelope: EventEnvelope, exc: Exception, dlq_producer: Optional[EventProducer]) -> None:
+    logger.exception("poison outbox row %s failed registry validation, skipping", row["id"])
+    if dlq_producer is None:
+        return
+    try:
+        await dlq_producer.publish(
+            make_dlq_envelope(
+                original_topic=envelope.topic(),
+                original_event_type=envelope.event_type,
+                tenant_id=envelope.tenant_id,
+                error=str(exc),
+                raw_payload=envelope.payload,
+            )
+        )
+    except Exception:
+        logger.exception("failed to publish quarantined outbox row %s to DLQ", row["id"])
+
+
+async def relay_batch(
+    conn: asyncpg.Connection,
+    producer: EventProducer,
+    *,
+    dlq_producer: Optional[EventProducer] = None,
+    batch_size: int = _BATCH_SIZE,
+) -> int:
+    """Publishes up to `batch_size` unpublished rows and returns how many it
+    claimed. Rows are locked with SKIP LOCKED so replicas relay disjoint
+    batches. A send failure keeps the rows already sent marked, then raises.
+    """
+    failure: Optional[BaseException] = None
+    async with conn.transaction():
+        rows = await conn.fetch(
+            "SELECT id, envelope FROM event_outbox WHERE published_at IS NULL "
+            "ORDER BY id ASC LIMIT $1 FOR UPDATE SKIP LOCKED",
+            batch_size,
+        )
+        for row in rows:
+            envelope = EventEnvelope.model_validate_json(row["envelope"])
+            try:
+                registry.validate(envelope.event_type, envelope.schema_version, envelope.payload)
+            except (registry.UnknownEventTypeError, registry.UnknownSchemaVersionError, ValidationError) as exc:
+                await _quarantine(row, envelope, exc, dlq_producer)
+            else:
+                try:
+                    await producer.publish(envelope)
+                except Exception as exc:  # broker/network: transient, see relay_forever
+                    failure = exc
+                    break
+            await conn.execute("UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"])
+    if failure is not None:
+        raise failure
+    return len(rows)
+
+
+async def purge_published(conn: asyncpg.Connection, *, retention_hours: float, batch: int = _PURGE_BATCH) -> int:
+    """Deletes published rows older than the retention, in bounded batches."""
+    total = 0
+    while True:
+        status = await conn.execute(
+            "DELETE FROM event_outbox WHERE id IN ("
+            "SELECT id FROM event_outbox WHERE published_at < now() - make_interval(secs => $1) "
+            "ORDER BY published_at LIMIT $2)",
+            retention_hours * 3600.0,
+            batch,
+        )
+        deleted = int(status.rsplit(" ", 1)[-1])
+        total += deleted
+        if deleted < batch:
+            return total
+
+
 async def relay_forever(
     pool: asyncpg.Pool,
     producer: EventProducer,
@@ -69,45 +150,26 @@ async def relay_forever(
     quarantined onto the real Dead Letter Queue instead of only a
     log line). A broker/network error from `producer.publish`'s actual
     send is a *different* failure class — transient, not deterministic —
-    and must propagate to the outer retry loop instead.
-    so much as hiccups, which this host has done more than once this
-    session. Validated explicitly here, before the send, specifically so
-    the two failure classes can be told apart.
+    and must propagate to the outer retry loop instead. Validated
+    explicitly here, before the send, so the two failure classes can be
+    told apart.
+
+    A full batch is followed by the next one at once. Published rows older
+    than `HOLON_OUTBOX_RETENTION_HOURS` (default 168) are purged every
+    ten minutes.
     """
+    loop = asyncio.get_running_loop()
+    next_purge = loop.time()
     while True:
+        claimed = 0
         try:
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT id, envelope FROM event_outbox WHERE published_at IS NULL "
-                    "ORDER BY id ASC LIMIT 50"
-                )
-                for row in rows:
-                    envelope = EventEnvelope.model_validate_json(row["envelope"])
-                    try:
-                        registry.validate(envelope.event_type, envelope.schema_version, envelope.payload)
-                    except (registry.UnknownEventTypeError, registry.UnknownSchemaVersionError, ValidationError) as exc:
-                        logger.exception("poison outbox row %s failed registry validation, skipping", row["id"])
-                        if dlq_producer is not None:
-                            try:
-                                await dlq_producer.publish(
-                                    make_dlq_envelope(
-                                        original_topic=envelope.topic(),
-                                        original_event_type=envelope.event_type,
-                                        tenant_id=envelope.tenant_id,
-                                        error=str(exc),
-                                        raw_payload=envelope.payload,
-                                    )
-                                )
-                            except Exception:
-                                logger.exception("failed to publish quarantined outbox row %s to DLQ", row["id"])
-                        await conn.execute(
-                            "UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"]
-                        )
-                        continue
-                    await producer.publish(envelope)  # broker/network errors propagate — see docstring
-                    await conn.execute(
-                        "UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"]
-                    )
+                claimed = await relay_batch(conn, producer, dlq_producer=dlq_producer)
+                if loop.time() >= next_purge:
+                    next_purge = loop.time() + _PURGE_INTERVAL_SECONDS
+                    await purge_published(conn, retention_hours=_retention_hours())
         except Exception:  # noqa: BLE001 — the relay must never die silently
             logger.exception("outbox relay error, retrying in %ss", poll_interval)
-        await asyncio.sleep(poll_interval)
+            claimed = 0
+        if claimed < _BATCH_SIZE:
+            await asyncio.sleep(poll_interval)
