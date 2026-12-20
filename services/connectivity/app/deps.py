@@ -39,6 +39,8 @@ OPA_URL = os.environ["HOLON_OPA_URL"]
 pool = None
 authz = None
 kafka_stream_tasks: dict = {}
+# Set while this replica holds the scheduler lock; only the leader consumes streams.
+stream_leader = False
 
 ICEBERG_CONFIG = iceberg_catalog_config_from_env()
 

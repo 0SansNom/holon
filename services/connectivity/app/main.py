@@ -39,7 +39,7 @@ from holon_common.service_runtime import (
     wire_authz,
 )
 
-from . import deps, kafka_stream_registry
+from . import deps
 from .authz_seed import ensure_authz_seeded
 from .deps import (
     DB_URL,
@@ -51,7 +51,7 @@ from .deps import (
     SPICEDB_PRESHARED_KEY,
     SPICEDB_URL,
 )
-from .ingest import _is_quiesced, _spawn_kafka_stream_task, run_scheduler_forever
+from .ingest import _is_quiesced, run_scheduler_forever
 from .routers import router as api_router
 
 configure_json_logging(SERVICE_NAME)
@@ -81,10 +81,8 @@ async def lifespan(app: FastAPI):
     outbox_handle = await start_outbox_relay(app.state.pool, kafka_bootstrap=KAFKA_BOOTSTRAP)
     app.state.producer = outbox_handle.producer
 
+    # Stream consumers start on the scheduler leader (see ingest_scheduler).
     deps.kafka_stream_tasks = {}
-    for source in await kafka_stream_registry.list_all_active(app.state.pool):
-        _spawn_kafka_stream_task(source)
-
     scheduler_task = asyncio.create_task(run_scheduler_forever(app.state.pool))
 
     status_handle = await start_principal_status(

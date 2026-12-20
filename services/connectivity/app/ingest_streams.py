@@ -7,7 +7,7 @@ import logging
 
 from holon_common import EventActor, HolonError, Principal, build_urn
 
-from . import deps, stream_connector
+from . import deps, kafka_stream_registry, stream_connector
 from .ingest_sync import _finalize_sync
 from .deps import ICEBERG_CONFIG, KAFKA_BOOTSTRAP, STREAM_INGEST_URN, WORKFLOW_ENGINE_URN
 
@@ -18,7 +18,13 @@ def _kafka_stream_task_key(tenant_id: str, name: str) -> tuple[str, str]:
     return (tenant_id, name)
 
 def _spawn_kafka_stream_task(source: dict) -> None:
-    """Start or restart a Kafka stream consumer task."""
+    """Start or restart a Kafka stream consumer task, on the scheduler leader only.
+
+    Each consumer snapshots every key it has seen, so two replicas splitting the
+    partitions would overwrite each other's table with partial views.
+    """
+    if not deps.stream_leader:
+        return
     key = _kafka_stream_task_key(source["tenant_id"], source["name"])
     existing = deps.kafka_stream_tasks.get(key)
     if existing is not None and not existing.done():
@@ -43,6 +49,25 @@ def _cancel_kafka_stream_task(tenant_id: str, name: str) -> None:
     task = deps.kafka_stream_tasks.pop(key, None)
     if task is not None and not task.done():
         task.cancel()
+
+async def reconcile_kafka_streams(pool) -> None:
+    """Leader: run exactly the active streams, restarting any whose task ended."""
+    active = {
+        _kafka_stream_task_key(source["tenant_id"], source["name"]): source
+        for source in await kafka_stream_registry.list_all_active(pool)
+    }
+    for key, task in list(deps.kafka_stream_tasks.items()):
+        if key not in active or task.done():
+            _cancel_kafka_stream_task(*key)
+    for key, source in active.items():
+        if key not in deps.kafka_stream_tasks:
+            _spawn_kafka_stream_task(source)
+
+
+def stop_kafka_stream_tasks() -> None:
+    for key in list(deps.kafka_stream_tasks):
+        _cancel_kafka_stream_task(*key)
+
 
 def _kafka_stream_not_found(name: str) -> HolonError:
     return HolonError.not_found("KafkaStreamNotFound", f"no Kafka stream registered as {name!r}", name=name)
