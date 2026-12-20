@@ -41,18 +41,38 @@ _AUDITS: list[dict] = []
 _ACTOR = EventActor(type="service_account", urn="hl:acme:global:service-account:test", on_behalf_of=None)
 
 
+class _LockConn:
+    def __init__(self, pool: "_FailurePool") -> None:
+        self._pool = pool
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    async def fetchval(self, sql: str, *args):
+        self._pool.lock_calls.append((sql, args))
+        return "pg_try_advisory_lock" not in sql or self._pool.lock_free
+
+
 class _FailurePool:
-    def __init__(self) -> None:
+    def __init__(self, lock_free: bool = True) -> None:
         self.failures: list[tuple] = []
+        self.lock_free = lock_free
+        self.lock_calls: list[tuple] = []
+
+    def acquire(self) -> _LockConn:
+        return _LockConn(self)
 
     async def execute(self, sql: str, *args):
         assert "INSERT INTO sync_failure" in sql
         self.failures.append(args)
 
 
-def _source(monkeypatch, fetch) -> list:
+def _source(monkeypatch, fetch, pool=None) -> list:
     writes: list = []
-    monkeypatch.setattr(ingest_sync.deps, "pool", _FailurePool())
+    monkeypatch.setattr(ingest_sync.deps, "pool", pool or _FailurePool())
     monkeypatch.setattr(ingest_sync, "emit_audit", lambda **kwargs: _AUDITS.append(kwargs))
 
     async def no_plugin(pool, dataset_name, tenant_id):
@@ -138,3 +158,34 @@ def test_an_unknown_dataset_is_not_recorded(monkeypatch) -> None:
         asyncio.run(ingest_sync._run_sync_for_dataset("typo", actor=_ACTOR, tenant_id="acme"))
 
     assert ingest_sync.deps.pool.failures == []
+
+
+def test_a_second_sync_of_the_same_dataset_is_refused(monkeypatch) -> None:
+    fetched: list = []
+
+    async def fetch(pool, tenant_id, dataset_name):
+        fetched.append(dataset_name)
+        return [], None
+
+    pool = _FailurePool(lock_free=False)
+    writes = _source(monkeypatch, fetch, pool)
+
+    with pytest.raises(HolonError) as caught:
+        asyncio.run(ingest_sync._run_sync_for_dataset("orders", actor=_ACTOR, tenant_id="acme"))
+
+    assert caught.value.error_name == "SyncInProgress"
+    assert fetched == [] and writes == [] and pool.failures == []
+    assert pool.lock_calls == [(ingest_sync._DATASET_LOCK_SQL, ("connectivity-sync/acme/orders",))]
+
+
+def test_the_sync_lock_is_released_after_a_failure(monkeypatch) -> None:
+    async def fetch(pool, tenant_id, dataset_name):
+        raise ingest_sync.source_registry_base.SourceFetchError("boom")
+
+    pool = _FailurePool()
+    _source(monkeypatch, fetch, pool)
+
+    with pytest.raises(HolonError):
+        asyncio.run(ingest_sync._run_sync_for_dataset("orders", actor=_ACTOR, tenant_id="acme"))
+
+    assert [sql for sql, _ in pool.lock_calls] == [ingest_sync._DATASET_LOCK_SQL, ingest_sync._DATASET_UNLOCK_SQL]

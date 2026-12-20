@@ -178,6 +178,21 @@ def _sync_source(monkeypatch, fetch) -> None:
     async def finalize(**kwargs):
         return kwargs["result"]
 
+    class _Conn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+        async def fetchval(self, sql: str, *args):
+            return True
+
+        async def execute(self, sql: str, *args):
+            return None
+
+    monkeypatch.setattr(ingest_sync.deps, "pool", types.SimpleNamespace(acquire=_Conn, execute=_Conn().execute))
+
     monkeypatch.setattr(ingest_sync.plugin_registry, "load_active_plugin_for_dataset", no_plugin)
     monkeypatch.setattr(ingest_sync.source_kinds, "resolve_registered_source", resolve)
     monkeypatch.setattr(ingest_sync, "_finalize_sync", finalize)

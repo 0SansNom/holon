@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import uuid
@@ -240,6 +241,31 @@ async def _record_sync_failure(
         extra={"connector_urn": connector_urn, "error_name": error_name, "timed_out": timed_out},
     )
 
+_DATASET_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
+_DATASET_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
+
+
+@contextlib.asynccontextmanager
+async def _dataset_sync_lock(tenant_id: str, dataset_name: str):
+    """One sync per (tenant, dataset) across replicas: two appends from the same cursor duplicate rows."""
+    key = f"connectivity-sync/{tenant_id}/{dataset_name}"
+    async with deps.pool.acquire() as conn:
+        if not await conn.fetchval(_DATASET_LOCK_SQL, key):
+            raise HolonError.conflict(
+                "SyncInProgress",
+                f"a sync of {dataset_name!r} is already running — try again when it finishes",
+                dataset_name=dataset_name,
+            )
+        try:
+            yield
+        finally:
+            try:
+                await conn.fetchval(_DATASET_UNLOCK_SQL, key)
+            except Exception:
+                # The lock is session-level: it goes away with the connection.
+                logger.warning("could not release the sync lock of %r", dataset_name, exc_info=True)
+
+
 async def _run_sync_for_dataset(
     dataset_name: str,
     *,
@@ -249,6 +275,20 @@ async def _run_sync_for_dataset(
     fetch_timeout: Optional[float] = None,
 ) -> SyncResult:
     """Execute sync pipeline: fetch data from source, write Iceberg snapshot, and finalize."""
+    async with _dataset_sync_lock(tenant_id, dataset_name):
+        return await _sync_dataset(
+            dataset_name, actor=actor, tenant_id=tenant_id, workspace_id=workspace_id, fetch_timeout=fetch_timeout
+        )
+
+
+async def _sync_dataset(
+    dataset_name: str,
+    *,
+    actor: EventActor,
+    tenant_id: str,
+    workspace_id: str,
+    fetch_timeout: Optional[float],
+) -> SyncResult:
     write_mode: Literal["overwrite", "append"] = "overwrite"
     kind_name: Optional[str] = None
     plugin = await plugin_registry.load_active_plugin_for_dataset(deps.pool, dataset_name, tenant_id)
