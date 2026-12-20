@@ -127,6 +127,25 @@ def snowflake_account_from_host(host: str) -> str:
     return normalized[: -len(_SNOWFLAKE_HOST_SUFFIX)]
 
 
+class _NamedTLSContext(ssl.SSLContext):
+    """Verifies the certificate (and sends SNI) for `tls_name`, whatever address was dialed."""
+
+    tls_name: str
+
+    def wrap_bio(self, incoming, outgoing, server_side=False, server_hostname=None, session=None):
+        return super().wrap_bio(
+            incoming, outgoing, server_side=server_side, server_hostname=self.tls_name, session=session
+        )
+
+
+def tls_context(server_name: str) -> ssl.SSLContext:
+    """Default-trust, hostname-checked context bound to the configured host name."""
+    context = _NamedTLSContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
+    context.tls_name = server_name
+    return context
+
+
 def cursor_placeholder(dialect: str, index: int = 1) -> str:
     """Bound-parameter marker for a single incremental-cursor compare."""
     d = wire_dialect(dialect)
@@ -149,24 +168,27 @@ async def fetch_dicts(
     args: list[Any],
     warehouse: Optional[str] = None,
     use_tls: bool = False,
+    server_name: Optional[str] = None,
 ) -> list[dict]:
-    """Connect, run one read query, return rows as plain dicts."""
+    """Connect, run one read query, return rows as plain dicts.
+
+    `host` is the address dialed; `server_name` (default `host`) is the
+    configured name used for TLS verification and the Snowflake account.
+    """
     d = wire_dialect(dialect)
+    name = server_name or host
+    tls = tls_context(name) if use_tls else None
     if d == "postgres":
-        return await _fetch_postgres(
-            host, port, database, username, password, sql, args, use_tls=use_tls
-        )
+        return await _fetch_postgres(host, port, database, username, password, sql, args, tls=tls)
     if d == "mysql":
-        return await _fetch_mysql(
-            host, port, database, username, password, sql, args, use_tls=use_tls
-        )
+        return await _fetch_mysql(host, port, database, username, password, sql, args, tls=tls)
     if d == "mssql":
         return await _fetch_mssql(
             host, port, database, username, password, sql, args, use_tls=use_tls
         )
     return await asyncio.to_thread(
         _fetch_snowflake_sync,
-        host=host,
+        host=name,
         database=database,
         username=username,
         password=password,
@@ -189,6 +211,7 @@ async def stream_dicts(
     batch_size: int,
     warehouse: Optional[str] = None,
     use_tls: bool = False,
+    server_name: Optional[str] = None,
 ) -> AsyncIterator[list[dict]]:
     """Run one read query and yield its rows in batches of at most `batch_size`.
 
@@ -197,24 +220,26 @@ async def stream_dicts(
     feature is on, so it uses DECLARE / FETCH instead.
     """
     d = wire_dialect(dialect)
+    name = server_name or host
+    tls = tls_context(name) if use_tls else None
     if normalize_dialect(dialect) == "cockroachdb":
-        stream = _stream_cockroach(host, port, database, username, password, sql, args, batch_size, use_tls)
+        stream = _stream_cockroach(host, port, database, username, password, sql, args, batch_size, tls)
     elif d == "postgres":
-        stream = _stream_postgres(host, port, database, username, password, sql, args, batch_size, use_tls)
+        stream = _stream_postgres(host, port, database, username, password, sql, args, batch_size, tls)
     elif d == "mysql":
-        stream = _stream_mysql(host, port, database, username, password, sql, args, batch_size, use_tls)
+        stream = _stream_mysql(host, port, database, username, password, sql, args, batch_size, tls)
     elif d == "mssql":
         stream = _stream_mssql(host, port, database, username, password, sql, args, batch_size, use_tls)
     else:
         stream = _stream_snowflake(
-            host=host, database=database, username=username, password=password,
+            host=name, database=database, username=username, password=password,
             warehouse=warehouse, sql=sql, args=args, batch_size=batch_size,
         )
     async for batch in stream:
         yield batch
 
 
-async def _connect_postgres(host, port, database, username, password, use_tls):
+async def _connect_postgres(host, port, database, username, password, tls):
     return await asyncpg.connect(
         host=host,
         port=port,
@@ -222,8 +247,8 @@ async def _connect_postgres(host, port, database, username, password, use_tls):
         user=username,
         password=password,
         timeout=15.0,
-        # True uses the default trust store. No private CA in this connector.
-        ssl=True if use_tls else None,
+        # Default trust store, no private CA in this connector.
+        ssl=tls,
     )
 
 
@@ -235,9 +260,9 @@ async def _fetch_postgres(
     password: Optional[str],
     sql: str,
     args: list[Any],
-    use_tls: bool = False,
+    tls: Optional[ssl.SSLContext] = None,
 ) -> list[dict]:
-    conn = await _connect_postgres(host, port, database, username, password, use_tls)
+    conn = await _connect_postgres(host, port, database, username, password, tls)
     try:
         records = await conn.fetch(sql, *args)
         return [dict(record) for record in records]
@@ -245,8 +270,8 @@ async def _fetch_postgres(
         await conn.close()
 
 
-async def _stream_cockroach(host, port, database, username, password, sql, args, batch_size, use_tls):
-    conn = await _connect_postgres(host, port, database, username, password, use_tls)
+async def _stream_cockroach(host, port, database, username, password, sql, args, batch_size, tls):
+    conn = await _connect_postgres(host, port, database, username, password, tls)
     size = int(batch_size)
     try:
         async with conn.transaction(readonly=True):
@@ -257,8 +282,8 @@ async def _stream_cockroach(host, port, database, username, password, sql, args,
         await conn.close()
 
 
-async def _stream_postgres(host, port, database, username, password, sql, args, batch_size, use_tls):
-    conn = await _connect_postgres(host, port, database, username, password, use_tls)
+async def _stream_postgres(host, port, database, username, password, sql, args, batch_size, tls):
+    conn = await _connect_postgres(host, port, database, username, password, tls)
     try:
         # Portals only live inside a transaction; read-only also bars side effects.
         async with conn.transaction(readonly=True):
@@ -269,7 +294,7 @@ async def _stream_postgres(host, port, database, username, password, sql, args, 
         await conn.close()
 
 
-async def _connect_mysql(host, port, database, username, password, use_tls):
+async def _connect_mysql(host, port, database, username, password, tls):
     import aiomysql
 
     return await aiomysql.connect(
@@ -280,7 +305,7 @@ async def _connect_mysql(host, port, database, username, password, use_tls):
         password=password or "",
         connect_timeout=15,
         autocommit=True,
-        ssl=ssl.create_default_context() if use_tls else None,
+        ssl=tls,
     )
 
 
@@ -292,11 +317,11 @@ async def _fetch_mysql(
     password: Optional[str],
     sql: str,
     args: list[Any],
-    use_tls: bool = False,
+    tls: Optional[ssl.SSLContext] = None,
 ) -> list[dict]:
     import aiomysql
 
-    conn = await _connect_mysql(host, port, database, username, password, use_tls)
+    conn = await _connect_mysql(host, port, database, username, password, tls)
     try:
         async with conn.cursor(aiomysql.DictCursor) as cur:
             # None skips pyformat interpolation, so a literal % in a custom query survives.
@@ -307,10 +332,10 @@ async def _fetch_mysql(
         conn.close()
 
 
-async def _stream_mysql(host, port, database, username, password, sql, args, batch_size, use_tls):
+async def _stream_mysql(host, port, database, username, password, sql, args, batch_size, tls):
     import aiomysql
 
-    conn = await _connect_mysql(host, port, database, username, password, use_tls)
+    conn = await _connect_mysql(host, port, database, username, password, tls)
     try:
         # Unbuffered cursor: rows arrive as they are read instead of all at execute().
         async with conn.cursor(aiomysql.SSDictCursor) as cur:

@@ -175,6 +175,7 @@ async def fetch_for_dataset(
             batch_size=batch_size,
             warehouse=connection["warehouse"],
             use_tls=bool(connection["use_tls"]),
+            server_name=connection["host"],
         )
         while True:
             try:

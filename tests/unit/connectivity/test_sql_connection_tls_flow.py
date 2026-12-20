@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -18,6 +19,15 @@ from app import sql_drivers, sql_source_fetch, sql_source_registry  # noqa: E402
 from app.ingest_models import RegisterSqlConnectionRequest  # noqa: E402
 
 pytestmark = pytest.mark.unit
+
+
+def _resolver(address: str):
+    def getaddrinfo(host, *args, **kwargs):
+        if host != "db.example.com":
+            raise socket.gaierror("not found")
+        return [(2, 1, 6, "", (address, 0))]
+
+    return getaddrinfo
 
 
 class _RegisterPool:
@@ -99,7 +109,10 @@ def test_fetch_passes_the_stored_tls_choice_to_the_driver(monkeypatch) -> None:
         async for _batch in batches:
             pass
 
-    monkeypatch.setattr(sql_source_fetch, "pin_connector_host", lambda host: host)
+    monkeypatch.setattr(
+        "holon_common.connector_safety.socket.getaddrinfo",
+        _resolver("93.184.216.34"),
+    )
     monkeypatch.setattr(sql_source_fetch, "resolve_source_secret", lambda ref, tenant_id: "s3cret")
     monkeypatch.setattr(sql_source_fetch, "connector_secret", lambda **kwargs: "s3cret")
     monkeypatch.setattr(sql_drivers, "stream_dicts", stream_dicts)
@@ -107,3 +120,16 @@ def test_fetch_passes_the_stored_tls_choice_to_the_driver(monkeypatch) -> None:
     asyncio.run(run())
 
     assert calls[0]["use_tls"] is True
+    assert calls[0]["host"] == "93.184.216.34"
+    assert calls[0]["server_name"] == "db.example.com"
+
+
+def test_fetch_refuses_a_host_resolving_to_a_private_address(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "holon_common.connector_safety.socket.getaddrinfo",
+        _resolver("10.0.0.5"),
+    )
+    monkeypatch.setattr(sql_source_fetch, "resolve_source_secret", lambda ref, tenant_id: "s3cret")
+
+    with pytest.raises(sql_source_fetch.SourceFetchError, match="blocked"):
+        asyncio.run(sql_source_fetch.fetch_for_dataset(_FetchPool(), "acme", "orders"))

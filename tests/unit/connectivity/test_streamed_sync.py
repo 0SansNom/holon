@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import importlib
 import os
 import sys
@@ -32,6 +33,15 @@ ROOT = Path(__file__).resolve().parents[3]
 _STUBBED_ELSEWHERE = ("app", "holon_common", "pyarrow", "pyiceberg", "asyncpg", "prometheus_client")
 
 pytestmark = pytest.mark.unit
+
+
+def _resolver(address: str):
+    def getaddrinfo(host, *args, **kwargs):
+        if host != "db.example.com":
+            raise socket.gaierror("not found")
+        return [(2, 1, 6, "", (address, 0))]
+
+    return getaddrinfo
 
 _CONFIG = dict(catalog_uri="x", warehouse="x", s3_endpoint="x", access_key="x", secret_key="x", region="x")
 iceberg_writer = ingest_sync = sql_drivers = sql_source_fetch = None
@@ -298,7 +308,9 @@ def _stream(monkeypatch, batches: list[list[dict]]) -> list[dict]:
         for batch in batches:
             yield batch
 
-    monkeypatch.setattr(sql_source_fetch, "pin_connector_host", lambda host: host)
+    monkeypatch.setattr(
+        "socket.getaddrinfo", _resolver("93.184.216.34")
+    )
     monkeypatch.setattr(sql_source_fetch, "resolve_source_secret", lambda ref, tenant_id: "s3cret")
     monkeypatch.setattr(sql_source_fetch, "connector_secret", lambda **kwargs: "s3cret")
     monkeypatch.setattr(sql_drivers, "stream_dicts", stream_dicts)
@@ -320,6 +332,7 @@ def test_incremental_table_cursor_spans_batches(monkeypatch) -> None:
 
     assert [row["id"] for row in rows] == [1, 2, 3]
     assert calls[0]["batch_size"] == 2
+    assert (calls[0]["host"], calls[0]["server_name"]) == ("93.184.216.34", "db.example.com")
     assert 'WHERE "ts" >= $1' in calls[0]["sql"]
     assert calls[0]["args"] == [4]
     ((sql, args),) = pool.updates
