@@ -6,7 +6,7 @@ fastapi>=0.110
 python-multipart>=0.0.34
 pydantic>=2,<3
 aiokafka>=0.10
-asyncpg>=0.29
+asyncpg>=0.32.0
 pyiceberg[pyarrow,s3fs,sql-sqlite]==0.12.0
 prometheus-client>=0.20
 cryptography>=51.0.1
