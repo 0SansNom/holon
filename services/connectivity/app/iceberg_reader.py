@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
@@ -18,13 +18,11 @@ _LOAD_TABLE_RETRY_DELAY_SECONDS = 1.5
 def _json_safe(value):
     """Normalizes PyArrow/Iceberg values to JSON-serializable types.
     Arrow's `to_pylist()` returns `decimal.Decimal` for decimal columns
-    and `datetime`/`date` objects for timestamp columns. When rows are
-    transmitted via standard JSON serializers (e.g. `httpx` or `json.dumps`
-    in pipeline steps), these types require explicit conversion to `float`
-    or ISO strings.
+    and `datetime`/`date` objects for timestamp columns. Decimals become
+    strings (a float would lose digits on amounts); dates become ISO strings.
     """
     if isinstance(value, decimal.Decimal):
-        return float(value)
+        return str(value)
     if isinstance(value, (datetime.datetime, datetime.date)):
         return value.isoformat()
     return value
@@ -46,18 +44,31 @@ def _load_catalog(catalog_uri: str, warehouse: str, s3_endpoint: str, access_key
     )
 
 
-def read_table(
+def iter_table_batches(
     table_name: str,
     *,
     tenant_id: str,
+    batch_rows: int,
     catalog_uri: str,
     warehouse: str,
     s3_endpoint: str,
     access_key: str,
     secret_key: str,
     region: str,
-) -> list[dict]:
-    """Read all rows from an Iceberg table in the raw namespace."""
+) -> Iterator[list[dict]]:
+    """Rows of an Iceberg table in the raw namespace, in batches of at most `batch_rows`."""
+    table = _load_table(table_name, tenant_id, catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
+    pending: list[dict] = []
+    for record_batch in table.scan().to_arrow_batch_reader():
+        pending.extend({key: _json_safe(value) for key, value in row.items()} for row in record_batch.to_pylist())
+        while len(pending) >= batch_rows:
+            yield pending[:batch_rows]
+            pending = pending[batch_rows:]
+    if pending:
+        yield pending
+
+
+def _load_table(table_name, tenant_id, catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region):
     catalog = _load_catalog(catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
     last_missing: Optional[NoSuchTableError] = None
     table = None
@@ -78,5 +89,4 @@ def read_table(
             break
     if table is None:
         raise last_missing if last_missing is not None else NoSuchTableError(table_name)
-    rows = table.scan().to_arrow().to_pylist()
-    return [{key: _json_safe(value) for key, value in row.items()} for row in rows]
+    return table
