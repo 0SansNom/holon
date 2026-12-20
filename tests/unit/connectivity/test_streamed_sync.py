@@ -135,6 +135,53 @@ def test_committed_snapshot_keeps_the_cursor_the_database_write_might_lose(catal
     assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", **_CONFIG) == ("9", '["row-2"]')
 
 
+def test_a_cursor_from_another_source_generation_is_ignored(catalog) -> None:
+    writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
+    writer.add([{"id": 1}])
+    writer.note_resume("9", '["row-2"]', "gen-a")
+    writer.commit()
+
+    assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", generation="gen-a", **_CONFIG) == (
+        "9",
+        '["row-2"]',
+    )
+    assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", generation="gen-b", **_CONFIG) == (
+        None,
+        None,
+    )
+
+
+def test_recreated_source_does_not_adopt_the_old_tables_cursor(catalog, monkeypatch) -> None:
+    writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
+    writer.add([{"id": 1}])
+    writer.note_resume("50000", "[]", "old-generation")
+    writer.commit()
+    commits: list = []
+
+    class _Pool:
+        async def fetchrow(self, sql, *args):
+            return {"last_cursor_value": None, "cursor_boundary_keys": None}
+
+    monkeypatch.setattr(ingest_sync, "ICEBERG_CONFIG", _CONFIG)
+    monkeypatch.setattr(
+        ingest_sync.source_registry_base,
+        "make_property_cursor_commit",
+        lambda *a, **k: commits.append(k) or (lambda: asyncio.sleep(0)),
+    )
+
+    def adopt(generation):
+        asyncio.run(
+            ingest_sync._adopt_committed_resume(
+                _Pool(), tenant_id="acme", dataset_name="orders", kind_name="sql", generation=generation
+            )
+        )
+
+    adopt("new-generation")
+    assert commits == []
+    adopt("old-generation")
+    assert commits[0]["cursor"] == "50000"
+
+
 def test_an_ambiguous_commit_that_landed_is_not_retried(catalog, monkeypatch) -> None:
     writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
     writer.add([{"id": 1}])

@@ -7,6 +7,8 @@ a fix is not applied five times.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Awaitable, Callable, Optional
 
@@ -34,6 +36,59 @@ SOURCE_DATASET_TABLES: tuple[tuple[str, str], ...] = (
 )
 
 _ALLOWED_SOURCE_TABLES = frozenset(table for table, _ in SOURCE_DATASET_TABLES)
+
+# table → (columns that define what the source reads, resume-state columns).
+# A stored or stamped cursor is only valid for the definition it was read with.
+CURSOR_DEFINITION: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "generic_rest_source": (
+        ("connection_name", "base_url", "record_path", "cursor_property", "incremental_param"),
+        ("last_cursor_value", "cursor_boundary_keys"),
+    ),
+    "sql_source": (
+        ("connection_name", "table_name", "query", "cursor_property"),
+        ("last_cursor_value", "cursor_boundary_keys"),
+    ),
+    "salesforce_source": (
+        ("connection_name", "soql", "cursor_property"),
+        ("last_cursor_value", "cursor_boundary_keys"),
+    ),
+    "object_source": (
+        ("connection_name", "bucket", "object_key", "key_prefix", "format", "incremental"),
+        ("last_synced_key",),
+    ),
+    "sftp_source": (
+        ("connection_name", "remote_path", "remote_prefix", "format", "incremental"),
+        ("last_synced_path",),
+    ),
+}
+
+
+def cursor_reset_assignments(table: str) -> str:
+    """`ON CONFLICT DO UPDATE` assignments that clear the resume state when the definition changes."""
+    defining, state = CURSOR_DEFINITION[table]
+    same = "({}) IS NOT DISTINCT FROM ({})".format(
+        ", ".join(f"{table}.{column}" for column in defining),
+        ", ".join(f"EXCLUDED.{column}" for column in defining),
+    )
+    return ",\n".join(f"{column} = CASE WHEN {same} THEN {table}.{column} ELSE NULL END" for column in state)
+
+
+async def cursor_generation(pool: asyncpg.Pool, *, table: str, tenant_id: str, name: str) -> Optional[str]:
+    """Fingerprint of the source row's creation and definition.
+
+    Stamped on snapshots next to the cursor, so a cursor written by a deleted
+    source of the same name, or under another definition, is never adopted.
+    """
+    defining, _state = CURSOR_DEFINITION[table]
+    row = await pool.fetchrow(
+        f"SELECT created_at, {', '.join(defining)} FROM {table} WHERE tenant_id = $1 AND name = $2",
+        tenant_id,
+        name,
+    )
+    if row is None:
+        return None
+    material = json.dumps([row["created_at"], *(row[column] for column in defining)], default=str)
+    return hashlib.sha256(material.encode()).hexdigest()[:32]
 _ALLOWED_CURSOR_COLUMNS = frozenset(
     {"last_cursor_value", "last_synced_key", "last_synced_path", "cursor_boundary_keys"}
 )

@@ -35,14 +35,22 @@ _RESUME_TABLES = {
 }
 
 
-async def _adopt_committed_resume(pool: asyncpg.Pool, *, tenant_id: str, dataset_name: str, kind_name: str) -> None:
+async def _adopt_committed_resume(
+    pool: asyncpg.Pool, *, tenant_id: str, dataset_name: str, kind_name: str, generation: Optional[str]
+) -> None:
     """If the last snapshot's cursor never reached the database, store it before reading again."""
     spec = _RESUME_TABLES.get(kind_name)
-    if spec is None:
+    if spec is None or generation is None:
         return
     table, column, boundary_column = spec
     cursor, boundary = await asyncio.to_thread(
-        iceberg_writer.read_snapshot_resume, dataset_name, tenant_id=tenant_id, **ICEBERG_CONFIG
+        functools.partial(
+            iceberg_writer.read_snapshot_resume,
+            dataset_name,
+            tenant_id=tenant_id,
+            generation=generation,
+            **ICEBERG_CONFIG,
+        )
     )
     if not cursor:
         return
@@ -324,6 +332,7 @@ async def _sync_dataset(
             write_mode = "append"
 
     started_at = datetime.now(timezone.utc)
+    generation: Optional[str] = None
     try:
         commit_cursor = None
         writer = iceberg_writer.SnapshotWriter(dataset_name, mode=write_mode, tenant_id=tenant_id, **ICEBERG_CONFIG)
@@ -331,9 +340,16 @@ async def _sync_dataset(
         try:
             # The deadline covers fetching and staging; nothing is visible until the commit below.
             async with fetch_deadline:
-                if kind_name is not None and write_mode == "append":
+                if kind_name in _RESUME_TABLES and write_mode == "append":
+                    generation = await source_registry_base.cursor_generation(
+                        deps.pool, table=_RESUME_TABLES[kind_name][0], tenant_id=tenant_id, name=dataset_name
+                    )
                     await _adopt_committed_resume(
-                        deps.pool, tenant_id=tenant_id, dataset_name=dataset_name, kind_name=kind_name
+                        deps.pool,
+                        tenant_id=tenant_id,
+                        dataset_name=dataset_name,
+                        kind_name=kind_name,
+                        generation=generation,
                     )
                 source_rows, commit_cursor = await read()
                 async for batch in _row_batches(source_rows, INGEST_BATCH_ROWS):
@@ -359,7 +375,7 @@ async def _sync_dataset(
 
         def _commit():
             if stamped is not None:
-                writer.note_resume(stamped[0], stamped[1])
+                writer.note_resume(stamped[0], stamped[1], generation)
             return writer.commit()
 
         result = await asyncio.to_thread(_commit)

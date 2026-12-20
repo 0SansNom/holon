@@ -15,6 +15,7 @@ from app.source_registry_base import (
     SourceConfigError,
     SourceFetchError as SourceFetchError,
     assert_dataset_available,
+    cursor_reset_assignments,
 )
 
 from holon_common.connector_safety import (
@@ -177,7 +178,7 @@ async def register_source(
     )
 
     await pool.execute(
-        """
+        f"""
         INSERT INTO sftp_source
             (tenant_id, name, workspace_id, connection_name, remote_path, remote_prefix, format,
              incremental, schedule_interval_minutes, status, created_by_urn)
@@ -190,6 +191,8 @@ async def register_source(
             format = EXCLUDED.format,
             incremental = EXCLUDED.incremental,
             schedule_interval_minutes = EXCLUDED.schedule_interval_minutes,
+            -- Resume state survives an edit unless what the source reads changed.
+            {cursor_reset_assignments("sftp_source")},
             status = 'active'
         """,
         tenant_id, name, workspace_id, connection_name, remote_path, remote_prefix, format,
