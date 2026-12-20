@@ -125,10 +125,13 @@ async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_
 
         await consumer.start()
         async for event in consumer:
+            should_commit = False
             try:
                 if event.event_type != "intelligence.agent.session_completed":
+                    should_commit = True
                     continue
                 if not event.payload.get("chain_trigger"):
+                    should_commit = True
                     continue
                 depth = event.payload.get("causation_depth", 0)
                 max_chain_depth = event.payload.get("max_chain_depth", 10)
@@ -148,6 +151,7 @@ async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_
                         reason="max_chain_depth",
                         extra={"depth": depth, "max_chain_depth": max_chain_depth},
                     )
+                    should_commit = True
                     continue
                 await _spawn_next_session(
                     client,
@@ -160,5 +164,18 @@ async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_
                     intelligence_url=intelligence_url,
                     jwt_secret=jwt_secret,
                 )
-            except (httpx.HTTPError, CircuitBreakerOpenError):
-                logger.exception("agent chain trigger failed to spawn the next session for event %s", event.event_id)
+                should_commit = True
+            except (httpx.HTTPError, CircuitBreakerOpenError, OSError, TimeoutError):
+                logger.exception(
+                    "agent chain trigger failed to spawn the next session for event %s — leaving offset uncommitted",
+                    event.event_id,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "permanent failure handling agent chain trigger event %s — quarantining",
+                    event.event_id,
+                )
+                should_commit = await consumer.quarantine_envelope(event, exc)
+            finally:
+                if should_commit:
+                    await consumer.commit()
