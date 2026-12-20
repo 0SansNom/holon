@@ -122,7 +122,9 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_p
     ip = _unwrap_ip(ip)
     if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         return True
-    if not allow_private and (ip.is_private or ip.is_reserved):
+    # is_global also covers ranges that are neither private nor reserved,
+    # e.g. 100.64.0.0/10 (CGNAT, Alibaba Cloud metadata at 100.100.100.200).
+    if not allow_private and (ip.is_private or ip.is_reserved or not ip.is_global):
         return True
     return False
 

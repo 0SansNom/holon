@@ -14,7 +14,7 @@ import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import CommitFailedException, NamespaceAlreadyExistsError, NoSuchTableError
 
-from holon_common.iceberg_ident import NAMESPACE, iceberg_legacy_identifier, iceberg_table_identifier
+from holon_common.iceberg_ident import NAMESPACE, iceberg_legacy_alias, iceberg_table_identifier
 
 _OVERWRITE_RETRIES = 4
 _OVERWRITE_RETRY_DELAY_SECONDS = 1.5
@@ -321,7 +321,9 @@ def _ensure_prefixed_identifier(catalog, tenant_id: str, table_name: str) -> tup
         return new_id
     except NoSuchTableError:
         pass
-    legacy_id = iceberg_legacy_identifier(table_name)
+    legacy_id = iceberg_legacy_alias(tenant_id, table_name)
+    if legacy_id is None:
+        return new_id
     try:
         catalog.rename_table(legacy_id, new_id)
     except NoSuchTableError:

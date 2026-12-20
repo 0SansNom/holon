@@ -105,3 +105,15 @@ def test_append_is_not_retried_after_an_error(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(RuntimeError, match="timed out"):
         iceberg_writer.write_snapshot([{"id": 1}], "customers", mode="append", **_KW)
     assert calls["n"] == 1
+
+
+def test_legacy_table_is_adopted_only_by_the_bootstrap_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOLON_TENANT_ID", "acme")
+    catalog = MagicMock()
+    catalog.load_table.side_effect = NoSuchTableError("missing")
+
+    assert iceberg_writer._ensure_prefixed_identifier(catalog, "filiale", "customers") == ("raw", "filiale__customers")
+    catalog.rename_table.assert_not_called()
+
+    assert iceberg_writer._ensure_prefixed_identifier(catalog, "acme", "customers") == ("raw", "acme__customers")
+    catalog.rename_table.assert_called_once_with(("raw", "customers"), ("raw", "acme__customers"))

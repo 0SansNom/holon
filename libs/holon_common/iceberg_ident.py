@@ -7,7 +7,9 @@ name so two orgs cannot overwrite or read each other's snapshots.
 
 from __future__ import annotations
 
+import os
 import re
+from typing import Optional
 
 NAMESPACE = "raw"
 
@@ -60,10 +62,24 @@ def iceberg_legacy_identifier(table_name: str) -> tuple[str, str]:
     return (NAMESPACE, table_name)
 
 
+def iceberg_legacy_alias(tenant_id: str, table_name: str) -> Optional[tuple[str, str]]:
+    """`raw.<table_name>` for the tenant that may still own it, else None.
+
+    Unprefixed tables predate tenant separation, so only the bootstrap
+    tenant (`HOLON_TENANT_ID`) may read or adopt them. Any other tenant
+    sharing the dataset name would otherwise read, then rename away,
+    someone else's history.
+    """
+    owner = (os.environ.get("HOLON_TENANT_ID") or "").strip()
+    if not owner or (tenant_id or "").strip() != owner:
+        return None
+    return iceberg_legacy_identifier(table_name)
+
+
 def iceberg_read_identifiers(tenant_id: str, table_name: str) -> tuple[tuple[str, str], ...]:
-    """Prefixed identifier first, then the unprefixed legacy alias."""
+    """Prefixed identifier first, then the legacy alias for its owner."""
     current = iceberg_table_identifier(tenant_id, table_name)
-    legacy = iceberg_legacy_identifier(table_name)
-    if current == legacy:
+    legacy = iceberg_legacy_alias(tenant_id, table_name)
+    if legacy is None:
         return (current,)
     return (current, legacy)
