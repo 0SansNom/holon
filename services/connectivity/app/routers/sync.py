@@ -83,10 +83,18 @@ async def run_sync(
 
 
 @router.get("/syncs")
-async def list_syncs(principal: Principal = Depends(current_principal)) -> list[dict]:
+async def list_syncs(
+    principal: Principal = Depends(current_principal),
+    limit: int = Query(100, ge=1, le=1000),
+    before_id: Optional[int] = Query(None, alias="beforeId", ge=1),
+) -> list[dict]:
+    """Successful syncs, newest first. Pass the last `id` as `beforeId` for the next page."""
     await _authorize_workspace(principal, "read")
     rows = await deps.pool.fetch(
-        "SELECT * FROM sync_run WHERE tenant_id = $1 ORDER BY id DESC", principal.tenant_id
+        "SELECT * FROM sync_run WHERE tenant_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3",
+        principal.tenant_id,
+        before_id,
+        limit,
     )
     return [dict(row) for row in rows]
 
