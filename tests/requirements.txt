@@ -2,7 +2,7 @@
 pytest>=9.2.0,<10
 pytest-cov>=7.1.0,<8
 pyjwt==2.15.1
-fastapi>=0.110
+fastapi>=0.168.2
 python-multipart>=0.0.34
 pydantic>=2,<3
 aiokafka>=0.10
