@@ -168,10 +168,13 @@ describe("connection dialogs", () => {
     expect(screen.getByLabelText("Port")).toHaveValue(443);
   });
 
-  it("defaults TLS from the dialect and hides it for Snowflake", async () => {
+  it("requires TLS by default for every dialect and hides it for Snowflake", async () => {
     const user = userEvent.setup();
     render(<SqlConnectionDialog editing={null} onClose={() => {}} />);
-    expect(screen.getByLabelText("Require TLS")).not.toBeChecked();
+    expect(screen.getByLabelText("Require TLS")).toBeChecked();
+
+    await user.selectOptions(screen.getByLabelText("Dialect"), "mysql");
+    expect(screen.getByLabelText("Require TLS")).toBeChecked();
 
     await user.selectOptions(screen.getByLabelText("Dialect"), "azure_synapse_serverless");
     expect(screen.getByLabelText("Require TLS")).toBeChecked();
