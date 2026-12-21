@@ -10,7 +10,7 @@ from .errors import InvalidDefinition
 
 import re
 
-from holon_common import build_urn, parse_urn
+from holon_common import InvalidURNError, build_urn, parse_urn
 
 _DEFINITION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}")
 
@@ -24,6 +24,18 @@ def validate_definition_name(name: str, *, kind: str) -> str:
             f"starting with a letter or digit (max 128)"
         )
     return name
+
+
+def validate_source_dataset_urn(urn: str, *, tenant_id: str) -> str:
+    """An ObjectType's dataset is looked up by `(tenant, urn)` at sync time,
+    so a URN naming another tenant would never be materialized."""
+    try:
+        parsed = parse_urn(urn)
+    except (InvalidURNError, TypeError) as exc:
+        raise InvalidDefinition(f"invalid source_dataset_urn {urn!r}") from exc
+    if parsed.tenant != tenant_id:
+        raise InvalidDefinition(f"source_dataset_urn {urn!r} does not belong to tenant {tenant_id!r}")
+    return urn
 
 
 def object_type_urn(tenant_id: str, workspace_id: str, name: str) -> str:

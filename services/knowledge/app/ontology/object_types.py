@@ -12,7 +12,7 @@ from holon_common import Classification, most_restrictive
 
 from .errors import AlreadyExists, InvalidDefinition, StateConflict, UnknownReference
 from . import definition_cache
-from .urns import local_name, object_type_urn, tenant_of, validate_definition_name
+from .urns import local_name, object_type_urn, tenant_of, validate_definition_name, validate_source_dataset_urn
 from .governance import governed
 from .properties import resolve_property_value
 from .lifecycle import (
@@ -201,17 +201,7 @@ async def create_object_type(
 ) -> dict:
     """Register a self-serve ObjectType mapped to a source dataset."""
     validate_definition_name(name, kind="ObjectType")
-    if source_dataset_urn and source_dataset_urn.startswith("hl:"):
-        from holon_common.urn import parse as parse_urn
-
-        try:
-            ds_urn = parse_urn(source_dataset_urn)
-        except ValueError as exc:
-            raise InvalidDefinition(f"invalid source_dataset_urn {source_dataset_urn!r}: {exc}") from exc
-        if ds_urn.tenant != tenant_id:
-            raise InvalidDefinition(
-                f"source_dataset_urn tenant {ds_urn.tenant!r} does not match tenant {tenant_id!r}"
-            )
+    validate_source_dataset_urn(source_dataset_urn, tenant_id=tenant_id)
     dep = validate_ot_metadata(
         property_mapping=property_mapping,
         primary_key=primary_key,
