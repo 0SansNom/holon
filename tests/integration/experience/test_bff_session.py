@@ -77,7 +77,9 @@ def test_session_cookie_reaches_application_data() -> None:
         headers=cookie_header,
     )
     assert status == 200, created
+    status, promoted, _ = _raw("POST", f"/api/applications/{app_name}/promote", headers=cookie_header)
+    assert status == 200, promoted
 
     status, data, _ = _raw("GET", f"/api/applications/{app_name}/data", headers=cookie_header)
     assert status == 200, data
-    assert data, data
+    assert data["data"], data

@@ -7,15 +7,19 @@ attributes of this module: a `from .deps import pool` binds None.
 
 from __future__ import annotations
 
+import json as json_module
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 from fastapi import Request, Response
 
 from holon_common import (
     HolonError,
+    CircuitBreaker,
     CircuitBreakerOpenError,
     InvalidURNError,
     Principal,
@@ -52,13 +56,21 @@ WORKSPACE_URN = build_urn(TENANT_ID, "global", "workspace", WORKSPACE_ID)
 AGENT_URN = build_urn(TENANT_ID, "global", "agent", "ingest-bot")
 
 _TIMEOUT_SECONDS = 5.0
+# Upstream calls that stay synchronous for the whole operation: an agent
+# turn waits on several LLM round-trips (30 s each upstream), a sync or a
+# pipeline run reads the full source.
+_LONG_TIMEOUT_SECONDS = 300.0
+_LONG_RUNNING_POSTS = re.compile(
+    r"^(sync|pipelines/[^/]+/run|ask|evaluate|semantic-index/rebuild|sessions/.+/(turns|replay))$"
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
 # Same objects as app.state.*; assigned in main.lifespan before serving.
 client = None
-breaker = None
 pool = None
+# One breaker per upstream origin: a slow Intelligence must not make login fail.
+breakers: dict[str, CircuitBreaker] = {}
 authz = None
 
 current_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
@@ -94,67 +106,97 @@ def _upstream_authorization(request: Request) -> Optional[str]:
     return None
 
 
-async def _proxy(method: str, url: str, *, authorization: Optional[str] = None, json: Optional[dict] = None) -> Response:
-    headers = {"Authorization": authorization} if authorization else {}
+def _seg(value: Any) -> str:
+    """One URL path segment, percent-encoded so `/`, `?`, `#` and `..` stay data."""
+    return quote(str(value), safe="")
+
+
+def _breaker_for(url: str) -> CircuitBreaker:
+    parsed = httpx.URL(url)
+    origin = f"{parsed.scheme}://{parsed.netloc.decode('ascii')}"
+    found = breakers.get(origin)
+    if found is None:
+        found = breakers[origin] = CircuitBreaker(
+            name=f"experience-proxy {origin}", failure_threshold=5, cooldown_seconds=30.0
+        )
+    return found
+
+
+_UNAVAILABLE = (503, {"detail": "upstream temporarily unavailable"})
+
+
+async def _send(method: str, url: str, **kwargs: Any) -> tuple[Optional[httpx.Response], tuple[int, dict]]:
+    """Send through the upstream's breaker. Transport failures become a
+    status and body instead of an unhandled exception (a 500)."""
 
     async def _do() -> httpx.Response:
-        return await client.request(method, url, headers=headers, json=json)
+        return await client.request(method, url, **kwargs)
 
     try:
-        upstream = await breaker.call(_do)
+        return await _breaker_for(url).call(_do), (0, {})
     except CircuitBreakerOpenError:
-        return Response(
-            content=b'{"detail": "upstream temporarily unavailable"}', status_code=503, media_type="application/json"
-        )
+        return None, _UNAVAILABLE
+    except httpx.TimeoutException:
+        return None, (504, {"detail": "upstream timed out"})
+    except httpx.HTTPError as exc:
+        return None, (502, {"detail": f"upstream unreachable: {type(exc).__name__}"})
+
+
+def _failure_response(failure: tuple[int, dict]) -> Response:
+    status_code, body = failure
+    return Response(content=json_module.dumps(body).encode(), status_code=status_code, media_type="application/json")
+
+
+async def _proxy(
+    method: str,
+    url: str,
+    *,
+    authorization: Optional[str] = None,
+    json: Optional[dict] = None,
+    timeout: float = _TIMEOUT_SECONDS,
+) -> Response:
+    headers = {"Authorization": authorization} if authorization else {}
+    upstream, failure = await _send(method, url, headers=headers, json=json, timeout=timeout)
+    if upstream is None:
+        return _failure_response(failure)
     return Response(content=upstream.content, status_code=upstream.status_code, media_type="application/json")
 
 
-async def _get_json(url: str, *, authorization: Optional[str] = None) -> tuple[int, Any]:
-    """Same breaker/timeout discipline as `_proxy`, but returns the
-    parsed body instead of a raw `Response` — needed wherever this
-    service has to actually read the upstream data (the dashboard
-    surface computing a `kpi` count), not just relay it byte-for-byte.
-    """
-    headers = {"Authorization": authorization} if authorization else {}
-
-    async def _do() -> httpx.Response:
-        return await client.get(url, headers=headers)
-
-    try:
-        upstream = await breaker.call(_do)
-    except CircuitBreakerOpenError:
-        return 503, {"detail": "upstream temporarily unavailable"}
+def _parsed(upstream: httpx.Response) -> tuple[int, Any]:
     try:
         return upstream.status_code, upstream.json()
     except ValueError:
         # An upstream error response isn't guaranteed to be JSON (e.g. a
-        # plain-text 500 from an unhandled exception) — parsing it as
-        # JSON must not itself become an unhandled crash here.
+        # plain-text 500 from an unhandled exception).
         return upstream.status_code, {"detail": upstream.text}
+
+
+async def _get_json(
+    url: str, *, authorization: Optional[str] = None, params: Optional[dict] = None
+) -> tuple[int, Any]:
+    """Same breaker/timeout discipline as `_proxy`, but returns the parsed
+    body, for routes that read the upstream data instead of relaying it."""
+    headers = {"Authorization": authorization} if authorization else {}
+    upstream, failure = await _send("GET", url, headers=headers, params=params)
+    return failure if upstream is None else _parsed(upstream)
 
 
 async def _post_json(url: str, *, authorization: Optional[str] = None, json: Optional[dict] = None) -> tuple[int, Any]:
-    """`_get_json`'s POST counterpart — needed wherever this service must
-    read the upstream *response body* itself rather than just relay it
-    (platform's agent-session creation needs the new session's own `urn`
-    back, to record who's allowed to drive it).
-    """
+    """`_get_json`'s POST counterpart (agent-session creation needs the new
+    session's `urn` back)."""
     headers = {"Authorization": authorization} if authorization else {}
+    upstream, failure = await _send("POST", url, headers=headers, json=json)
+    return failure if upstream is None else _parsed(upstream)
 
-    async def _do() -> httpx.Response:
-        return await client.post(url, headers=headers, json=json)
 
+async def _json_object(request: Request) -> dict:
     try:
-        upstream = await breaker.call(_do)
-    except CircuitBreakerOpenError:
-        return 503, {"detail": "upstream temporarily unavailable"}
-    try:
-        return upstream.status_code, upstream.json()
-    except ValueError:
-        # An upstream error response isn't guaranteed to be JSON (e.g. a
-        # plain-text 500 from an unhandled exception) — parsing it as
-        # JSON must not itself become an unhandled crash here.
-        return upstream.status_code, {"detail": upstream.text}
+        body = await request.json()
+    except ValueError as exc:
+        raise HolonError.invalid_argument("InvalidRequestBody", "request body must be valid JSON") from exc
+    if not isinstance(body, dict):
+        raise HolonError.invalid_argument("InvalidRequestBody", "request body must be a JSON object")
+    return body
 
 
 # x-correlation-id: the validated id is re-added by holon_common.correlation, not copied from either side.
@@ -163,8 +205,37 @@ _HOP_BY_HOP = {
 }
 
 
+def _encoded_relay_path(request: Request, path: str) -> str:
+    """The relayed suffix as the client encoded it.
+
+    Starlette hands routes a decoded `path`; pasting it into the upstream
+    URL would turn an encoded `%2F`, `%3F` or `%23` inside an identifier
+    into a separator, and httpx would then collapse `..` segments.
+    """
+    decoded_full = request.scope.get("path") or ""
+    raw = request.scope.get("raw_path")
+    if raw is not None and decoded_full.endswith(path):
+        prefix = decoded_full[: len(decoded_full) - len(path)]
+        raw_text = raw.decode("latin-1").split("?", 1)[0]
+        if raw_text.startswith(prefix):
+            suffix = raw_text[len(prefix):]
+        else:
+            suffix = "/".join(_seg(part) for part in path.split("/"))
+    else:
+        suffix = "/".join(_seg(part) for part in path.split("/"))
+    if any(part in (".", "..") for part in suffix.split("/")):
+        raise HolonError.invalid_argument("InvalidPath", "relative path segments are not allowed")
+    return suffix
+
+
+def _relay_timeout(method: str, path: str) -> float:
+    if method == "POST" and _LONG_RUNNING_POSTS.match(path.strip("/")):
+        return _LONG_TIMEOUT_SECONDS
+    return _TIMEOUT_SECONDS
+
+
 async def _relay(base_url: str, path: str, request: Request) -> Response:
-    target = f"{base_url}/{path}"
+    target = f"{base_url}/{_encoded_relay_path(request, path)}"
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
     # SPA sessions are cookie-only. Upstream services that re-forward the
     # caller's JWT (Intelligence → Knowledge for GET /tools) read
@@ -174,19 +245,12 @@ async def _relay(base_url: str, path: str, request: Request) -> Response:
     if auth:
         headers["authorization"] = auth
     body = await request.body()
-
-    async def _do() -> httpx.Response:
-        return await client.request(
-            request.method, target, params=request.query_params,
-            headers=headers, content=body, follow_redirects=False,
-        )
-
-    try:
-        upstream = await breaker.call(_do)
-    except CircuitBreakerOpenError:
-        return Response(
-            content=b'{"detail": "upstream temporarily unavailable"}', status_code=503, media_type="application/json"
-        )
+    upstream, failure = await _send(
+        request.method, target, params=request.query_params, headers=headers, content=body,
+        follow_redirects=False, timeout=_relay_timeout(request.method, path),
+    )
+    if upstream is None:
+        return _failure_response(failure)
     response_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _HOP_BY_HOP}
     return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
 
@@ -277,12 +341,30 @@ async def _get_application_or_404(name: str, principal: Principal, *, permission
     Knowledge separately authorizes the data and actions behind an
     application.  This guard protects the application resource itself:
     its routes, form schema, dashboard layout, and agent configuration.
+    Returns the latest version, draft included: for the builder only.
     """
     application = await application_builder.get_application(pool, tenant_id=principal.tenant_id, name=name)
     if application is None:
         raise _application_not_found(name)
     await _authorize_application(principal, application["urn"], permission)
     return application
+
+
+async def _get_runtime_application_or_404(name: str, principal: Principal) -> dict:
+    """The latest promoted version, for every route that runs the application.
+
+    A draft has not passed promotion's re-validation; serving it would
+    let an unpromoted edit (a new action, a broken widget) reach readers.
+    """
+    latest = await _get_application_or_404(name, principal)
+    if latest["status"] == "promoted":
+        return latest
+    promoted = await application_builder.get_promoted_application(pool, tenant_id=principal.tenant_id, name=name)
+    if promoted is None:
+        raise HolonError.not_found(
+            "ApplicationNotPromoted", f"application {name!r} has no promoted version", name=name
+        )
+    return promoted
 
 
 def _upstream_detail(body: Any) -> str:

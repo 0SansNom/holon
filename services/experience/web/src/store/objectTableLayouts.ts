@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { principalScopedStorage, scopeToPrincipal } from "./principalScoped";
 import {
   DEFAULT_COLUMN_LAYOUT,
   normalizeColumnLayout,
@@ -31,8 +32,11 @@ export const useObjectTableLayoutsStore = create<ObjectTableLayoutsState>()(
     }),
     {
       name: "hl-oe-column-layouts",
+      storage: principalScopedStorage,
       version: 1,
       partialize: (state) => ({ byType: state.byType }),
     },
   ),
 );
+
+scopeToPrincipal(useObjectTableLayoutsStore);

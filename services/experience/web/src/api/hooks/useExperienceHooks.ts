@@ -1,4 +1,4 @@
-import { useQuery, useSuspenseQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useSuspenseQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { experienceApi, type ApplicationDefinition } from "../experience";
 import { queryKeys } from "../queryKeys";
 import { useOptionalSuspenseQuery } from "../optionalSuspenseQuery";
@@ -35,10 +35,16 @@ export function useApplicationDashboard(name: string | undefined) {
   );
 }
 
+/** `data` is every row loaded so far; `fetchNextPage` appends the next page while `hasNextPage`. */
 export function useObjectAppData(name: string | undefined) {
-  return useOptionalSuspenseQuery(!!name, queryKeys.objectAppData(name as string), () =>
-    experienceApi.listObjectAppData(name as string),
-  );
+  return useInfiniteQuery({
+    queryKey: queryKeys.objectAppData(name as string),
+    queryFn: ({ pageParam }) => experienceApi.listObjectAppData(name as string, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextPageToken ?? undefined,
+    select: (result) => result.pages.flatMap((page) => page.data),
+    enabled: !!name,
+  });
 }
 
 export function useObjectAppDetail(name: string | undefined, id: string | number | undefined) {

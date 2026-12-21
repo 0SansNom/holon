@@ -1,4 +1,4 @@
-"""Public config, audit trail, and lineage proxy."""
+"""Public config and audit trail. The lineage proxy lives in `proxy.py`."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 from typing import Any, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request
 
 from holon_common import Principal, is_production
 from holon_common.audit_store import list_events
@@ -24,7 +24,6 @@ from ..deps import (
     _authorize_workspace,
     _get_json,
     _intelligence_enabled,
-    _proxy,
     _upstream_authorization,
     current_principal,
 )
@@ -100,10 +99,7 @@ async def get_audit_trace(
     query = httpx.QueryParams({"traceId": trace_id, "pageSize": _AUDIT_TRACE_PAGE_SIZE})
 
     async def fetch(service: str, url: str) -> tuple[str, int, Any]:
-        try:
-            status, body = await _get_json(f"{url}?{query}", authorization=authorization)
-        except httpx.HTTPError as exc:
-            return service, 503, {"detail": str(exc)}
+        status, body = await _get_json(f"{url}?{query}", authorization=authorization)
         return service, status, body
 
     local = await list_events(
@@ -121,18 +117,3 @@ async def get_audit_trace(
             truncated.append(service)
     events.sort(key=lambda event: event.get("occurredAt") or "")
     return {"traceId": trace_id, "data": events, "unavailable": unavailable, "truncated": truncated}
-
-
-@router.get("/api/lineage/{urn:path}")
-async def get_lineage(
-    urn: str, request: Request, _: Principal = Depends(current_principal)
-) -> Response:
-    query = str(request.url.query)
-    target = f"{KNOWLEDGE_URL}/api/holon/lineage/{urn}"
-    if query:
-        target = f"{target}?{query}"
-    return await _proxy(
-        "GET",
-        target,
-        authorization=_upstream_authorization(request),
-    )
