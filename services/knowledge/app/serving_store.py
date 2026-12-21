@@ -314,11 +314,15 @@ async def get_instances(
     return [by_id[i] for i in wanted if i in by_id]
 
 
+_SORT_KEY_SQL = "instance_sort_key(oi.instance_id)"
+
+
 def _sort_key(instance_id: str) -> str:
-    """Mirrors the generated `object_instance.sort_key` column: numeric ids
-    zero-padded so they order numerically, others as text."""
+    """Mirrors SQL `instance_sort_key` (migration 0025): numeric ids
+    zero-padded to 40 digits so they order numerically, longer ones and
+    others as they are. Never truncated, unlike the old `sort_key` column."""
     text = str(instance_id)
-    return text.rjust(20, "0") if re.fullmatch(r"[0-9]+", text) else text
+    return text.rjust(40, "0") if re.fullmatch(r"[0-9]+", text) else text
 
 
 def json_candidates(value) -> list[str]:
@@ -377,7 +381,7 @@ async def list_instances(
     after_id: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> list[dict]:
-    """List materialized instances, keyset-paged on `(sort_key, instance_id)`:
+    """List materialized instances, keyset-paged on `(instance_sort_key, instance_id)`:
     ids such as "1" and "01" share a sort_key.
 
     `after_id` is exclusive. `filter_property` is the ontology property the
@@ -394,7 +398,7 @@ async def list_instances(
     if after_id is not None:
         params.append(_sort_key(after_id))
         params.append(str(after_id))
-        after_sql = f"AND (oi.sort_key, oi.instance_id) > (${len(params) - 1}, ${len(params)})"
+        after_sql = f"AND ({_SORT_KEY_SQL}, oi.instance_id) > (${len(params) - 1}, ${len(params)})"
 
     limit_sql = ""
     if limit is not None:
@@ -411,7 +415,7 @@ async def list_instances(
             WHERE t.tenant_id = oi.tenant_id AND t.object_type = oi.object_type AND t.instance_id = oi.instance_id
           )
           {after_sql}
-        ORDER BY oi.sort_key, oi.instance_id
+        ORDER BY {_SORT_KEY_SQL}, oi.instance_id
         {limit_sql}
         """,
         *params,
@@ -435,18 +439,18 @@ async def list_instances_by_values(
     if not wanted:
         return []
     rows = await pool.fetch(
-        """
+        f"""
         SELECT oi.data, oi.materialized_at FROM object_instance oi
         LEFT JOIN object_instance_edit fe
           ON fe.tenant_id = oi.tenant_id AND fe.object_type = oi.object_type
          AND fe.instance_id = oi.instance_id AND fe.property_name = $5
         WHERE oi.object_type = $1 AND oi.tenant_id = $2
-          AND CASE WHEN fe.instance_id IS NOT NULL THEN fe.property_value #>> '{}' ELSE oi.data->>$3 END = ANY($4::text[])
+          AND CASE WHEN fe.instance_id IS NOT NULL THEN fe.property_value #>> '{{}}' ELSE oi.data->>$3 END = ANY($4::text[])
           AND NOT EXISTS (
             SELECT 1 FROM object_instance_tombstone t
             WHERE t.tenant_id = oi.tenant_id AND t.object_type = oi.object_type AND t.instance_id = oi.instance_id
           )
-        ORDER BY oi.sort_key, oi.instance_id
+        ORDER BY {_SORT_KEY_SQL}, oi.instance_id
         """,
         object_type, tenant_id, column, wanted, edit_property,
     )

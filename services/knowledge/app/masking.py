@@ -11,6 +11,18 @@ from .serving_store import instance_key
 from .struct_values import assemble_struct_value, parse_struct_or_array
 
 
+async def _hidden_unmapped_columns(object_type_urn: str, hidden) -> set[str]:
+    """Serving-store rows keep every source column, mapped or not, while
+    per-property classifications exist only for mapped columns. An unmapped
+    column keeps the level the definition declares for it."""
+    object_type = await ontology.get_object_type(core.pool, object_type_urn)
+    if not object_type:
+        return set()
+    mapped = set((object_type.get("property_mapping") or {}).values())
+    declared = object_type.get("column_classification") or {}
+    return {column for column, level in declared.items() if column not in mapped and level in hidden}
+
+
 async def _mask_confidential_properties(
     object_type_urn: str, principal: Principal, rows: list[dict], *, key_prefix: str = ""
 ) -> list[dict]:
@@ -34,6 +46,7 @@ async def _mask_confidential_properties(
         return rows
     property_classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
     confidential_properties = {name for name, classification in property_classifications.items() if classification in hidden}
+    confidential_properties |= await _hidden_unmapped_columns(object_type_urn, hidden)
     if not confidential_properties:
         return rows
 

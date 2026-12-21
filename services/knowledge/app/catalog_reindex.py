@@ -34,6 +34,7 @@ async def _index_serving_rows(
     opensearch_password: str,
     generation: int,
     indexed_at: float,
+    raise_on_rejected: bool = True,
 ) -> tuple[list[str], int]:
     """Index serving-store rows as reads see them (pending Action edits laid
     over). Returns the ids written and how many failed Value Type checks."""
@@ -82,6 +83,7 @@ async def _index_serving_rows(
         instance_marking_groups=marking_groups,
         index_generation=generation,
         indexed_at=indexed_at,
+        raise_on_rejected=raise_on_rejected,
     )
     return ids, skipped
 
@@ -116,6 +118,8 @@ async def reindex_instances(
             opensearch_password=opensearch_password,
             generation=time.time_ns(),
             indexed_at=time.time(),
+            # A refused document must not hold up the shared queue; it is counted.
+            raise_on_rejected=False,
         )
     gone = [i for i in instance_ids if i not in set(written)]
     if gone:
