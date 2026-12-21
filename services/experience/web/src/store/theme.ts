@@ -45,23 +45,26 @@ export const useThemeStore = create<ThemeState>()(
     {
       name: "holon-theme",
       partialize: (state) => ({ preference: state.preference }),
+      merge: (persistedState, currentState) => {
+        const persisted = persistedState as Partial<Pick<ThemeState, "preference">> | undefined;
+        const preference = persisted?.preference ?? currentState.preference;
+        return {
+          ...currentState,
+          preference,
+          resolved: resolveTheme(preference),
+        };
+      },
       onRehydrateStorage: () => (state) => {
-        const preference = state?.preference ?? "system";
-        const resolved = resolveTheme(preference);
-        applyTheme(resolved);
-        useThemeStore.setState({ preference, resolved });
+        applyTheme(state?.resolved ?? resolveTheme("system"));
       },
     },
   ),
 );
 
 export function initTheme() {
-  const { preference, resolved } = useThemeStore.getState();
+  const { resolved } = useThemeStore.getState();
   applyTheme(resolved);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     useThemeStore.getState().syncSystem();
   });
-  if (preference !== useThemeStore.getState().preference) {
-    applyTheme(useThemeStore.getState().resolved);
-  }
 }

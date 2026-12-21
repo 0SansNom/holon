@@ -10,7 +10,11 @@ from typing import Iterator, Optional
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
 
-from holon_common.iceberg_ident import iceberg_read_identifiers
+from holon_common.iceberg_ident import (
+    iceberg_read_identifiers,
+    iceberg_table_identifier,
+    legacy_iceberg_enabled_for,
+)
 
 _LOAD_TABLE_RETRIES = 4
 _LOAD_TABLE_RETRY_DELAY_SECONDS = 1.5
@@ -72,7 +76,12 @@ def _load_table(table_name, tenant_id, catalog_uri, warehouse, s3_endpoint, acce
     catalog = _load_catalog(catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
     last_missing: Optional[NoSuchTableError] = None
     table = None
-    for identifier in iceberg_read_identifiers(tenant_id, table_name):
+    identifiers = (
+        iceberg_read_identifiers(tenant_id, table_name)
+        if legacy_iceberg_enabled_for(tenant_id)
+        else (iceberg_table_identifier(tenant_id, table_name),)
+    )
+    for identifier in identifiers:
         for attempt in range(1, _LOAD_TABLE_RETRIES + 1):
             try:
                 table = catalog.load_table(identifier)

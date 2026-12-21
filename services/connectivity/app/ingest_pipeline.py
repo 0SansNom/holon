@@ -32,7 +32,7 @@ _PIPELINE_CONNECTOR = "pipeline-transform"
 PIPELINE_BATCH_ROWS = int(os.environ.get("HOLON_PIPELINE_BATCH_ROWS", "5000"))
 
 
-def _function_invocation_token(tenant_id: str) -> str:
+def _function_invocation_token(*, tenant_id: str) -> str:
     """Mint a short-lived token for the pipeline's tenant, so functions resolve there."""
     principal = Principal(
         urn=build_urn(tenant_id, "global", "service-account", _PIPELINE_RUNNER),
@@ -44,7 +44,7 @@ def _function_invocation_token(tenant_id: str) -> str:
         principal, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS
     )
 
-async def _latest_dataset_version_urn(tenant_id: str, dataset_name: str) -> Optional[str]:
+async def _latest_dataset_version_urn(dataset_name: str, *, tenant_id: str) -> Optional[str]:
     """Latest dataset_version_urn of the tenant's dataset, whichever workspace produced it.
 
     Iceberg tables are keyed by (tenant, name), so the workspace segment of the URN is not matched.
@@ -59,7 +59,7 @@ async def _latest_dataset_version_urn(tenant_id: str, dataset_name: str) -> Opti
 
 async def _transform_batch(client: httpx.AsyncClient, step: dict, rows: list[dict], *, tenant_id: str) -> list[dict]:
     """Run one batch through the step's function, then check its value-type casts."""
-    headers = {"Authorization": f"Bearer {_function_invocation_token(tenant_id)}"}
+    headers = {"Authorization": f"Bearer {_function_invocation_token(tenant_id=tenant_id)}"}
     response = await client.post(
         f"{KNOWLEDGE_URL}/api/holon/functions/{step['function_name']}/invoke",
         json={"rows": rows},
@@ -100,7 +100,7 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
     try:
         for step in definition["steps"]:
             step_started_at = datetime.now(timezone.utc)
-            source_dataset_version_urn = await _latest_dataset_version_urn(tenant_id, step["input_dataset"])
+            source_dataset_version_urn = await _latest_dataset_version_urn(step["input_dataset"], tenant_id=tenant_id)
 
             writer = iceberg_writer.SnapshotWriter(step["output_dataset"], tenant_id=tenant_id, **ICEBERG_CONFIG)
             input_batches = iter_in_thread(

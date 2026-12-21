@@ -142,6 +142,7 @@ export function ApplicationPage() {
           title="Builder"
           panel={
             <ApplicationBuilder
+              key={application?.name ?? "new"}
               definition={draftDefinition}
               objectTypes={objectTypes}
               objectSets={objectSets}
@@ -161,9 +162,9 @@ export function ApplicationPage() {
             application ? (
               <Suspense fallback={<ObjectAppSkeleton />}>
                 {application.definition.surfaces.some(isAgentAppSurface) ? (
-                  <AgentAppView application={application} />
+                  <AgentAppView key={application.name} application={application} />
                 ) : (
-                  <ObjectAppView application={application} />
+                  <ObjectAppView key={application.name} application={application} />
                 )}
               </Suspense>
             ) : (

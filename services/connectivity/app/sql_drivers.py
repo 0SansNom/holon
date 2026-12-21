@@ -324,6 +324,7 @@ async def _fetch_mysql(
     conn = await _connect_mysql(host, port, database, username, password, tls)
     try:
         async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute("SET SESSION TRANSACTION READ ONLY")
             # None skips pyformat interpolation, so a literal % in a custom query survives.
             await cur.execute(sql, args or None)
             rows = await cur.fetchall()
@@ -339,6 +340,7 @@ async def _stream_mysql(host, port, database, username, password, sql, args, bat
     try:
         # Unbuffered cursor: rows arrive as they are read instead of all at execute().
         async with conn.cursor(aiomysql.SSDictCursor) as cur:
+            await cur.execute("SET SESSION TRANSACTION READ ONLY")
             await cur.execute(sql, args or None)
             while rows := await cur.fetchmany(batch_size):
                 yield [dict(row) for row in rows]
