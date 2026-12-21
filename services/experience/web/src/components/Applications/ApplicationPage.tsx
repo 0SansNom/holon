@@ -17,12 +17,10 @@ import {
   useProjects,
 } from "../../api/hooks";
 import { DashboardWidgets } from "./DashboardWidgets";
-import { ObjectAppView } from "./ObjectAppView";
-import { AgentAppView } from "./AgentAppView";
+import { ApplicationRuntime } from "./ApplicationRuntime";
 import { ApplicationBuilder } from "./Builder/ApplicationBuilder";
 import type { ApplicationDefinition } from "../../api/experience";
-import { isAgentAppSurface } from "../../api/experience";
-import { ApiError } from "../../api/client";
+import { ApiError, getErrorMessage } from "../../api/client";
 import { ResourceActionsMenu } from "../common/ResourceActionsMenu";
 import { DetailPage } from "../common/PageLayout";
 import { ObjectAppSkeleton } from "../common/Skeleton";
@@ -104,7 +102,12 @@ export function ApplicationPage() {
               minimal
               value={application.project_urn ?? ""}
               disabled={setProjectMutation.isPending}
-              onChange={(e) => setProjectMutation.mutate(e.target.value || null)}
+              onChange={(e) => {
+                setSaveError(null);
+                setProjectMutation.mutate(e.target.value || null, {
+                  onError: (err) => setSaveError(`Project change failed: ${getErrorMessage(err)}`),
+                });
+              }}
             >
               <option value="">No project</option>
               {projects.map((p) => (
@@ -161,11 +164,7 @@ export function ApplicationPage() {
           panel={
             application ? (
               <Suspense fallback={<ObjectAppSkeleton />}>
-                {application.definition.surfaces.some(isAgentAppSurface) ? (
-                  <AgentAppView key={application.name} application={application} />
-                ) : (
-                  <ObjectAppView key={application.name} application={application} />
-                )}
+                <ApplicationRuntime application={application} />
               </Suspense>
             ) : (
               <p className="hl-text-muted">Loading…</p>

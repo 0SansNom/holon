@@ -5,6 +5,7 @@ import {
   buildEditableProperties,
   buildFormatsBySourceKey,
   collectStructSampleKeys,
+  propertyWantsStructSample,
   effectivePropertyVisibility,
   emptyStructFieldExport,
   isPropertyHidden,
@@ -122,6 +123,14 @@ describe("propertyEditorUtils", () => {
       "country",
       "zip",
     ]);
+  });
+
+  it("only asks for sample rows for struct-shaped properties", () => {
+    expect(propertyWantsStructSample({ typeKind: "struct", arrayElementKind: "value_type" })).toBe(true);
+    expect(propertyWantsStructSample({ typeKind: "array", arrayElementKind: "struct" })).toBe(true);
+    expect(propertyWantsStructSample({ typeKind: "array", arrayElementKind: "value_type" })).toBe(false);
+    expect(propertyWantsStructSample({ typeKind: "value_type", arrayElementKind: "value_type" })).toBe(false);
+    expect(propertyWantsStructSample(undefined)).toBe(false);
   });
 
   it("maps empty field columns by field name and strips columns for SPT", () => {
