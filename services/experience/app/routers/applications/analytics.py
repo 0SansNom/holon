@@ -9,8 +9,10 @@ from holon_common import HolonError, Principal
 from ... import application_builder
 from ...deps import (
     KNOWLEDGE_URL,
-    _get_application_or_404,
+    _get_runtime_application_or_404,
+    _json_object,
     _proxy,
+    _seg,
     _upstream_authorization,
     current_principal,
 )
@@ -22,12 +24,12 @@ async def application_analytics_execute(
     name: str, http_request: Request, principal: Principal = Depends(current_principal)
 ) -> Response:
     """Execute ad-hoc analytics query for application analytics surface."""
-    application = await _get_application_or_404(name, principal)
+    application = await _get_runtime_application_or_404(name, principal)
     object_type = application_builder.resolve_analytics_object_type(application)
     if object_type is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no analytics surface")
 
-    body = await http_request.json()
+    body = await _json_object(http_request)
     if body.get("object_type") != object_type:
         raise HolonError.forbidden(
             "AnalyticsObjectTypeMismatch",
@@ -46,11 +48,11 @@ async def application_analytics_replay(
     name: str, plan_hash: str, http_request: Request, principal: Principal = Depends(current_principal)
 ) -> Response:
     """Replay execution plan for application analytics surface."""
-    application = await _get_application_or_404(name, principal)
+    application = await _get_runtime_application_or_404(name, principal)
     if application_builder.resolve_analytics_object_type(application) is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no analytics surface")
     return await _proxy(
         "POST",
-        f"{KNOWLEDGE_URL}/api/holon/execute/{plan_hash}/replay",
+        f"{KNOWLEDGE_URL}/api/holon/execute/{_seg(plan_hash)}/replay",
         authorization=_upstream_authorization(http_request),
     )

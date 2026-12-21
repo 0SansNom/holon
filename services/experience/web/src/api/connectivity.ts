@@ -392,95 +392,95 @@ export const connectivityApi = {
   listSources: () => api.get<GenericSource[]>(`${CONNECTIVITY_URL}/sources`),
   registerSource: (body: RegisterSourceRequest) => api.post<GenericSource>(`${CONNECTIVITY_URL}/sources`, body),
   sync: (dataset: string) => api.post<SyncResult>(`${CONNECTIVITY_URL}/sync`, { dataset }),
-  disableSource: (name: string) => api.post<GenericSource>(`${CONNECTIVITY_URL}/sources/${name}/disable`),
-  enableSource: (name: string) => api.post<GenericSource>(`${CONNECTIVITY_URL}/sources/${name}/enable`),
-  deleteSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sources/${name}`),
+  disableSource: (name: string) => api.post<GenericSource>(`${CONNECTIVITY_URL}/sources/${encodeURIComponent(name)}/disable`),
+  enableSource: (name: string) => api.post<GenericSource>(`${CONNECTIVITY_URL}/sources/${encodeURIComponent(name)}/enable`),
+  deleteSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sources/${encodeURIComponent(name)}`),
   listSyncs: () => api.get<SyncRun[]>(`${CONNECTIVITY_URL}/syncs`),
   listPlugins: () => api.get<ConnectorPlugin[]>(`${CONNECTIVITY_URL}/plugins`),
-  disablePlugin: (name: string) => api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${name}/disable`),
-  enablePlugin: (name: string) => api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${name}/enable`),
+  disablePlugin: (name: string) => api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${encodeURIComponent(name)}/disable`),
+  enablePlugin: (name: string) => api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${encodeURIComponent(name)}/enable`),
   setPluginSchedule: (name: string, scheduleIntervalMinutes: number | null) =>
-    api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${name}/schedule`, {
+    api.post<ConnectorPlugin>(`${CONNECTIVITY_URL}/plugins/${encodeURIComponent(name)}/schedule`, {
       schedule_interval_minutes: scheduleIntervalMinutes,
     }),
   listKafkaStreams: () => api.get<KafkaStreamSource[]>(`${CONNECTIVITY_URL}/kafka-streams`),
   registerKafkaStream: (body: RegisterKafkaStreamRequest) =>
     api.post<KafkaStreamSource>(`${CONNECTIVITY_URL}/kafka-streams`, body),
-  disableKafkaStream: (name: string) => api.post<KafkaStreamSource>(`${CONNECTIVITY_URL}/kafka-streams/${name}/disable`),
-  enableKafkaStream: (name: string) => api.post<KafkaStreamSource>(`${CONNECTIVITY_URL}/kafka-streams/${name}/enable`),
-  deleteKafkaStream: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/kafka-streams/${name}`),
+  disableKafkaStream: (name: string) => api.post<KafkaStreamSource>(`${CONNECTIVITY_URL}/kafka-streams/${encodeURIComponent(name)}/disable`),
+  enableKafkaStream: (name: string) => api.post<KafkaStreamSource>(`${CONNECTIVITY_URL}/kafka-streams/${encodeURIComponent(name)}/enable`),
+  deleteKafkaStream: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/kafka-streams/${encodeURIComponent(name)}`),
 
   listConnections: () => api.get<GenericConnection[]>(`${CONNECTIVITY_URL}/connections`),
   registerConnection: (body: RegisterConnectionRequest) => api.post<GenericConnection>(`${CONNECTIVITY_URL}/connections`, body),
-  deleteConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/connections/${name}`),
+  deleteConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/connections/${encodeURIComponent(name)}`),
 
   listSqlConnections: () => api.get<SqlConnection[]>(`${CONNECTIVITY_URL}/sql-connections`),
   registerSqlConnection: (body: RegisterSqlConnectionRequest) =>
     api.post<SqlConnection>(`${CONNECTIVITY_URL}/sql-connections`, body),
-  deleteSqlConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sql-connections/${name}`),
+  deleteSqlConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sql-connections/${encodeURIComponent(name)}`),
 
   listSqlSources: () => api.get<SqlSource[]>(`${CONNECTIVITY_URL}/sql-sources`),
   registerSqlSource: (body: RegisterSqlSourceRequest) =>
     api.post<SqlSource>(`${CONNECTIVITY_URL}/sql-sources`, body),
-  disableSqlSource: (name: string) => api.post<SqlSource>(`${CONNECTIVITY_URL}/sql-sources/${name}/disable`),
-  enableSqlSource: (name: string) => api.post<SqlSource>(`${CONNECTIVITY_URL}/sql-sources/${name}/enable`),
-  deleteSqlSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sql-sources/${name}`),
+  disableSqlSource: (name: string) => api.post<SqlSource>(`${CONNECTIVITY_URL}/sql-sources/${encodeURIComponent(name)}/disable`),
+  enableSqlSource: (name: string) => api.post<SqlSource>(`${CONNECTIVITY_URL}/sql-sources/${encodeURIComponent(name)}/enable`),
+  deleteSqlSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sql-sources/${encodeURIComponent(name)}`),
 
   listObjectConnections: () => api.get<ObjectConnection[]>(`${CONNECTIVITY_URL}/object-connections`),
   registerObjectConnection: (body: RegisterObjectConnectionRequest) =>
     api.post<ObjectConnection>(`${CONNECTIVITY_URL}/object-connections`, body),
-  deleteObjectConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/object-connections/${name}`),
+  deleteObjectConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/object-connections/${encodeURIComponent(name)}`),
 
   listObjectSources: () => api.get<ObjectSource[]>(`${CONNECTIVITY_URL}/object-sources`),
   registerObjectSource: (body: RegisterObjectSourceRequest) =>
     api.post<ObjectSource>(`${CONNECTIVITY_URL}/object-sources`, body),
-  disableObjectSource: (name: string) => api.post<ObjectSource>(`${CONNECTIVITY_URL}/object-sources/${name}/disable`),
-  enableObjectSource: (name: string) => api.post<ObjectSource>(`${CONNECTIVITY_URL}/object-sources/${name}/enable`),
-  deleteObjectSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/object-sources/${name}`),
+  disableObjectSource: (name: string) => api.post<ObjectSource>(`${CONNECTIVITY_URL}/object-sources/${encodeURIComponent(name)}/disable`),
+  enableObjectSource: (name: string) => api.post<ObjectSource>(`${CONNECTIVITY_URL}/object-sources/${encodeURIComponent(name)}/enable`),
+  deleteObjectSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/object-sources/${encodeURIComponent(name)}`),
 
   listSftpConnections: () => api.get<SftpConnection[]>(`${CONNECTIVITY_URL}/sftp-connections`),
   registerSftpConnection: (body: RegisterSftpConnectionRequest) =>
     api.post<SftpConnection>(`${CONNECTIVITY_URL}/sftp-connections`, body),
-  deleteSftpConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sftp-connections/${name}`),
+  deleteSftpConnection: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sftp-connections/${encodeURIComponent(name)}`),
 
   listSftpSources: () => api.get<SftpSource[]>(`${CONNECTIVITY_URL}/sftp-sources`),
   registerSftpSource: (body: RegisterSftpSourceRequest) =>
     api.post<SftpSource>(`${CONNECTIVITY_URL}/sftp-sources`, body),
-  disableSftpSource: (name: string) => api.post<SftpSource>(`${CONNECTIVITY_URL}/sftp-sources/${name}/disable`),
-  enableSftpSource: (name: string) => api.post<SftpSource>(`${CONNECTIVITY_URL}/sftp-sources/${name}/enable`),
-  deleteSftpSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sftp-sources/${name}`),
+  disableSftpSource: (name: string) => api.post<SftpSource>(`${CONNECTIVITY_URL}/sftp-sources/${encodeURIComponent(name)}/disable`),
+  enableSftpSource: (name: string) => api.post<SftpSource>(`${CONNECTIVITY_URL}/sftp-sources/${encodeURIComponent(name)}/enable`),
+  deleteSftpSource: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/sftp-sources/${encodeURIComponent(name)}`),
 
   listSalesforceConnections: () => api.get<SalesforceConnection[]>(`${CONNECTIVITY_URL}/salesforce-connections`),
   registerSalesforceConnection: (body: RegisterSalesforceConnectionRequest) =>
     api.post<SalesforceConnection>(`${CONNECTIVITY_URL}/salesforce-connections`, body),
   deleteSalesforceConnection: (name: string) =>
-    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/salesforce-connections/${name}`),
+    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/salesforce-connections/${encodeURIComponent(name)}`),
 
   listSalesforceSources: () => api.get<SalesforceSource[]>(`${CONNECTIVITY_URL}/salesforce-sources`),
   registerSalesforceSource: (body: RegisterSalesforceSourceRequest) =>
     api.post<SalesforceSource>(`${CONNECTIVITY_URL}/salesforce-sources`, body),
   disableSalesforceSource: (name: string) =>
-    api.post<SalesforceSource>(`${CONNECTIVITY_URL}/salesforce-sources/${name}/disable`),
+    api.post<SalesforceSource>(`${CONNECTIVITY_URL}/salesforce-sources/${encodeURIComponent(name)}/disable`),
   enableSalesforceSource: (name: string) =>
-    api.post<SalesforceSource>(`${CONNECTIVITY_URL}/salesforce-sources/${name}/enable`),
+    api.post<SalesforceSource>(`${CONNECTIVITY_URL}/salesforce-sources/${encodeURIComponent(name)}/enable`),
   deleteSalesforceSource: (name: string) =>
-    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/salesforce-sources/${name}`),
+    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/salesforce-sources/${encodeURIComponent(name)}`),
 
   listWriteTargets: () => api.get<WriteTarget[]>(`${CONNECTIVITY_URL}/write-targets`),
   registerWriteTarget: (body: RegisterWriteTargetRequest) =>
     api.post<WriteTarget>(`${CONNECTIVITY_URL}/write-targets`, body),
   deleteWriteTarget: (datasetName: string) =>
-    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/write-targets/${datasetName}`),
+    api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/write-targets/${encodeURIComponent(datasetName)}`),
 
   listPipelines: () => api.get<PipelineDefinition[]>(`${CONNECTIVITY_URL}/pipelines`),
-  getPipeline: (name: string) => api.get<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${name}`),
+  getPipeline: (name: string) => api.get<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}`),
   createPipeline: (name: string, body: { steps: TransformStep[] }) =>
-    api.post<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${name}`, body),
-  deletePipeline: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/pipelines/${name}`),
-  runPipeline: (name: string) => api.post<PipelineRun>(`${CONNECTIVITY_URL}/pipelines/${name}/run`),
-  listPipelineRuns: (name: string) => api.get<PipelineRun[]>(`${CONNECTIVITY_URL}/pipelines/${name}/runs`),
+    api.post<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}`, body),
+  deletePipeline: (name: string) => api.delete<{ deleted: string }>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}`),
+  runPipeline: (name: string) => api.post<PipelineRun>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}/run`),
+  listPipelineRuns: (name: string) => api.get<PipelineRun[]>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}/runs`),
   setPipelineSchedule: (name: string, scheduleIntervalMinutes: number | null) =>
-    api.post<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${name}/schedule`, {
+    api.post<PipelineDefinition>(`${CONNECTIVITY_URL}/pipelines/${encodeURIComponent(name)}/schedule`, {
       schedule_interval_minutes: scheduleIntervalMinutes,
     }),
 };

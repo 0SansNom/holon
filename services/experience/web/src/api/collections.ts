@@ -16,14 +16,14 @@ export interface CollectionDetail extends Collection {
 
 export const collectionsApi = {
   list: () => api.get<Collection[]>(`${EXPERIENCE_URL}/api/collections`),
-  get: (id: number) => api.get<CollectionDetail>(`${EXPERIENCE_URL}/api/collections/${id}`),
+  get: (id: number) => api.get<CollectionDetail>(`${EXPERIENCE_URL}/api/collections/${encodeURIComponent(id)}`),
   create: (name: string, description?: string) =>
     api.post<Collection>(`${EXPERIENCE_URL}/api/collections`, { name, description }),
-  delete: (id: number) => api.delete<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${id}`),
+  delete: (id: number) => api.delete<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${encodeURIComponent(id)}`),
   addMember: (id: number, urn: string) =>
-    api.post<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${id}/members/${encodeURIComponent(urn)}`),
+    api.post<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${encodeURIComponent(id)}/members/${encodeURIComponent(urn)}`),
   removeMember: (id: number, urn: string) =>
-    api.delete<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${id}/members/${encodeURIComponent(urn)}`),
+    api.delete<{ status: string }>(`${EXPERIENCE_URL}/api/collections/${encodeURIComponent(id)}/members/${encodeURIComponent(urn)}`),
   listForResource: (urn: string) =>
     api.get<Collection[]>(`${EXPERIENCE_URL}/api/resources/${encodeURIComponent(urn)}/collections`),
 };
