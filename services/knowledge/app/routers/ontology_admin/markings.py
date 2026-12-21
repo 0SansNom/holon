@@ -196,12 +196,16 @@ async def set_instance_markings(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {object_type}") from exc
     await core._authorize_object_type(principal, object_type_urn, "write")
     try:
+        async def _check_current(current_markings: list[str]) -> None:
+            await core._authorize_markings(principal, current_markings)
+
         markings = await ontology.set_instance_markings(
             core.pool,
             object_type_urn=object_type_urn,
             tenant_id=principal.tenant_id,
             instance_id=instance_id,
             markings=request.markings,
+            authorize_current=_check_current,
         )
     except ValueError as exc:
         raise ontology_http_error(exc, 'MarkingValidationFailed') from exc

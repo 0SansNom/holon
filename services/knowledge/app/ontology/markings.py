@@ -282,21 +282,43 @@ async def _validate_markings(pool: asyncpg.Pool, *, tenant_id: str, markings: li
 
 
 async def set_instance_markings(
-    pool: asyncpg.Pool, *, object_type_urn: str, tenant_id: str, instance_id: str, markings: list[str]
+    pool: asyncpg.Pool,
+    *,
+    object_type_urn: str,
+    tenant_id: str,
+    instance_id: str,
+    markings: list[str],
+    authorize_current=None,
 ) -> list[str]:
     await _validate_markings(pool, tenant_id=tenant_id, markings=markings)
-    await pool.execute(
-        """
-        INSERT INTO instance_marking (object_type_urn, tenant_id, instance_id, markings, updated_at)
-        VALUES ($1, $2, $3, $4::jsonb, now())
-        ON CONFLICT (object_type_urn, tenant_id, instance_id) DO UPDATE SET
-            markings = EXCLUDED.markings, updated_at = now()
-        """,
-        object_type_urn,
-        tenant_id,
-        instance_id,
-        json.dumps(markings),
-    )
+    async with pool.acquire() as conn, conn.transaction():
+        existing = await conn.fetchrow(
+            """
+            SELECT markings FROM instance_marking
+            WHERE object_type_urn = $1 AND tenant_id = $2 AND instance_id = $3
+            FOR UPDATE
+            """,
+            object_type_urn,
+            tenant_id,
+            instance_id,
+        )
+        if existing is not None and authorize_current is not None:
+            raw_current = existing["markings"]
+            current_markings = json.loads(raw_current) if isinstance(raw_current, str) else list(raw_current or [])
+            if current_markings:
+                await authorize_current(current_markings)
+        await conn.execute(
+            """
+            INSERT INTO instance_marking (object_type_urn, tenant_id, instance_id, markings, updated_at)
+            VALUES ($1, $2, $3, $4::jsonb, now())
+            ON CONFLICT (object_type_urn, tenant_id, instance_id) DO UPDATE SET
+                markings = EXCLUDED.markings, updated_at = now()
+            """,
+            object_type_urn,
+            tenant_id,
+            instance_id,
+            json.dumps(markings),
+        )
     return markings
 
 

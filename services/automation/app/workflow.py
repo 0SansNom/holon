@@ -6,7 +6,9 @@ and declared compensation steps.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from urllib.parse import quote
 import uuid
 from typing import Optional
 
@@ -22,6 +24,7 @@ from holon_common import (
     Principal,
     active_jwt,
     build_urn,
+    is_production,
     issue_token,
     outbox,
 )
@@ -86,8 +89,10 @@ async def _notify_generic_write_target(
     token = _mint(_workflow_engine_principal(tenant_id), jwt_secret, ttl_seconds=60)
 
     async def _do() -> httpx.Response:
+        safe_dataset = quote(dataset_name, safe="")
+        safe_instance = quote(instance_id, safe="")
         response = await client.post(
-            f"{connectivity_url}/source/{dataset_name}/{instance_id}/write",
+            f"{connectivity_url}/source/{safe_dataset}/{safe_instance}/write",
             json={"edits": edits},
             headers={"Authorization": f"Bearer {token}"},
         )
@@ -159,14 +164,29 @@ async def _run_workflow(
     knowledge_url: str,
     jwt_secret: str,
 ) -> None:
+    existing = await pool.fetchrow(
+        "SELECT id, status FROM workflow_execution WHERE tenant_id = $1 AND approval_id = $2 "
+        "ORDER BY id DESC LIMIT 1",
+        tenant_id,
+        approval_id,
+    )
+    if existing and existing["status"] in ("completed", "compensated"):
+        logger.info(
+            "workflow for approval %s (tenant %s) already %s, skipping duplicate execution",
+            approval_id,
+            tenant_id,
+            existing["status"],
+        )
+        return
+
     execution_id = await pool.fetchval(
         "INSERT INTO workflow_execution (tenant_id, approval_id, action_name, status) VALUES ($1, $2, $3, 'running') RETURNING id",
         tenant_id, approval_id, action_name,
     )
 
     try:
-        # Test failure sentinel hook
-        if reason == WRITEBACK_FAILURE_SENTINEL:
+        # Test failure sentinel hook — strictly disabled in production
+        if not is_production() and reason == WRITEBACK_FAILURE_SENTINEL:
             raise httpx.HTTPError("simulated downstream failure")
         await _notify_generic_write_target(
             client, connectivity_breaker,
@@ -233,6 +253,8 @@ async def consume_events(
     connectivity_url: str,
     knowledge_url: str,
     jwt_secret: str,
+    max_transient_retries: int = 5,
+    retry_base_delay: float = 1.0,
 ) -> None:
     """Consume Knowledge events to execute writeback workflows for approved actions."""
     async with httpx.AsyncClient(
@@ -243,41 +265,81 @@ async def consume_events(
 
         await consumer.start()
         async for event in consumer:
-            try:
-                if event.event_type != "knowledge.action.invoked":
-                    continue
-                action_name = event.payload["action_name"]
-                approval_id = event.payload.get("approval_id")
-                if approval_id is None:
-                    continue
-                instance_urn = event.payload["instance_urn"]
+            last_transient_exc: Optional[Exception] = None
+            for attempt in range(max_transient_retries + 1):
+                try:
+                    if event.event_type != "knowledge.action.invoked":
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    action_name = event.payload["action_name"]
+                    approval_id = event.payload.get("approval_id")
+                    if approval_id is None:
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    instance_urn = event.payload["instance_urn"]
 
-                edits = event.payload.get("edits")
-                if edits is None:
-                    continue
-                writeback_dataset = await _fetch_writeback_dataset(
-                    client, tenant_id=event.tenant_id, action_name=action_name,
-                    knowledge_url=knowledge_url, jwt_secret=jwt_secret,
-                )
-                if writeback_dataset is None:
-                    continue
-                _, _, local = instance_urn.rpartition(":")
-                _, _, instance_id = local.rpartition("/")
-                await _run_workflow(
-                    pool, client, connectivity_breaker, knowledge_breaker,
-                    tenant_id=event.tenant_id,
-                    workspace_id=workspace_id,
-                    approval_id=approval_id,
-                    action_name=action_name,
-                    instance_urn=instance_urn,
-                    reason=event.payload.get("reason", ""),
-                    dataset_name=writeback_dataset,
-                    instance_id=instance_id,
-                    edits=edits,
-                    connectivity_url=connectivity_url,
-                    knowledge_url=knowledge_url,
-                    jwt_secret=jwt_secret,
-                )
-            except Exception:
-                logger.exception("failed to process workflow trigger for event %s, skipping", event.event_id)
-            await consumer.commit()
+                    edits = event.payload.get("edits")
+                    if edits is None:
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    writeback_dataset = await _fetch_writeback_dataset(
+                        client, tenant_id=event.tenant_id, action_name=action_name,
+                        knowledge_url=knowledge_url, jwt_secret=jwt_secret,
+                    )
+                    if writeback_dataset is None:
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    _, _, local = instance_urn.rpartition(":")
+                    _, _, instance_id = local.rpartition("/")
+                    await _run_workflow(
+                        pool, client, connectivity_breaker, knowledge_breaker,
+                        tenant_id=event.tenant_id,
+                        workspace_id=workspace_id,
+                        approval_id=approval_id,
+                        action_name=action_name,
+                        instance_urn=instance_urn,
+                        reason=event.payload.get("reason", ""),
+                        dataset_name=writeback_dataset,
+                        instance_id=instance_id,
+                        edits=edits,
+                        connectivity_url=connectivity_url,
+                        knowledge_url=knowledge_url,
+                        jwt_secret=jwt_secret,
+                    )
+                    await consumer.commit()
+                    last_transient_exc = None
+                    break
+                except (httpx.HTTPError, CircuitBreakerOpenError, asyncpg.PostgresError, OSError, TimeoutError) as exc:
+                    last_transient_exc = exc
+                    if attempt < max_transient_retries:
+                        delay = min(30.0, retry_base_delay * (2 ** attempt))
+                        logger.warning(
+                            "transient failure processing workflow trigger for event %s (attempt %d/%d) — retrying in %.2fs",
+                            event.event_id, attempt + 1, max_transient_retries + 1, delay,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    else:
+                        logger.exception(
+                            "transient failure persisted for workflow trigger event %s after %d attempts — quarantining",
+                            event.event_id, max_transient_retries + 1,
+                        )
+                except Exception as exc:
+                    logger.exception(
+                        "permanent failure processing workflow trigger for event %s — quarantining",
+                        event.event_id,
+                    )
+                    last_transient_exc = exc
+                    break
+
+            if last_transient_exc is not None:
+                dlq_attempt = 0
+                while not await consumer.quarantine_envelope(event, last_transient_exc):
+                    delay = min(30.0, max(retry_base_delay, 0.1) * (2 ** min(dlq_attempt, 6)))
+                    await asyncio.sleep(delay)
+                    dlq_attempt += 1
+                await consumer.commit()

@@ -153,9 +153,12 @@ async def replay_agent_session(session_urn: str, principal: Principal = Depends(
     session = await agent_runtime.get_session(deps.pool, session_urn)
     require_own_session(session, principal)
     await _authorize_agent_session(principal, "read", session_urn=session_urn)
+    await enforce_spend(principal)
     try:
-        return await agent_runtime.replay_session(deps.pool, session_urn=session_urn, llm=deps.llm)
+        body = await agent_runtime.replay_session(deps.pool, session_urn=session_urn, llm=deps.llm)
     except ValueError as exc:
         raise HolonError.invalid_argument('AgentRequestInvalid', str(exc)) from exc
+    await record_response_tokens(principal, body)
+    return body
 
 

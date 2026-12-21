@@ -10,7 +10,7 @@ from holon_common.audit import emit_audit
 from holon_common.service_runtime import list_audit_events_http
 
 from .. import deps
-from ..deps import TENANT_ID, _authorize_workspace, current_principal
+from ..deps import TENANT_ID, WORKSPACE_ID, _authorize_workspace, current_principal
 from ..ingest import QuiesceRequest
 
 
@@ -49,6 +49,7 @@ async def list_connectivity_audit_events(
 async def admin_quiesce(body: QuiesceRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Toggle scheduled ingestion quiesce status across replicas."""
     require_tenant_match(principal, TENANT_ID)  # bootstrap admins only for instance quiesce
+    await _authorize_workspace(principal, "approve", workspace_id=WORKSPACE_ID)
     await deps.pool.execute(
         """
         INSERT INTO connectivity_runtime (key, value, updated_at) VALUES ('quiesced', $1, now())
