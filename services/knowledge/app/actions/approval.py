@@ -130,14 +130,22 @@ async def get_approval(pool: asyncpg.Pool, approval_id: int) -> Optional[dict]:
     return dict(row) if row else None
 
 
-async def list_approvals(pool: asyncpg.Pool, tenant_id: str, status: Optional[str] = None) -> list[dict]:
-    if status:
-        rows = await pool.fetch(
-            "SELECT * FROM action_approval WHERE tenant_id = $1 AND status = $2 ORDER BY requested_at DESC",
-            tenant_id, status,
-        )
-    else:
-        rows = await pool.fetch(
-            "SELECT * FROM action_approval WHERE tenant_id = $1 ORDER BY requested_at DESC", tenant_id
-        )
+async def list_approvals(
+    pool: asyncpg.Pool,
+    tenant_id: str,
+    status: Optional[str] = None,
+    *,
+    before_id: Optional[int] = None,
+    limit: Optional[int] = None,
+) -> list[dict]:
+    """Newest first (by id), keyset-paged with `before_id`."""
+    rows = await pool.fetch(
+        """
+        SELECT * FROM action_approval
+        WHERE tenant_id = $1 AND ($2::text IS NULL OR status = $2) AND ($3::bigint IS NULL OR id < $3)
+        ORDER BY id DESC
+        LIMIT $4
+        """,
+        tenant_id, status or None, before_id, limit,
+    )
     return [dict(row) for row in rows]
