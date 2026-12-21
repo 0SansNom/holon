@@ -11,12 +11,13 @@ the instance id.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from holon_common import HolonError, Principal, build_urn
@@ -26,7 +27,7 @@ from ... import core
 from ...actions import list_instance_timeline
 from ...actions.declarative import _write_instance_edits
 from ...serving_store import instance_key
-from .paging_deps import page_response, paging_query
+from .paging_deps import after_id_from_cursor, page_from_resolved, paging_query
 from ...paging import MAX_WALK_ITEMS
 
 router = APIRouter()
@@ -34,6 +35,8 @@ router = APIRouter()
 MAX_HOPS = 3
 DEFAULT_HOPS = 2
 MAX_NODES = 200
+EXPORT_BATCH = 500
+MAX_PLUGIN_EXPORT_ROWS = MAX_WALK_ITEMS
 
 
 async def _require_handle(object_type: str, tenant_id: str) -> dict:
@@ -64,15 +67,25 @@ async def export_objects(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}") from exc
     await core._authorize_object_type(principal, object_type_urn, "read")
     handle = await _require_handle(object_type, principal.tenant_id)
-    rows = await core._resolve_many(object_type, principal.tenant_id, handle["fetch_fn"], principal=principal)
 
     if format == "json":
-        return JSONResponse(content=jsonable_encoder(rows))
+        return StreamingResponse(
+            _export_json(object_type, principal, handle["fetch_fn"]), media_type="application/json"
+        )
 
     found = await export_format_registry.find_active_format(core.pool, principal.tenant_id, format)
     if found is None:
         raise HolonError.invalid_argument('UnknownExportFormat', f"unknown export format {format!r}", format=format)
     entry_point, content_type = found
+    rows = await core._resolve_many(
+        object_type, principal.tenant_id, handle["fetch_fn"], principal=principal, limit=MAX_PLUGIN_EXPORT_ROWS + 1
+    )
+    if len(rows) > MAX_PLUGIN_EXPORT_ROWS:
+        raise HolonError.invalid_argument(
+            "ExportTooLarge",
+            f"an export through a format plugin is limited to {MAX_PLUGIN_EXPORT_ROWS} instances; use format=json",
+            format=format,
+        )
     try:
         body = await plugin_sandbox.serialize(entry_point, jsonable_encoder(rows), tenant_id=principal.tenant_id)
     except TimeoutError as exc:
@@ -82,15 +95,24 @@ async def export_objects(
     return Response(content=body, media_type=content_type)
 
 
-def _coerce_instance_id(object_type: str, instance_id: str):
-    """The graph/links endpoints serve any ObjectType generically, so the
-    id type isn't known ahead of time — try int, fall back to string, the
-    same discipline `resolver.fetch_generic` already applies on its own end.
-    """
-    try:
-        return int(instance_id)
-    except ValueError:
-        return instance_id
+async def _export_json(object_type: str, principal: Principal, fetch_fn):
+    """The JSON array, written batch by batch along the keyset order."""
+    after_id = None
+    first = True
+    yield b"["
+    while True:
+        rows = await core._resolve_many(
+            object_type, principal.tenant_id, fetch_fn, principal=principal, after_id=after_id, limit=EXPORT_BATCH
+        )
+        for row in jsonable_encoder(rows):
+            yield (b"" if first else b",") + json.dumps(
+                row, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode()
+            first = False
+        if len(rows) < EXPORT_BATCH:
+            break
+        after_id = instance_key(rows[-1])
+    yield b"]"
 
 
 def _to_node(object_type: str, instance_id, row: dict, *, hop: int) -> dict:
@@ -143,13 +165,20 @@ async def _traverse_neighborhood(
         next_frontier = []
         for current_type, current_id, current_row in frontier:
             for relation in relation_types:
+                room = MAX_NODES - len(nodes)
+                if room <= 0:
+                    truncated = True
+                    break
                 result = await core._resolve_relation_neighbors(
                     relation, current_type, current_id, current_row, principal,
                     authorized_types=authorized_types, property_mapping_cache=property_mapping_cache,
+                    limit=room + 1,
                 )
                 if result is None:
                     continue
                 neighbor_type, neighbor_rows, direction = result
+                if len(neighbor_rows) > room:
+                    truncated = True
 
                 for neighbor_row in neighbor_rows:
                     if len(nodes) >= MAX_NODES:
@@ -168,6 +197,8 @@ async def _traverse_neighborhood(
                         nodes[n_id] = _to_node(neighbor_type, neighbor_id, neighbor_row, hop=hop)
                         if hop < hops:
                             next_frontier.append((neighbor_type, neighbor_id, neighbor_row))
+            if truncated:
+                break
         frontier = next_frontier
         if truncated or not frontier:
             break
@@ -192,9 +223,8 @@ async def get_object_graph(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
 
-    typed_id = _coerce_instance_id(object_type, instance_id)
     root_row = await core._resolve_one(
-        object_type, principal.tenant_id, typed_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
+        object_type, principal.tenant_id, instance_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
     )
     if root_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
@@ -217,9 +247,8 @@ async def _read_object_link(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
 
-    typed_id = _coerce_instance_id(object_type, instance_id)
     current_row = await core._resolve_one(
-        object_type, principal.tenant_id, typed_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
+        object_type, principal.tenant_id, instance_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
     )
     if current_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
@@ -234,6 +263,7 @@ async def _read_object_link(
     result = await core._resolve_relation_neighbors(
         matched, object_type, instance_pk, current_row, principal,
         authorized_types={object_type}, property_mapping_cache={},
+        after_id=after_id_from_cursor(cursor), limit=page_size + 1,
     )
     if result is None:
         return {
@@ -247,9 +277,10 @@ async def _read_object_link(
         }
     neighbor_type, neighbor_rows, direction = result
     neighbor_ot = await ontology.get_object_type_by_name(core.pool, principal.tenant_id, neighbor_type)
+    paged = page_from_resolved(neighbor_rows, page_size=page_size)
     items = []
     link_objects = []
-    for row in neighbor_rows:
+    for row in paged["data"]:
         item = dict(row)
         link_obj = item.pop("_link_object", None)
         link_ot = item.pop("_link_object_type", None)
@@ -257,15 +288,12 @@ async def _read_object_link(
         items.append(item)
         if link_obj is not None:
             link_objects.append({"object_type": link_ot, "object": link_obj})
-    paged = page_response(items, page_size=page_size, cursor=cursor)
-    # Keep link_objects aligned with the *full* neighbor set for now — they
-    # are metadata for object-backed relations, not a second page stream.
     payload = {
         "relation": matched["name"],
         "direction": direction,
         "cardinality": matched["cardinality"],
         "storage_kind": matched.get("storage_kind") or "foreign_key",
-        "data": paged["data"],
+        "data": items,
         "nextPageToken": paged["nextPageToken"],
         "pageSize": paged["pageSize"],
     }
@@ -321,9 +349,8 @@ async def _mutate_link(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "write")
 
-    typed_id = _coerce_instance_id(object_type, instance_id)
     current_row = await core._resolve_one(
-        object_type, principal.tenant_id, typed_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
+        object_type, principal.tenant_id, instance_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
     )
     if current_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
@@ -354,7 +381,7 @@ async def _mutate_link(
                     conn,
                     principal.tenant_id,
                     object_type,
-                    str(typed_id),
+                    instance_id,
                     {fk_property: None if unlink else target_id},
                     action_urn=action_urn,
                     actor=principal,
@@ -380,9 +407,9 @@ async def _mutate_link(
 
     # Normalize orientation: overlay always stores (source_ot_id, target_ot_id).
     if object_type == source_name:
-        source_id, neighbor_id = typed_id, target_id
+        source_id, neighbor_id = instance_id, target_id
     elif object_type == target_name:
-        source_id, neighbor_id = target_id, typed_id
+        source_id, neighbor_id = target_id, instance_id
     else:
         raise HolonError.invalid_argument('ObjectTypeNotOnRelation', "object type is not an end of this relation")
 
@@ -442,18 +469,12 @@ async def delete_object_link(
     For join_dataset / object_backed, pass `target_id` (query) identifying
     the other end of the pair to remove.
     """
-    coerced_target: object = target_id
-    if target_id is not None:
-        try:
-            coerced_target = int(target_id) if target_id.isdigit() else target_id
-        except (TypeError, ValueError):
-            coerced_target = target_id
     return await _mutate_link(
         object_type=object_type,
         instance_id=instance_id,
         link_name=link_name,
         principal=principal,
-        target_id=coerced_target,
+        target_id=target_id,
         unlink=True,
     )
 
@@ -477,9 +498,8 @@ async def get_object_timeline(
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType {object_type!r}")
     await core._authorize_object_type(principal, handle["urn"], "read")
 
-    typed_id = _coerce_instance_id(object_type, instance_id)
     current_row = await core._resolve_one(
-        object_type, principal.tenant_id, typed_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
+        object_type, principal.tenant_id, instance_id, handle["fetch_fn"], handle["id_kwarg"], principal=principal,
     )
     if current_row is None:
         raise await core.instance_not_found(object_type, principal.tenant_id, instance_id)
