@@ -35,8 +35,9 @@ import {
   type MetaState,
   metaFromSpt,
   metaPayload,
+  serializeFormat,
 } from "./sharedPropertyTypeMeta";
-export { serializeFormat } from "./sharedPropertyTypeMeta";
+export { serializeFormat };
 
 function VisibilityField({ meta, onChange }: { meta: MetaState; onChange: (next: MetaState) => void }) {
   return (
