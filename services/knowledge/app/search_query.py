@@ -25,6 +25,23 @@ PROTECTED_LEVELS = ("confidential", "restricted")
 def _text_fields(*, visible_levels: tuple[str, ...]) -> list[str]:
     return ["text", *(f"{level}_text" for level in visible_levels)]
 
+_QUERY_STRING_RESERVED = frozenset('+-=&|!(){}[]^"~:\\/')
+
+
+def _escape_query_string(text: str) -> str:
+    """Caller text as `query_string` terms: only `*` and `?` keep their
+    wildcard meaning. Every other operator is escaped, so `field:value`,
+    ranges and groups cannot reach a field outside `fields`. `<` and `>`
+    cannot be escaped in this syntax and are dropped."""
+    out: list[str] = []
+    for char in text:
+        if char in "<>":
+            continue
+        if char in _QUERY_STRING_RESERVED:
+            out.append("\\")
+        out.append(char)
+    return "".join(out)
+
 def _text_query_clause(
     query_text: str,
     *,
@@ -44,7 +61,7 @@ def _text_query_clause(
     if allow_leading_wildcards:
         return {
             "query_string": {
-                "query": query_text,
+                "query": _escape_query_string(query_text),
                 "fields": fields,
                 "allow_leading_wildcard": True,
                 "analyze_wildcard": True,
