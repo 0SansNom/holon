@@ -149,6 +149,15 @@ def test_editing_a_draft_updates_in_place_but_editing_after_promotion_creates_a_
     assert v2["version"] == 2, v2
     assert v2["status"] == "draft", v2
 
+    # Runtime surfaces keep serving promoted v1 until v2 is promoted.
+    status, blocked = _request(
+        "POST",
+        f"{EXPERIENCE}/api/applications/{name}/data/1/actions/closeAccount",
+        token=jdoe_token,
+        body={"reason": "draft only"},
+    )
+    assert status == 403, blocked
+
     # v2 is still a draft, so this promotes it for the first time...
     status, v2_promoted = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
     assert status == 200 and v2_promoted["version"] == 2 and v2_promoted["status"] == "promoted", v2_promoted
@@ -169,7 +178,7 @@ def test_object_app_data_surface_serves_list_detail_and_gates_undeclared_actions
 
     status, listing = _request("GET", f"{EXPERIENCE}/api/applications/{name}/data", token=jdoe_token)
     assert status == 200, listing
-    assert isinstance(listing, list) and len(listing) > 0, listing
+    assert isinstance(listing["data"], list) and len(listing["data"]) > 0, listing
 
     status, detail = _request("GET", f"{EXPERIENCE}/api/applications/{name}/data/1", token=jdoe_token)
     assert status == 200, detail
@@ -228,6 +237,8 @@ def test_dashboard_surface_serves_kpi_and_table_widgets(jdoe_token: str) -> None
     assert status == 200, app
     assert set(app["dependencies"]["objectTypes"]) == {"Customer", "Order"}, app
     assert app["dependencies"]["objectSets"] == [], app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
 
     status, dash = _request("GET", f"{EXPERIENCE}/api/applications/{name}/dashboard", token=jdoe_token)
     assert status == 200, dash
@@ -301,6 +312,8 @@ def test_dashboard_and_object_app_bind_object_set(jdoe_token: str, msmith_token:
     )
     assert status == 200, app
     assert app["dependencies"]["objectSets"] == [set_name], app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{app_name}/promote", token=jdoe_token)
+    assert status == 200
 
     status, dash = _request(
         "GET", f"{EXPERIENCE}/api/applications/{app_name}/dashboard", token=jdoe_token
@@ -311,10 +324,12 @@ def test_dashboard_and_object_app_bind_object_set(jdoe_token: str, msmith_token:
     assert len(dash["widgets"][1]["rows"]) == expected_count, dash
     assert all(row.get("status") == "shipped" for row in dash["widgets"][1]["rows"]), dash
 
-    status, rows = _request(
+    status, listing = _request(
         "GET", f"{EXPERIENCE}/api/applications/{app_name}/data", token=jdoe_token
     )
-    assert status == 200, rows
+    assert status == 200, listing
+    assert listing["nextPageToken"] is None, listing
+    rows = listing["data"]
     assert isinstance(rows, list), rows
     assert len(rows) == expected_count, rows
     assert all(row.get("status") == "shipped" for row in rows), rows
@@ -327,6 +342,8 @@ def test_form_surface_schema_validation_and_submission(jdoe_token: str) -> None:
         body={"definition": _full_definition_with_dashboard_and_form()},
     )
     assert status == 200, app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
 
     status, schema = _request("GET", f"{EXPERIENCE}/api/applications/{name}/form", token=jdoe_token)
     assert status == 200, schema
@@ -412,6 +429,8 @@ def test_analytics_execute_is_bounded_to_the_declared_object_type(jdoe_token: st
         "POST", f"{EXPERIENCE}/api/applications/{name}", token=jdoe_token, body={"definition": _analytics_definition()}
     )
     assert status == 200, app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
 
     status, group_by = _request(
         "POST", f"{EXPERIENCE}/api/applications/{name}/analytics/execute", token=jdoe_token,
@@ -436,6 +455,8 @@ def test_analytics_replay_proxies_through_and_analytics_masking_is_preserved(
         "POST", f"{EXPERIENCE}/api/applications/{name}", token=jdoe_token, body={"definition": _analytics_definition()}
     )
     assert status == 200, app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
 
     status, run = _request(
         "POST", f"{EXPERIENCE}/api/applications/{name}/analytics/execute", token=jdoe_token,
@@ -468,6 +489,8 @@ def test_analytics_endpoints_require_the_surface_to_be_declared(jdoe_token: str)
         "POST", f"{EXPERIENCE}/api/applications/{name}", token=jdoe_token, body={"definition": _object_app_definition()}
     )
     assert status == 200, app
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
     status, err = _request(
         "POST", f"{EXPERIENCE}/api/applications/{name}/analytics/execute", token=jdoe_token,
         body={"object_type": "Customer", "operation": "count", "filter_property": "id", "filter_value": "1"},

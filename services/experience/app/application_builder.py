@@ -108,11 +108,7 @@ async def set_application_project(
     )
     return await get_application(pool, tenant_id=tenant_id, name=name)
 
-async def get_application(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> Optional[dict]:
-    row = await pool.fetchrow(
-        "SELECT * FROM application WHERE tenant_id = $1 AND name = $2 ORDER BY version DESC LIMIT 1",
-        tenant_id, name,
-    )
+def _decode_row(row) -> Optional[dict]:
     if row is None:
         return None
     result = dict(row)
@@ -120,6 +116,32 @@ async def get_application(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> O
         if isinstance(result[field], str):
             result[field] = json.loads(result[field])
     return result
+
+async def get_application(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> Optional[dict]:
+    """Latest version, draft or promoted: what the builder edits."""
+    row = await pool.fetchrow(
+        "SELECT * FROM application WHERE tenant_id = $1 AND name = $2 ORDER BY version DESC LIMIT 1",
+        tenant_id, name,
+    )
+    return _decode_row(row)
+
+async def get_promoted_application(pool: asyncpg.Pool, *, tenant_id: str, name: str) -> Optional[dict]:
+    """Latest promoted version: what the application's runtime surfaces serve."""
+    row = await pool.fetchrow(
+        "SELECT * FROM application WHERE tenant_id = $1 AND name = $2 AND status = 'promoted' "
+        "ORDER BY version DESC LIMIT 1",
+        tenant_id, name,
+    )
+    return _decode_row(row)
+
+class ConcurrentApplicationEdit(Exception):
+    """Another writer changed the application between our read and our write."""
+
+_SAVE_ATTEMPTS = 3
+
+def _wrote_one_row(status: str) -> bool:
+    # asyncpg returns the command tag: "INSERT 0 1", "UPDATE 1", "UPDATE 0".
+    return status.rsplit(" ", 1)[-1] == "1"
 
 async def create_or_update_draft(
     pool: asyncpg.Pool,
@@ -137,29 +159,35 @@ async def create_or_update_draft(
         pool, http, knowledge_url=knowledge_url, intelligence_url=intelligence_url,
         authorization=authorization, definition=definition,
     )
-    existing = await get_application(pool, tenant_id=tenant_id, name=name)
+    definition_json, dependencies_json = json.dumps(definition), json.dumps(dependencies)
 
-    if existing is None:
-        await pool.execute(
-            "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn) "
-            "VALUES ($1, $2, 1, $3::jsonb, $4::jsonb, 'draft', $5)",
-            tenant_id, name, json.dumps(definition), json.dumps(dependencies),
-            application_urn(tenant_id, workspace_id, name),
-        )
-    elif existing["status"] == "draft":
-        await pool.execute(
-            "UPDATE application SET definition = $1::jsonb, dependencies = $2::jsonb WHERE id = $3",
-            json.dumps(definition), json.dumps(dependencies), existing["id"],
-        )
-    else:
-        await pool.execute(
-            "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn, project_urn) "
-            "VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'draft', $6, $7)",
-            tenant_id, name, existing["version"] + 1, json.dumps(definition), json.dumps(dependencies),
-            existing["urn"], existing.get("project_urn"),
-        )
-
-    return await get_application(pool, tenant_id=tenant_id, name=name)
+    # Each write is conditional on what was read; a concurrent promote or
+    # first save makes it touch nothing, and the next pass re-reads.
+    for _ in range(_SAVE_ATTEMPTS):
+        existing = await get_application(pool, tenant_id=tenant_id, name=name)
+        if existing is None:
+            status = await pool.execute(
+                "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn) "
+                "VALUES ($1, $2, 1, $3::jsonb, $4::jsonb, 'draft', $5) ON CONFLICT DO NOTHING",
+                tenant_id, name, definition_json, dependencies_json,
+                application_urn(tenant_id, workspace_id, name),
+            )
+        elif existing["status"] == "draft":
+            status = await pool.execute(
+                "UPDATE application SET definition = $1::jsonb, dependencies = $2::jsonb "
+                "WHERE id = $3 AND status = 'draft'",
+                definition_json, dependencies_json, existing["id"],
+            )
+        else:
+            status = await pool.execute(
+                "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn, project_urn) "
+                "VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'draft', $6, $7) ON CONFLICT DO NOTHING",
+                tenant_id, name, existing["version"] + 1, definition_json, dependencies_json,
+                existing["urn"], existing.get("project_urn"),
+            )
+        if _wrote_one_row(status):
+            return await get_application(pool, tenant_id=tenant_id, name=name)
+    raise ConcurrentApplicationEdit(f"application {name!r} is being edited concurrently; retry")
 
 async def promote(
     pool: asyncpg.Pool,
@@ -185,10 +213,14 @@ async def promote(
         authorization=authorization, definition=application["definition"],
     )
 
-    await pool.execute(
-        "UPDATE application SET status = 'promoted', promoted_at = $1 WHERE id = $2",
-        datetime.now(timezone.utc), application["id"],
+    # Only the definition just validated may be promoted, and only once.
+    status = await pool.execute(
+        "UPDATE application SET status = 'promoted', promoted_at = $1 "
+        "WHERE id = $2 AND status = 'draft' AND definition = $3::jsonb",
+        datetime.now(timezone.utc), application["id"], json.dumps(application["definition"]),
     )
+    if not _wrote_one_row(status):
+        raise ConcurrentApplicationEdit(f"application {name!r} changed during promotion; retry")
     return await get_application(pool, tenant_id=tenant_id, name=name)
 
 def resolve_object_app_object_type(application: dict) -> Optional[str]:
@@ -245,6 +277,17 @@ def validate_form_submission(form: dict, submitted: dict) -> None:
             raise FormValidationError(f"missing required field {name!r}")
         if name in submitted:
             expected_type = type_checks[field["type"]]
-            if not isinstance(submitted[name], expected_type):
+            value = submitted[name]
+            # bool is a subclass of int: `true` is not an integer field value.
+            if not isinstance(value, expected_type) or (expected_type is int and isinstance(value, bool)):
                 raise FormValidationError(f"field {name!r} must be of type {field['type']!r}")
 
+
+def form_action_request(application_name: str, submitted: dict) -> dict:
+    """Knowledge's invoke body is `{reason, parameters}`: the form fields are
+    the action's parameters. A `reason` field doubles as the audit reason
+    (Knowledge ignores `reason` among undeclared parameters)."""
+    reason = submitted.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = f"submitted from application {application_name!r} form"
+    return {"reason": reason, "parameters": dict(submitted)}
