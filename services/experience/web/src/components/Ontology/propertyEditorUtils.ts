@@ -661,6 +661,14 @@ export function stripStructFieldColumns<T extends { column?: string }>(
 }
 
 /** Collect union of object keys from sample struct values (dicts, JSON strings, or arrays of those). */
+/** Struct-shaped properties are the only ones whose editor uses sample object data (Automap). */
+export function propertyWantsStructSample(
+  property: Pick<EditableProperty, "typeKind" | "arrayElementKind"> | null | undefined,
+): boolean {
+  if (!property) return false;
+  return property.typeKind === "struct" || (property.typeKind === "array" && property.arrayElementKind === "struct");
+}
+
 export function collectStructSampleKeys(samples: unknown[]): string[] {
   const keys = new Set<string>();
   const visit = (value: unknown) => {

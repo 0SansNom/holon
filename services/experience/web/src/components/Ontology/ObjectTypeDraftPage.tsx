@@ -31,7 +31,7 @@ import {
   useSharedPropertyTypes,
   useValueTypes,
   useActions,
-  useObjects,
+  useObjectsPage,
 } from "../../api/hooks";
 import type { ObjectType } from "../../api/knowledge";
 import { ApiError } from "../../api/client";
@@ -40,6 +40,7 @@ import { EmptyState, ErrorCallout } from "../common/ListPrimitives";
 import { DerivedPropertiesEditor } from "./DerivedPropertiesEditor";
 import { ObjectTypePropertyEditor } from "./PropertyEditor";
 import {
+  propertyWantsStructSample,
   serializePropertyEditor,
   suggestSharedApiName,
   stripStructFieldColumns,
@@ -60,6 +61,9 @@ import {
   type ObjectTypeDraftStep,
 } from "./objectTypeDraft";
 
+const STRUCT_SAMPLE_SIZE = 50;
+const NO_SAMPLE_ROWS: Array<Record<string, unknown>> = [];
+
 function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
   const monacoTheme = useMonacoEditorTheme();
   const { data: versions = [] } = useObjectTypeVersions(objectType.name);
@@ -74,7 +78,6 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
   const { data: actions = [] } = useActions();
   const { data: groups = [] } = useObjectTypeGroups();
   const { data: applications = [] } = useApplications();
-  const { data: sampleRows = [] } = useObjects(objectType.name);
   const createSharedPropertyType = useCreateSharedPropertyType();
   const propose = useProposeObjectTypeVersion(objectType.name);
   const publish = usePublishObjectTypeVersion(objectType.name);
@@ -115,6 +118,15 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
   function patchForm(patch: Partial<ObjectTypeDraftForm>) {
     setForm((prev) => ({ ...prev, ...patch }));
   }
+
+  // A small first page is enough to guess struct keys; only fetched while a struct property is open.
+  const { data: samplePage } = useObjectsPage(
+    objectType.name,
+    STRUCT_SAMPLE_SIZE,
+    null,
+    propertyWantsStructSample(form.properties.find((p) => p.name === selectedProperty)),
+  );
+  const sampleRows = samplePage?.data ?? NO_SAMPLE_ROWS;
 
   const propertyNames = form.properties.map((p) => p.name).filter(Boolean);
   const draftCount = versions.filter((v) => v.status === "draft").length;
@@ -512,7 +524,7 @@ function ObjectTypeDraftEditor({ objectType }: { objectType: ObjectType }) {
                 primaryKey={form.primaryKey}
                 valueTypes={valueTypes}
                 sharedPropertyTypes={sharedPropertyTypes}
-                sampleRows={sampleRows as Array<Record<string, unknown>>}
+                sampleRows={sampleRows}
                 convertPending={createSharedPropertyType.isPending}
                 onConvertToShared={async (prop) => {
                   const apiName = suggestSharedApiName(prop.name);
