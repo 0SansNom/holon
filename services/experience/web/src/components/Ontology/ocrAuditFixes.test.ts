@@ -69,9 +69,9 @@ describe("OCR audit fixes — ontology helpers", () => {
 
     expect(
       serializeFormat(
-        { ...baseMeta, formatKind: "datetime", formatDatetimeStyle: "date-only" },
+        { ...baseMeta, formatKind: "datetime", formatDatetimeStyle: "date" },
         { kind: "datetime", style: "datetime-short", timezone: "Europe/Paris" },
       ),
-    ).toEqual({ kind: "datetime", style: "date-only", timezone: "Europe/Paris" });
+    ).toEqual({ kind: "datetime", style: "date", timezone: "Europe/Paris" });
   });
 });
