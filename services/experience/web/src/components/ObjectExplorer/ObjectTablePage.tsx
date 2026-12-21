@@ -46,6 +46,7 @@ import {
 import { InlineEditableCell } from "./InlineEditableCell";
 import { SelectionPreviewPanel } from "./SelectionPreviewPanel";
 import { ActionInvokeDialog } from "./ActionInvokeDialog";
+import { submitActionDialog } from "./actionDialogSubmit";
 import { TableFilterBar } from "./TableFilterBar";
 import { ColumnLayoutDialog } from "./ColumnLayoutDialog";
 import { ExplorationChartPanel } from "./ExplorationChartPanel";
@@ -81,6 +82,8 @@ import {
   formatSingleInvokeMessage,
   frozenLeftOffset,
   nextFocusedRowId,
+  isObjectWalkTruncated,
+  OBJECT_WALK_LIMIT,
   resolveInvokeActionName,
   selectObjectTableBaseRows,
   shouldUseServerPaging,
@@ -142,6 +145,8 @@ export function ObjectTablePage() {
   const [reason, setReason] = useState("");
   const [actionParameters, setActionParameters] = useState<Record<string, unknown>>({});
   const [actionResult, setActionResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [inlineEditError, setInlineEditError] = useState<string | null>(null);
   const [serverPageSize, setServerPageSize] = useState(25);
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
   const [stackIndex, setStackIndex] = useState(0);
@@ -169,6 +174,8 @@ export function ObjectTablePage() {
   useEffect(() => {
     if (useServerPaging) setGlobalFilter("");
   }, [useServerPaging]);
+
+  const walkTruncated = isObjectWalkTruncated({ useServerPaging, setName, listId, allRowCount: allRows?.length ?? 0 });
 
   const setsForType = useMemo(
     () => visibleObjectSetsForType(objectSets, type, setName),
@@ -362,12 +369,17 @@ export function ObjectTablePage() {
                 onSubmit={(value) => {
                   const parameterName = inlineAction.parameters?.[0]?.name;
                   if (!parameterName) return;
-                  void invokeAction.mutateAsync({
-                    id: row.id as string | number,
-                    actionName: inlineAction.name,
-                    reason: "Inline edit",
-                    parameters: { [parameterName]: value },
-                  });
+                  invokeAction
+                    .mutateAsync({
+                      id: row.id as string | number,
+                      actionName: inlineAction.name,
+                      reason: "Inline edit",
+                      parameters: { [parameterName]: value },
+                    })
+                    .then(
+                      () => setInlineEditError(null),
+                      (err: unknown) => setInlineEditError(getErrorMessage(err)),
+                    );
                 }}
               />
             );
@@ -568,35 +580,39 @@ export function ObjectTablePage() {
     if (!activeActionName || bulkTargetIds.length === 0) return;
     const action = relevantActions.find((a) => a.name === activeActionName);
     const actionName = resolveInvokeActionName(action, activeActionName);
-    try {
-      if (bulkTargetIds.length === 1) {
-        const response = await invokeAction.mutateAsync({
-          id: bulkTargetIds[0],
-          actionName,
-          reason,
-          parameters: actionParameters,
-        });
-        const status = (response as { status?: string }).status;
-        setActionResult({
-          ok: true,
-          message: formatSingleInvokeMessage(status),
-        });
-      } else {
-        const response = await invokeActionBatch.mutateAsync({
-          actionName,
-          reason,
-          instanceIds: bulkTargetIds,
-          parameters: actionParameters,
-        });
-        setActionResult(formatBatchInvokeMessage(actionName, response));
-      }
-    } catch (err) {
-      setActionResult({ ok: false, message: getErrorMessage(err) });
-    } finally {
-      setActiveActionName(null);
-      setReason("");
-      setActionParameters({});
-    }
+    await submitActionDialog(
+      async () => {
+        if (bulkTargetIds.length === 1) {
+          const response = await invokeAction.mutateAsync({
+            id: bulkTargetIds[0],
+            actionName,
+            reason,
+            parameters: actionParameters,
+          });
+          const status = (response as { status?: string }).status;
+          setActionResult({
+            ok: true,
+            message: formatSingleInvokeMessage(status),
+          });
+        } else {
+          const response = await invokeActionBatch.mutateAsync({
+            actionName,
+            reason,
+            instanceIds: bulkTargetIds,
+            parameters: actionParameters,
+          });
+          setActionResult(formatBatchInvokeMessage(actionName, response));
+        }
+      },
+      { close: closeActionDialog, showError: setActionError },
+    );
+  }
+
+  function closeActionDialog() {
+    setActiveActionName(null);
+    setReason("");
+    setActionParameters({});
+    setActionError(null);
   }
 
   const selectionCount = selectedRows.length;
@@ -645,6 +661,7 @@ export function ObjectTablePage() {
           setsForType={setsForType}
           selectionCount={selectionCount}
           rowCount={rows.length}
+          walkTruncated={walkTruncated}
           previewOpen={previewOpen}
           focusedId={focusedId}
           columnLayoutCustom={
@@ -681,9 +698,19 @@ export function ObjectTablePage() {
         activeList={activeList}
         activeSet={activeSet}
         baseRowCount={baseRows.length}
+        walkTruncated={walkTruncated}
         onClearSavedView={clearSavedView}
         onClearSet={() => selectSet("")}
       />
+
+      {inlineEditError && (
+        <Callout intent="danger" className="hl-mb-md" role="alert">
+          Inline edit failed: {inlineEditError}{" "}
+          <Button minimal small onClick={() => setInlineEditError(null)}>
+            Dismiss
+          </Button>
+        </Callout>
+      )}
 
       <div className="hl-oe-query-bar">
         {!useServerPaging && (
@@ -867,6 +894,7 @@ export function ObjectTablePage() {
                 }),
               );
               setActionResult(null);
+              setActionError(null);
             }}
             formatsBySourceKey={formatsBySourceKey}
             conditionalFormatsBySourceKey={conditionalFormatsBySourceKey}
@@ -972,11 +1000,8 @@ export function ObjectTablePage() {
         bulkCapWarning={bulkCapWarning}
         onReasonChange={setReason}
         onParametersChange={setActionParameters}
-        onClose={() => {
-          setActiveActionName(null);
-          setReason("");
-          setActionParameters({});
-        }}
+        error={actionError}
+        onClose={closeActionDialog}
         onSubmit={() => void submitAction()}
       />
 
@@ -1008,6 +1033,7 @@ function ObjectTableToolbar({
   setsForType,
   selectionCount,
   rowCount,
+  walkTruncated,
   previewOpen,
   focusedId,
   columnLayoutCustom,
@@ -1025,6 +1051,8 @@ function ObjectTableToolbar({
   setsForType: Array<{ name: string; display_name?: string }>;
   selectionCount: number;
   rowCount: number;
+  /** Rows come from a capped client-side walk: "all matching" would silently mean "the first N". */
+  walkTruncated: boolean;
   previewOpen: boolean;
   focusedId: string | null;
   columnLayoutCustom: boolean;
@@ -1037,6 +1065,7 @@ function ObjectTableToolbar({
   onOpenColumns: () => void;
   onViewLineage: () => void;
 }) {
+  const truncatedHint = `Only the first ${OBJECT_WALK_LIMIT.toLocaleString()} instances are loaded`;
   return (
     <div className="hl-flex-row hl-items-center hl-gap-sm">
       {setsForType.length > 0 && (
@@ -1069,12 +1098,15 @@ function ObjectTableToolbar({
             <MenuItem
               icon="multi-select"
               text="Select matching"
+              disabled={walkTruncated}
+              title={walkTruncated ? truncatedHint : undefined}
               onClick={onSelectMatching}
             />
             <MenuItem
               icon="export"
               text={selectionCount > 0 ? `Export ${selectionCount} selected` : "Export CSV"}
-              disabled={rowCount === 0}
+              disabled={rowCount === 0 || (walkTruncated && selectionCount === 0)}
+              title={walkTruncated && selectionCount === 0 ? truncatedHint : undefined}
               onClick={onExportCsv}
             />
             <MenuItem
@@ -1109,6 +1141,7 @@ function ObjectTableStatus({
   activeList,
   activeSet,
   baseRowCount,
+  walkTruncated,
   onClearSavedView,
   onClearSet,
 }: {
@@ -1126,11 +1159,18 @@ function ObjectTableStatus({
     definition?: { all?: Array<{ property: string; op: string; value: unknown }> };
   };
   baseRowCount: number;
+  walkTruncated: boolean;
   onClearSavedView: () => void;
   onClearSet: () => void;
 }) {
   return (
     <>
+      {walkTruncated && (
+        <Callout intent="warning" className="hl-mb-md">
+          Results are limited to the first {OBJECT_WALK_LIMIT.toLocaleString()} {type} instances: filters and lists only
+          see those. Select matching and CSV export of all rows are disabled.
+        </Callout>
+      )}
       {setName && evaluating && (
         <Callout className="hl-mb-md" icon="refresh">
           Evaluating Object Set…
