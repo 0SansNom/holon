@@ -177,6 +177,10 @@ async def register_source(
     if connection is None:
         raise SourceConfigError(f"unknown connection: {connection_name!r}")
     dialect = connection.get("dialect") or "postgres"
+    try:
+        dialect = sql_drivers.normalize_dialect(dialect)
+    except ValueError as exc:
+        raise SourceConfigError(str(exc)) from exc
     if query:
         _require_select_only(query, dialect)
     if schedule_interval_minutes is not None and schedule_interval_minutes <= 0:
