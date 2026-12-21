@@ -57,22 +57,22 @@ export const knowledgeApi = {
       `${ontologyUrl('/versions')}${before !== undefined ? `?before=${before}&limit=50` : '?limit=50'}`,
     ),
   getOntologyRestorePlan: (version: number) =>
-    api.get<OntologyRestorePlan>(`${ontologyUrl(`/versions/${version}/restore-plan`)}`),
+    api.get<OntologyRestorePlan>(`${ontologyUrl(`/versions/${encodeURIComponent(version)}/restore-plan`)}`),
   restoreOntologyVersion: (version: number) =>
-    api.post<{ restored_from: number; changes: OntologyChanges }>(`${ontologyUrl(`/versions/${version}/restore`)}`),
+    api.post<{ restored_from: number; changes: OntologyChanges }>(`${ontologyUrl(`/versions/${encodeURIComponent(version)}/restore`)}`),
   diffOntologyVersions: (from: number, to: number) =>
-    api.get<OntologyVersionDiff>(`${ontologyUrl(`/versions/${from}/diff/${to}`)}`),
+    api.get<OntologyVersionDiff>(`${ontologyUrl(`/versions/${encodeURIComponent(from)}/diff/${encodeURIComponent(to)}`)}`),
   getOntologyHealthCheck: () => api.get<HealthCheckFinding[]>(`${holonUrl('/ontology/health-check')}`),
-  getObjectType: (name: string) => api.get<ObjectType>(`${ontologyUrl(`/objectTypes/${name}`)}`),
+  getObjectType: (name: string) => api.get<ObjectType>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}`)}`),
   listDatasets: () => api.get<CatalogDataset[]>(`${holonUrl('/catalog/datasets')}`),
   previewDataset: (datasetName: string) =>
-    api.get<{ columns: DatasetPreviewColumn[] }>(`${holonUrl(`/catalog/datasets/${datasetName}/preview`)}`),
+    api.get<{ columns: DatasetPreviewColumn[] }>(`${holonUrl(`/catalog/datasets/${encodeURIComponent(datasetName)}/preview`)}`),
   getDatasetSchema: (datasetName: string) =>
     api.get<DatasetSchema>(`${holonUrl(`/catalog/datasets/${encodeURIComponent(datasetName)}/schema`)}`),
   getDatasetVersions: (datasetName: string) =>
-    api.get<DatasetVersion[]>(`${holonUrl(`/catalog/datasets/${datasetName}/versions`)}`),
+    api.get<DatasetVersion[]>(`${holonUrl(`/catalog/datasets/${encodeURIComponent(datasetName)}/versions`)}`),
   getDatasetStats: (datasetName: string) =>
-    api.get<DatasetStats>(`${holonUrl(`/catalog/datasets/${datasetName}/stats`)}`),
+    api.get<DatasetStats>(`${holonUrl(`/catalog/datasets/${encodeURIComponent(datasetName)}/stats`)}`),
   createObjectType: (body: {
     name: string;
     source_dataset_urn: string;
@@ -86,35 +86,35 @@ export const knowledgeApi = {
     visibility?: string;
     icon?: string | null;
   }) => api.post<ObjectType>(`${holonUrl('/object-types')}`, body),
-  listObjectTypeVersions: (name: string) => api.get<ObjectTypeVersion[]>(`${ontologyUrl(`/objectTypes/${name}/versions`)}`),
+  listObjectTypeVersions: (name: string) => api.get<ObjectTypeVersion[]>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/versions`)}`),
 
-  listBranches: (name: string) => api.get<Branch[]>(`${ontologyUrl(`/objectTypes/${name}/branches`)}`),
-  getBranch: (name: string, branchName: string) => api.get<Branch>(`${ontologyUrl(`/objectTypes/${name}/branches/${branchName}`)}`),
+  listBranches: (name: string) => api.get<Branch[]>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches`)}`),
+  getBranch: (name: string, branchName: string) => api.get<Branch>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches/${encodeURIComponent(branchName)}`)}`),
   createBranch: (name: string, body: { branch_name: string } & ObjectTypeBranchFields) =>
-    api.post<Branch>(`${ontologyUrl(`/objectTypes/${name}/branches`)}`, body),
+    api.post<Branch>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches`)}`, body),
   updateBranchDraft: (name: string, branchName: string, body: ObjectTypeBranchFields) =>
-    api.post<Branch>(`${ontologyUrl(`/objectTypes/${name}/branches/${branchName}/draft`)}`, body),
+    api.post<Branch>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches/${encodeURIComponent(branchName)}/draft`)}`, body),
   reviewBranch: (name: string, branchName: string, body: { decision: "approved" | "changes_requested"; note?: string }) =>
-    api.post<Branch>(`${ontologyUrl(`/objectTypes/${name}/branches/${branchName}/review`)}`, body),
+    api.post<Branch>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches/${encodeURIComponent(branchName)}/review`)}`, body),
   listBranchReviews: (name: string, branchName: string) =>
-    api.get<BranchReview[]>(`${ontologyUrl(`/objectTypes/${name}/branches/${branchName}/reviews`)}`),
+    api.get<BranchReview[]>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/branches/${encodeURIComponent(branchName)}/reviews`)}`),
 
   listResourceBranches: (resourceType: ResourceBranchKind, resourceName: string) =>
-    api.get<Branch[]>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches`)}`),
+    api.get<Branch[]>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches`)}`),
   getResourceBranch: (resourceType: ResourceBranchKind, resourceName: string, branchName: string) =>
-    api.get<Branch>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches/${branchName}`)}`),
+    api.get<Branch>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches/${encodeURIComponent(branchName)}`)}`),
   createResourceBranch: (resourceType: ResourceBranchKind, resourceName: string, body: { branch_name: string; proposed_definition: object }) =>
-    api.post<Branch>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches`)}`, body),
+    api.post<Branch>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches`)}`, body),
   updateResourceBranchDraft: (resourceType: ResourceBranchKind, resourceName: string, branchName: string, body: { proposed_definition: object }) =>
-    api.post<Branch>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches/${branchName}/draft`)}`, body),
+    api.post<Branch>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches/${encodeURIComponent(branchName)}/draft`)}`, body),
   reviewResourceBranch: (
     resourceType: ResourceBranchKind,
     resourceName: string,
     branchName: string,
     body: { decision: "approved" | "changes_requested"; note?: string },
-  ) => api.post<Branch>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches/${branchName}/review`)}`, body),
+  ) => api.post<Branch>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches/${encodeURIComponent(branchName)}/review`)}`, body),
   listResourceBranchReviews: (resourceType: ResourceBranchKind, resourceName: string, branchName: string) =>
-    api.get<BranchReview[]>(`${holonUrl(`/ontology-resources/${resourceType}/${resourceName}/branches/${branchName}/reviews`)}`),
+    api.get<BranchReview[]>(`${holonUrl(`/ontology-resources/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceName)}/branches/${encodeURIComponent(branchName)}/reviews`)}`),
 
   proposeObjectTypeVersion: (
     name: string,
@@ -140,19 +140,19 @@ export const knowledgeApi = {
       deprecation_deadline?: string | null;
       replacement_urn?: string | null;
     },
-  ) => api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${name}/versions`)}`, body),
+  ) => api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/versions`)}`, body),
   publishObjectTypeVersion: (name: string, version: number) =>
-    api.post<ObjectType>(`${ontologyUrl(`/objectTypes/${name}/versions/${version}/publish`)}`),
+    api.post<ObjectType>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/publish`)}`),
   rebaseObjectTypeVersion: (name: string, version: number) =>
-    api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${name}/versions/${version}/rebase`)}`),
+    api.post<ObjectTypeVersion>(`${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/rebase`)}`),
   renameObjectTypeProperty: (name: string, property: string, newName: string) =>
     api.post<ObjectTypeVersion>(
-      `${ontologyUrl(`/objectTypes/${name}/properties/${encodeURIComponent(property)}/rename`)}`,
+      `${ontologyUrl(`/objectTypes/${encodeURIComponent(name)}/properties/${encodeURIComponent(property)}/rename`)}`,
       { new_name: newName },
     ),
   reindexObjectTypeSearch: (name: string) =>
     api.post<{ object_type: string; indexed: number; skipped_invalid: number; materialized_total: number }>(
-      `${holonUrl(`/ontology/${name}/reindex-search`)}`,
+      `${holonUrl(`/ontology/${encodeURIComponent(name)}/reindex-search`)}`,
     ),
 
   listObjectsPage: (
@@ -162,7 +162,7 @@ export const knowledgeApi = {
     const params = new URLSearchParams();
     params.set("pageSize", String(opts?.pageSize ?? 50));
     if (opts?.cursor) params.set("pageToken", opts.cursor);
-    return api.get<ObjectListPage>(`${ontologyUrl(`/objects/${objectType}?${params}`)}`);
+    return api.get<ObjectListPage>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}?${params}`)}`);
   },
   /** Follows cursors up to Knowledge MAX_WALK_ITEMS for callers that need a full set. */
   listObjects: async (objectType: string) => {
@@ -174,7 +174,7 @@ export const knowledgeApi = {
       const params = new URLSearchParams();
       params.set("pageSize", "100");
       if (cursor) params.set("pageToken", cursor);
-      const page = await api.get<ObjectListPage>(`${ontologyUrl(`/objects/${objectType}?${params}`)}`);
+      const page = await api.get<ObjectListPage>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}?${params}`)}`);
       items.push(...page.data);
       cursor = page.nextPageToken;
       seen += page.data.length;
@@ -183,7 +183,7 @@ export const knowledgeApi = {
     return items;
   },
   getObject: (objectType: string, id: string | number) =>
-    api.get<Record<string, unknown>>(`${ontologyUrl(`/objects/${objectType}/${id}`)}`),
+    api.get<Record<string, unknown>>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(id)}`)}`),
 
   listActions: () => api.get<ActionDefinition[]>(`${holonUrl('/actions')}`),
 
@@ -218,7 +218,7 @@ export const knowledgeApi = {
     reason: string,
     parameters?: Record<string, unknown>,
   ) =>
-    api.post<Record<string, unknown>>(`${ontologyUrl(`/objects/${objectType}/${id}/actions/${localActionName}`)}`, {
+    api.post<Record<string, unknown>>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(id)}/actions/${encodeURIComponent(localActionName)}`)}`, {
       reason,
       parameters: parameters ?? {},
     }),
@@ -235,7 +235,7 @@ export const knowledgeApi = {
       submissionCriteriaResult?: string;
       messages: string[];
       target: { objectType: string; primaryKey: string };
-    }>(`${ontologyUrl(`/objects/${objectType}/${id}/actions/${localActionName}/preview`)}`, {
+    }>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(id)}/actions/${encodeURIComponent(localActionName)}/preview`)}`, {
       parameters: parameters ?? {},
     }),
 
@@ -248,7 +248,7 @@ export const knowledgeApi = {
       reason?: string;
     },
   ) =>
-    api.post<Record<string, unknown>>(`${ontologyUrl(`/actions/${action}`)}`, {
+    api.post<Record<string, unknown>>(`${ontologyUrl(`/actions/${encodeURIComponent(action)}`)}`, {
       target: body.target,
       parameters: body.parameters ?? {},
       reason: body.reason ?? "",
@@ -267,7 +267,7 @@ export const knowledgeApi = {
       submissionCriteriaResult?: string;
       messages: string[];
       target: { objectType: string; primaryKey: string };
-    }>(`${ontologyUrl(`/actions/${action}/preview`)}`, {
+    }>(`${ontologyUrl(`/actions/${encodeURIComponent(action)}/preview`)}`, {
       target: body.target,
       parameters: body.parameters ?? {},
     }),
@@ -294,7 +294,7 @@ export const knowledgeApi = {
         target?: { objectType: string; primaryKey: string };
         error?: Record<string, unknown>;
       }>;
-    }>(`${ontologyUrl(`/objects/${objectType}/actions/${actionName}/batch`)}`, {
+    }>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/actions/${encodeURIComponent(actionName)}/batch`)}`, {
       reason: body.reason,
       instance_ids: body.instance_ids,
       parameters: body.parameters ?? {},
@@ -320,14 +320,14 @@ export const knowledgeApi = {
         target?: { objectType?: string; primaryKey: string };
         error?: Record<string, unknown>;
       }>;
-    }>(`${ontologyUrl(`/actions/${action}/batch`)}`, {
+    }>(`${ontologyUrl(`/actions/${encodeURIComponent(action)}/batch`)}`, {
       reason: body.reason,
       targets: body.targets,
       parameters: body.parameters ?? {},
     }),
 
   revertActionInvocation: (invocationId: number) =>
-    api.post<Record<string, unknown>>(`${holonUrl(`/action-invocations/${invocationId}/revert`)}`),
+    api.post<Record<string, unknown>>(`${holonUrl(`/action-invocations/${encodeURIComponent(invocationId)}/revert`)}`),
 
   getLineage: (urn: string) => api.get<LineageEdge[]>(`${holonUrl(`/lineage/${encodeURIComponent(urn)}`)}`),
   getLineageGraph: (urn: string, depth = 4, direction: "both" | "upstream" | "downstream" = "both") =>
@@ -336,10 +336,10 @@ export const knowledgeApi = {
     ),
 
   getObjectGraph: (objectType: string, id: string | number, hops = 2) =>
-    api.get<InstanceGraph>(`${ontologyUrl(`/objects/${objectType}/${encodeURIComponent(String(id))}/graph?hops=${hops}`)}`),
+    api.get<InstanceGraph>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(String(id))}/graph?hops=${hops}`)}`),
 
   getObjectTimeline: (objectType: string, id: string | number) =>
-    api.get<TimelineEvent[]>(`${ontologyUrl(`/objects/${objectType}/${encodeURIComponent(String(id))}/timeline`)}`),
+    api.get<TimelineEvent[]>(`${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(String(id))}/timeline`)}`),
 
   search: (
     q: string,
@@ -428,9 +428,9 @@ export const knowledgeApi = {
       deprecation_deadline?: string;
       replacement_urn?: string;
     },
-  ) => api.put<RelationType>(`${ontologyUrl(`/linkTypes/${name}`)}`, body),
+  ) => api.put<RelationType>(`${ontologyUrl(`/linkTypes/${encodeURIComponent(name)}`)}`, body),
   deleteRelationType: (name: string) =>
-    api.delete<{ name: string; deleted: boolean }>(`${ontologyUrl(`/linkTypes/${name}`)}`),
+    api.delete<{ name: string; deleted: boolean }>(`${ontologyUrl(`/linkTypes/${encodeURIComponent(name)}`)}`),
   getRelationTypePermissions: (name: string) =>
     api.get<{
       urn: string;
@@ -441,11 +441,11 @@ export const knowledgeApi = {
 
   getObjectLinks: (objectType: string, id: string | number, linkName: string) =>
     api.get<ObjectLinksResponse>(
-      `${ontologyUrl(`/objects/${objectType}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}`)}`,
+      `${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}`)}`,
     ),
   putObjectLink: (objectType: string, id: string | number, linkName: string, targetId: unknown) =>
     api.put<ObjectLinksResponse>(
-      `${ontologyUrl(`/objects/${objectType}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}`)}`,
+      `${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}`)}`,
       { target_id: targetId },
     ),
   deleteObjectLink: (objectType: string, id: string | number, linkName: string, targetId?: unknown) => {
@@ -454,7 +454,7 @@ export const knowledgeApi = {
         ? ""
         : `?target_id=${encodeURIComponent(String(targetId))}`;
     return api.delete<ObjectLinksResponse>(
-      `${ontologyUrl(`/objects/${objectType}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}${qs}`)}`,
+      `${ontologyUrl(`/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(String(id))}/links/${encodeURIComponent(linkName)}${qs}`)}`,
     );
   },
 
@@ -508,10 +508,10 @@ export const knowledgeApi = {
       lifecycle_status?: string;
       visibility?: string;
     },
-  ) => api.put<ObjectSet>(`${ontologyUrl(`/objectSets/${name}`)}`, body),
+  ) => api.put<ObjectSet>(`${ontologyUrl(`/objectSets/${encodeURIComponent(name)}`)}`, body),
   evaluateObjectSet: (name: string) =>
     api.get<{ object_set: string; object_type: string; count: number; data: Array<Record<string, unknown>> }>(
-      `${ontologyUrl(`/objectSets/${name}/objects`)}`,
+      `${ontologyUrl(`/objectSets/${encodeURIComponent(name)}/objects`)}`,
     ),
 
   listValueTypes: () => api.get<ValueType[]>(`${ontologyUrl('/valueTypes')}`),
@@ -549,7 +549,7 @@ export const knowledgeApi = {
       deprecation_deadline?: string;
       replacement_urn?: string;
     },
-  ) => api.put<ValueType>(`${ontologyUrl(`/valueTypes/${name}`)}`, body),
+  ) => api.put<ValueType>(`${ontologyUrl(`/valueTypes/${encodeURIComponent(name)}`)}`, body),
   listValueTypeRevisions: (name: string) =>
     api.get<ValueType[]>(`${ontologyUrl(`/valueTypes/${encodeURIComponent(name)}/revisions`)}`),
   deprecateValueType: (
@@ -596,9 +596,9 @@ export const knowledgeApi = {
       project_urn?: string | null;
       clear_project_urn?: boolean;
     },
-  ) => api.put<SharedPropertyType>(`${ontologyUrl(`/sharedPropertyTypes/${apiName}`)}`, body),
+  ) => api.put<SharedPropertyType>(`${ontologyUrl(`/sharedPropertyTypes/${encodeURIComponent(apiName)}`)}`, body),
   getSharedPropertyTypeUsage: (apiName: string) =>
-    api.get<{ object_type: string }[]>(`${ontologyUrl(`/sharedPropertyTypes/${apiName}/usage`)}`),
+    api.get<{ object_type: string }[]>(`${ontologyUrl(`/sharedPropertyTypes/${encodeURIComponent(apiName)}/usage`)}`),
   getSharedPropertyTypePermissions: (apiName: string) =>
     api.get<{
       api_name: string;
@@ -606,10 +606,10 @@ export const knowledgeApi = {
       parent_workspace_urn: string;
       project_urn?: string | null;
       permissions: { read: boolean; write: boolean; approve: boolean };
-    }>(`${ontologyUrl(`/sharedPropertyTypes/${apiName}/permissions`)}`),
+    }>(`${ontologyUrl(`/sharedPropertyTypes/${encodeURIComponent(apiName)}/permissions`)}`),
   deleteSharedPropertyType: (apiName: string) =>
     api.delete<{ api_name: string; urn: string; detached_object_types: string[] }>(
-      `${ontologyUrl(`/sharedPropertyTypes/${apiName}`)}`,
+      `${ontologyUrl(`/sharedPropertyTypes/${encodeURIComponent(apiName)}`)}`,
     ),
 
   listActionTypes: () => api.get<ActionType[]>(`${ontologyUrl('/actionTypes')}`),
@@ -709,7 +709,7 @@ export const knowledgeApi = {
       link_constraints?: InterfaceType["link_constraints"];
       parent_interfaces?: string[];
     },
-  ) => api.put<InterfaceType>(`${ontologyUrl(`/interfaceTypes/${name}`)}`, body),
+  ) => api.put<InterfaceType>(`${ontologyUrl(`/interfaceTypes/${encodeURIComponent(name)}`)}`, body),
   deleteInterface: (name: string) =>
     api.delete<InterfaceType>(`${ontologyUrl(`/interfaceTypes/${encodeURIComponent(name)}`)}`),
 
@@ -736,9 +736,9 @@ export const knowledgeApi = {
     const qs = params.toString();
     return api.get<ActionApproval[]>(`${holonUrl(`/approvals${qs ? `?${qs}` : ""}`)}`);
   },
-  getApproval: (id: number) => api.get<ActionApproval>(`${holonUrl(`/approvals/${id}`)}`),
+  getApproval: (id: number) => api.get<ActionApproval>(`${holonUrl(`/approvals/${encodeURIComponent(id)}`)}`),
   approveApproval: (id: number, note?: string) =>
-    api.post<{ status: string; approvalId: number }>(`${holonUrl(`/approvals/${id}/approve`)}`, { note }),
+    api.post<{ status: string; approvalId: number }>(`${holonUrl(`/approvals/${encodeURIComponent(id)}/approve`)}`, { note }),
   rejectApproval: (id: number, note?: string) =>
-    api.post<{ status: string; approvalId: number }>(`${holonUrl(`/approvals/${id}/reject`)}`, { note }),
+    api.post<{ status: string; approvalId: number }>(`${holonUrl(`/approvals/${encodeURIComponent(id)}/reject`)}`, { note }),
 };

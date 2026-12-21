@@ -13,6 +13,7 @@ from ..deps import (
     KNOWLEDGE_URL,
     _proxy,
     _relay,
+    _seg,
     _upstream_authorization,
     current_principal,
 )
@@ -51,7 +52,7 @@ async def get_lineage(
     urn: str, request: Request, _: Principal = Depends(current_principal)
 ) -> Response:
     query = str(request.url.query)
-    target = f"{KNOWLEDGE_URL}/api/holon/lineage/{urn}"
+    target = f"{KNOWLEDGE_URL}/api/holon/lineage/{_seg(urn)}"
     if query:
         target = f"{target}?{query}"
     return await _proxy(

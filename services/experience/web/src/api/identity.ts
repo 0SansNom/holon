@@ -108,12 +108,12 @@ export const identityApi = {
 
   grantProjectAccess: (projectName: string, principalUrn: string, relation: AccessRelation) =>
     api.post<{ status: string }>(
-      `${IDENTITY_URL}/projects/${projectName}/principals/${encodeURIComponent(principalUrn)}/access/grant`,
+      `${IDENTITY_URL}/projects/${encodeURIComponent(projectName)}/principals/${encodeURIComponent(principalUrn)}/access/grant`,
       { relation },
     ),
   revokeProjectAccess: (projectName: string, principalUrn: string, relation: AccessRelation) =>
     api.post<{ status: string }>(
-      `${IDENTITY_URL}/projects/${projectName}/principals/${encodeURIComponent(principalUrn)}/access/revoke`,
+      `${IDENTITY_URL}/projects/${encodeURIComponent(projectName)}/principals/${encodeURIComponent(principalUrn)}/access/revoke`,
       { relation },
     ),
 

@@ -127,6 +127,8 @@ def test_app_without_an_agent_app_surface_cannot_open_a_session(jdoe_token: str)
                               "bindings": [], "actionRefs": []}},
     )
     assert status == 200, body
+    status, _ = _request("POST", f"{EXPERIENCE}/api/applications/{name}/promote", token=jdoe_token)
+    assert status == 200
     status, err = _request("POST", f"{EXPERIENCE}/api/applications/{name}/agent-sessions", token=jdoe_token)
     assert status == 400, err
     assert "no agentApp surface" in err["detail"], err
