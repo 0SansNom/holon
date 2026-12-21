@@ -37,6 +37,8 @@ def _clear_posture_env(monkeypatch) -> None:
         "HOLON_JWT_REQUIRE_ASYMMETRIC",
         "HOLON_JWT_PUBLIC_KEYS",
         "HOLON_JWT_PUBLIC_KEY",
+        "HOLON_PLUGIN_HOST_URL",
+        "HOLON_PLUGIN_HOST_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -86,6 +88,17 @@ def test_assert_production_posture_knowledge_requires_materialized(monkeypatch) 
     monkeypatch.setenv("HOLON_SERVING_STORE_REQUIRE_MATERIALIZED", "false")
     with pytest.raises(ProductionSecurityError, match="HOLON_SERVING_STORE_REQUIRE_MATERIALIZED"):
         assert_production_posture(service_name="knowledge-platform")
+
+
+def test_assert_production_posture_knowledge_requires_the_plugin_host(monkeypatch) -> None:
+    _base_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "knowledge-model-caller")
+    monkeypatch.setenv("HOLON_SERVING_STORE_REQUIRE_MATERIALIZED", "true")
+    with pytest.raises(ProductionSecurityError, match="HOLON_PLUGIN_HOST_URL.*HOLON_PLUGIN_HOST_TOKEN"):
+        assert_production_posture(service_name="knowledge-platform")
+    monkeypatch.setenv("HOLON_PLUGIN_HOST_URL", "http://holon-knowledge-plugins:8000")
+    monkeypatch.setenv("HOLON_PLUGIN_HOST_TOKEN", "host-token")
+    assert_production_posture(service_name="knowledge-platform")
 
 
 def test_assert_production_posture_rejects_enabled_intelligence_without_beta_opt_in(

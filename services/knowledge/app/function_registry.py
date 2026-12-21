@@ -9,25 +9,19 @@ from typing import Optional
 
 import asyncpg
 
-from holon_common.plugin import (
-    PluginConflictError,
-    find_active_by_manifest_field,
-)
+from holon_common.plugin import PluginConflictError
 
 from . import plugin_tenancy
 
 
 async def register_function_plugin(pool: asyncpg.Pool, tenant_id: str, *, entry_point: str) -> dict:
-    async def _conflict_check(pool: asyncpg.Pool, manifest) -> Optional[str]:
+    def _validate(manifest) -> Optional[str]:
         if not manifest.function_name:
             return "function plugin manifest must declare function_name"
-        existing = await find_active_by_manifest_field(pool, "function", "function_name", manifest.function_name)
-        if existing is not None and existing["name"] != manifest.name:
-            return f"function name {manifest.function_name!r} is already claimed by active plugin {existing['name']!r}"
         return None
 
     return await plugin_tenancy.register(
-        pool, tenant_id, entry_point=entry_point, expected_plugin_type="function", conflict_check=_conflict_check
+        pool, tenant_id, entry_point=entry_point, expected_plugin_type="function", validate=_validate
     )
 
 

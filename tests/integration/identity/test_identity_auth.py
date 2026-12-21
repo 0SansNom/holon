@@ -83,7 +83,7 @@ def test_login_rejects_invalid_secret() -> None:
     assert headers.get("Set-Cookie") is None
 
 
-def test_create_principal_without_client_secret_gets_a_random_one(msmith_token) -> None:
+def test_create_principal_without_client_secret_gets_a_random_one(tenant_admin_token) -> None:
     """A `POST /principals` that omits `client_secret` must not fall back to
     a name-derivable secret (`{local_name}-dev-secret`) — it should mint a
     random one, returned once, that's the only way to authenticate as the
@@ -93,7 +93,7 @@ def test_create_principal_without_client_secret_gets_a_random_one(msmith_token) 
         "POST",
         "/principals",
         body={"tenant_id": TENANT_ID, "type": "user", "local_name": local_name, "display_name": "Random Secret Test"},
-        headers={"Authorization": f"Bearer {msmith_token}"},
+        headers={"Authorization": f"Bearer {tenant_admin_token}"},
     )
     assert status == 201, created
     secret = created["client_secret"]

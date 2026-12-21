@@ -5,7 +5,6 @@ pattern as Knowledge `core.py`. Route handlers live in `routers/`.
 """
 from __future__ import annotations
 
-import logging
 import os
 import time
 from collections import OrderedDict
@@ -23,13 +22,9 @@ from holon_common import (
     mark_principal_disabled,
 )
 
-from .seed import (
-    get_tenant,
-    workspace_urn as workspace_urn,
-)
+from .seed import get_tenant
 
 SERVICE_NAME = "identity-platform"
-logger = logging.getLogger("identity")
 
 TENANT_ID = os.environ["HOLON_TENANT_ID"]
 WORKSPACE_ID = os.environ["HOLON_WORKSPACE_ID"]
@@ -106,6 +101,7 @@ class CreateProjectRequest(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
         description="URL-safe project name",
     )
+    workspace_id: str | None = None
 
 
 async def current_principal(request: Request) -> Principal:
@@ -168,42 +164,3 @@ async def _require_active_principal_row(urn: str) -> asyncpg.Record:
 def _reject_group_authentication(row: asyncpg.Record) -> None:
     if row["type"] == "group":
         raise HolonError.forbidden("GroupCannotAuthenticate", "groups cannot mint tokens or sign in")
-
-
-# Domain helpers live in sibling modules. Lazy re-export avoids circular imports
-# (governance/access_ops/federation_login all read deps.pool / deps.authz).
-_DOMAIN_EXPORTS: dict[str, tuple[str, str]] = {
-    "_access_listing": ("governance", "_access_listing"),
-    "_authorize_bootstrap_governance": ("governance", "_authorize_bootstrap_governance"),
-    "_authorize_principal_governance": ("governance", "_authorize_principal_governance"),
-    "_authorize_project_governance": ("governance", "_authorize_project_governance"),
-    "_authorize_workspace_governance": ("governance", "_authorize_workspace_governance"),
-    "_delete_relationship_or_reraise": ("governance", "_delete_relationship_or_reraise"),
-    "_resolve_workspace_governance": ("governance", "_resolve_workspace_governance"),
-    "_validate_project_relation": ("governance", "_validate_project_relation"),
-    "_validate_relation": ("governance", "_validate_relation"),
-    "_apply_access_change": ("access_ops", "_apply_access_change"),
-    "_enqueue_permission_event": ("access_ops", "_enqueue_permission_event"),
-    "_enqueue_principal_status_event": ("access_ops", "_enqueue_principal_status_event"),
-    "_fanout_group_permission_event": ("access_ops", "_fanout_group_permission_event"),
-    "_grant_subject_relation": ("access_ops", "_grant_subject_relation"),
-    "_require_grant_target": ("access_ops", "_require_grant_target"),
-    "_require_group": ("access_ops", "_require_group"),
-    "_complete_federated_login": ("federation_login", "_complete_federated_login"),
-}
-
-
-def __getattr__(name: str):
-    if name in _DOMAIN_EXPORTS:
-        import importlib
-
-        mod_name, attr = _DOMAIN_EXPORTS[name]
-        module = importlib.import_module(f".{mod_name}", __name__.rsplit(".", 1)[0])
-        value = getattr(module, attr)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__():
-    return sorted({*globals(), *_DOMAIN_EXPORTS})

@@ -26,6 +26,9 @@ data:
   HOLON_KNOWLEDGE_URL: "http://holon-knowledge:{{ .Values.services.knowledge.port }}"
   HOLON_AUTOMATION_URL: "http://holon-automation:{{ .Values.services.automation.port }}"
   HOLON_INTELLIGENCE_URL: "http://holon-intelligence:{{ .Values.services.intelligence.port }}"
+  {{- if .Values.pluginHost.enabled }}
+  HOLON_PLUGIN_HOST_URL: "http://holon-knowledge-plugins:{{ .Values.pluginHost.port }}"
+  {{- end }}
   # Optional connector backend URLs — set connectorBackends.* only when you
   # register matching plugins via POST /plugins. Omit in production.
   {{- if .Values.connectorBackends.sourceDbUrl }}
@@ -46,7 +49,7 @@ data:
   HOLON_OIDC_TENANT_GROUP_PREFIX: {{ .Values.oidc.tenantGroupPrefix | default "tenant:" | quote }}
   HOLON_OIDC_WORKSPACE_GROUP_PREFIX: {{ .Values.oidc.workspaceGroupPrefix | default "workspace:" | quote }}
   {{- end }}
-  HOLON_INTELLIGENCE_ENABLED: {{ .Values.intelligenceEnabled | default true | quote }}
+  HOLON_INTELLIGENCE_ENABLED: {{ if kindIs "invalid" .Values.intelligenceEnabled }}"true"{{ else }}{{ .Values.intelligenceEnabled | quote }}{{ end }}
   {{- if .Values.intelligenceEnabled }}
   {{- if .Values.intelligenceBetaOptIn }}
   HOLON_INTELLIGENCE_BETA_OPT_IN: "true"

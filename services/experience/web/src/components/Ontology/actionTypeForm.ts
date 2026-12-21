@@ -6,6 +6,29 @@ export const DEFAULT_PARAMETERS = "[]";
 export const DEFAULT_CRITERIA = "[]";
 export const DEFAULT_SECTIONS = "[]";
 
+export function buildActionTypeBranchDefinition(at: ActionType): Record<string, unknown> {
+  return {
+    target_object_type: at.target_object_type,
+    target_interface: at.target_interface,
+    required_permission: at.required_permission,
+    risk_level: at.risk_level,
+    description: at.description,
+    parameters: at.parameters,
+    edits: at.edits,
+    submission_criteria: at.submission_criteria,
+    function_side_effect: at.function_side_effect,
+    writeback_dataset: at.writeback_dataset,
+    edit_function: at.edit_function,
+    sections: at.sections,
+    type_classes: at.type_classes ?? [],
+    lifecycle_status: at.lifecycle_status,
+    deprecation_reason: at.deprecation_reason,
+    deprecation_deadline: at.deprecation_deadline,
+    replacement_urn: at.replacement_urn,
+    notify_webhook: at.notify_webhook ?? null,
+  };
+}
+
 export interface ActionTypeFormState {
   targetKind: "object_type" | "interface";
   targetObjectType: string;

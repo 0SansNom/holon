@@ -1,21 +1,23 @@
-fastapi==0.165.0
-uvicorn[standard]==0.55.0
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
 asyncpg==0.32.0
 pyjwt==2.15.1
-cryptography==50.0.2
+cryptography==51.0.1
 pydantic==2.14.4
 aiokafka==0.15.0
 httpx==0.29.0
-prometheus-client==0.26.0
-opentelemetry-sdk==1.45.2
-opentelemetry-exporter-otlp-proto-http==1.45.2
-opentelemetry-instrumentation-fastapi==0.66b2
-opentelemetry-instrumentation-httpx==0.66b2
-opentelemetry-instrumentation-asyncpg==0.66b2
+prometheus-client==0.27.0
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2
+opentelemetry-instrumentation-asyncpg==0.67b2
 setuptools==84.2.1
-anthropic==0.120.2
+anthropic==2.22.0
 voyageai==0.5.0
-sentence-transformers==5.6.0
-qdrant-client==1.20.0
+sentence-transformers==6.3.0
+qdrant-client==1.20.1
+# Registered models are joblib pickles: a scikit-learn upgrade can stop
+# them loading. Upgrade only with a plan to re-register them.
 scikit-learn==1.9.1
-boto3==1.44.13
+boto3==1.45.2

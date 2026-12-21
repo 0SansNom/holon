@@ -259,9 +259,9 @@ def _execute_duckdb_operation(
     if operation == "group_by":
         agg_expr = "COUNT(*)" if aggregate_function == "count" else f"{aggregate_function.upper()}({quote_identifier(aggregate_source_column)})"
         query = f"SELECT {src} AS group_value, {agg_expr} AS aggregate_value FROM t GROUP BY {src} ORDER BY {src}"
-        rows = con.execute(query).fetch_arrow_table().to_pylist()
+        rows = con.execute(query).to_arrow_table().to_pylist()
         return [{"group": row["group_value"], "aggregate": row["aggregate_value"]} for row in rows]
-    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL", [filter_value]).fetch_arrow_table().to_pylist()
+    return con.execute(f"SELECT * FROM t WHERE {src} = ? ORDER BY ALL", [filter_value]).to_arrow_table().to_pylist()
 
 
 def _execute_duckdb_join(
@@ -292,7 +292,7 @@ def _execute_duckdb_join(
         f"JOIN t ON s.{quote_identifier(source_join_column)} = t.{quote_identifier(target_id_column)} "
         "ORDER BY ALL"
     )
-    return con.execute(query).fetch_arrow_table().to_pylist()
+    return con.execute(query).to_arrow_table().to_pylist()
 
 
 def _execute_duckdb_bridged_join(
@@ -335,15 +335,17 @@ def _execute_duckdb_bridged_join(
         f"JOIN t ON j.{quote_identifier(bridge_target_column)} = t.{quote_identifier(target_id_column)} "
         "ORDER BY ALL"
     )
-    return con.execute(query).fetch_arrow_table().to_pylist()
+    return con.execute(query).to_arrow_table().to_pylist()
 
 
 def _dataset_name(dataset_urn: str) -> str:
     return dataset_urn.rsplit(":", 1)[-1]
 
 
-async def _latest_version(pool: asyncpg.Pool, dataset_urn: str, what: str) -> str:
-    version = await catalog.latest_dataset_version_urn(pool, dataset_urn)
+async def _latest_version(
+    pool: asyncpg.Pool, dataset_urn: str, what: str, *, tenant_id: str | None = None
+) -> str:
+    version = await catalog.latest_dataset_version_urn(pool, dataset_urn, tenant_id=tenant_id)
     if version is None:
         raise ValueError(f"{what} has never been synced — nothing to execute against")
     return version
@@ -413,7 +415,9 @@ async def get_or_execute(
     if object_type_row is None:
         raise ValueError(f"unknown ObjectType: {object_type_name}")
     dataset_name = _dataset_name(object_type_row["source_dataset_urn"])
-    dataset_version_urn = await _latest_version(pool, object_type_row["source_dataset_urn"], object_type_name)
+    dataset_version_urn = await _latest_version(
+        pool, object_type_row["source_dataset_urn"], object_type_name, tenant_id=tenant_id
+    )
 
     target_dataset_name = target_dataset_version_urn = target_id_column = None
     bridge_dataset_name = bridge_dataset_version_urn = None
@@ -457,7 +461,7 @@ async def get_or_execute(
             raise ValueError(f"unknown ObjectType: {target_object_type_name}")
         target_dataset_name = _dataset_name(target_object_type_row["source_dataset_urn"])
         target_dataset_version_urn = await _latest_version(
-            pool, target_object_type_row["source_dataset_urn"], target_object_type_name
+            pool, target_object_type_row["source_dataset_urn"], target_object_type_name, tenant_id=tenant_id
         )
         target_id_column = ontology.primary_key_column(target_object_type_row)
 
@@ -485,7 +489,9 @@ async def get_or_execute(
                     "bridge_target_column, and source_id_column"
                 )
             bridge_dataset_name = _dataset_name(bridge_dataset_urn)
-            bridge_dataset_version_urn = await _latest_version(pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}")
+            bridge_dataset_version_urn = await _latest_version(
+                pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}", tenant_id=tenant_id
+            )
             source_column = source_id_column
             hash_fields = {
                 "dataset_version_urn": dataset_version_urn,

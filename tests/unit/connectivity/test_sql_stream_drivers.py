@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -87,7 +87,10 @@ def test_mysql_uses_an_unbuffered_cursor() -> None:
 
     assert batches == [[{"id": 1}, {"id": 2}]]
     conn.cursor.assert_called_once_with(fake_aiomysql.SSDictCursor)
-    cursor.execute.assert_awaited_once_with("SELECT 1", None)
+    assert cursor.execute.await_args_list == [
+        call("SET SESSION TRANSACTION READ ONLY"),
+        call("SELECT 1", None),
+    ]
     conn.close.assert_called_once()
 
 

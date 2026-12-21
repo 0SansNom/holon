@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 REPO = Path(__file__).resolve().parents[3]
 sys.modules.setdefault("asyncpg", MagicMock())
@@ -49,7 +49,10 @@ def test_mysql_custom_query_without_args_is_not_formatted() -> None:
     with patch.dict(sys.modules, {"aiomysql": fake_aiomysql}):
         _fetch("mysql")
 
-    cursor.execute.assert_awaited_once_with(LIKE_QUERY, None)
+    assert cursor.execute.await_args_list == [
+        call("SET SESSION TRANSACTION READ ONLY"),
+        call(LIKE_QUERY, None),
+    ]
 
 
 def test_snowflake_custom_query_without_args_is_not_formatted() -> None:

@@ -89,8 +89,11 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
 
         @staticmethod
         def parse_remote(url):
+            fetched.append(url)
             return {"idp": {"entityId": url}}
 
+    fetched: list[str] = []
+    monkeypatch.setattr(saml, "_idp_cache", {})
     monkeypatch.setitem(
         __import__("sys").modules,
         "onelogin.saml2.idp_metadata_parser",
@@ -101,6 +104,24 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
     monkeypatch.delenv("HOLON_SAML_IDP_METADATA_XML", raising=False)
     monkeypatch.setenv("HOLON_SAML_IDP_METADATA_URL", "https://idp/meta")
     assert saml._settings_dict()["idp"]["entityId"] == "https://idp/meta"
+    assert saml._idp_settings()["entityId"] == "https://idp/meta"
+    assert fetched == ["https://idp/meta"]
+    monkeypatch.setattr(saml, "_IDP_METADATA_TTL_SECONDS", 0.0)
+    saml._idp_settings()
+    assert fetched == ["https://idp/meta", "https://idp/meta"]
+
+    class _FilledWhileWaiting:
+        def __enter__(self):
+            saml._idp_cache[("url", "https://idp/meta")] = (float("inf"), {"entityId": "from-other-thread"})
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(saml, "_IDP_METADATA_TTL_SECONDS", 3600.0)
+    saml._idp_cache.clear()
+    monkeypatch.setattr(saml, "_idp_refresh", _FilledWhileWaiting())
+    assert saml._idp_settings()["entityId"] == "from-other-thread"
+    assert len(fetched) == 2
 
     state = {"errors": [], "authenticated": True, "assertion_id": "aid"}
 
@@ -333,14 +354,17 @@ class _Db:
         compact = " ".join(sql.split())
         if compact.startswith("INSERT INTO tenant"):
             self.tenants[args[0]] = {"tenant_id": args[0], "display_name": args[1], "status": "active"}
+        elif "admin_backfill_done" in compact:
+            if args[0] in self.tenants:
+                self.tenants[args[0]]["admin_backfill_done"] = True
         elif compact.startswith("UPDATE tenant"):
             self.tenants[args[0]]["status"] = args[1]
         elif compact.startswith("INSERT INTO workspace"):
-            self.workspaces[args[0]] = {
+            self.workspaces[(args[1], args[0])] = {
                 "workspace_id": args[0], "tenant_id": args[1], "display_name": args[2], "status": "active",
             }
         elif compact.startswith("UPDATE workspace"):
-            self.workspaces[args[0]]["status"] = args[1]
+            self.workspaces[(args[0], args[1])]["status"] = args[2]
         elif compact.startswith("INSERT INTO project"):
             self.projects[args[0]] = {
                 "urn": args[0], "tenant_id": args[1], "workspace_id": args[2], "name": args[3],
@@ -372,6 +396,11 @@ class _Db:
         if "FROM tenant" in sql:
             return self.tenants.get(args[0])
         if "FROM workspace" in sql:
+            if len(args) >= 2:
+                for row in self.workspaces.values():
+                    if row["tenant_id"] == args[0] and row["workspace_id"] == args[1]:
+                        return row
+                return None
             return self.workspaces.get(args[0])
         if "FROM project" in sql:
             return self.projects.get(args[0])
@@ -397,6 +426,9 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
     assert seed._verify_client_secret_hash("x", "not-a-hash") is False
     assert seed._verify_client_secret_hash("x", "nope$1$aa$bb") is False
     assert seed._verify_client_secret_hash("x", "pbkdf2$1$abc$YQ") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$many$YQ==$YQ==") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$0$YQ==$YQ==") is False
+    assert seed._verify_client_secret_hash("x", "pbkdf2$1$YQ==$") is False
     assert seed.tenant_urn("acme") == "hl:acme:global:tenant:acme"
     assert seed.workspace_urn("acme", "main") == "hl:acme:global:workspace:main"
     assert seed.project_urn("acme", "main", "billing").endswith(":project:billing")
@@ -417,13 +449,13 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
     assert _run(seed.list_tenants(db))[0]["tenant_id"] == "acme"
     assert _run(seed.set_tenant_status(db, "acme", "disabled"))["status"] == "disabled"
 
-    assert _run(seed.get_workspace(db, "main")) is None
+    assert _run(seed.get_workspace(db, "acme", "main")) is None
     workspace = _run(seed.create_workspace(db, tenant_id="acme", workspace_id="main", display_name="Main"))
     assert workspace["display_name"] == "Main"
     assert _run(seed.list_workspaces(db))[0]["workspace_id"] == "main"
     assert _run(seed.list_workspaces(db, "acme"))[0]["tenant_id"] == "acme"
     assert _run(seed.list_workspaces(db, "other")) == []
-    assert _run(seed.set_workspace_status(db, "main", "disabled"))["status"] == "disabled"
+    assert _run(seed.set_workspace_status(db, "acme", "main", "disabled"))["status"] == "disabled"
 
     project = _run(seed.create_project(db, tenant_id="acme", workspace_id="main", name="billing"))
     assert project["name"] == "billing"
@@ -444,8 +476,9 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
         db, tenant_id="acme", type="user", local_name="ada", display_name="Ada",
     ))
     assert user["urn"].endswith(":user:ada")
-    assert _run(seed.set_principal_status(db, principal["urn"], "disabled"))["status"] == "disabled"
-    assert _run(seed.set_principal_status(db, "hl:acme:global:user:missing", "active")) is None
+    _run(seed.write_principal_status(db, principal["urn"], "disabled"))
+    assert _run(seed.get_principal(db, principal["urn"]))["status"] == "disabled"
+    assert _run(seed.get_principal(db, "hl:acme:global:user:missing")) is None
 
     _run(seed._ensure_bootstrap_tenant_row(db, "acme"))
     _run(seed._ensure_bootstrap_workspace_row(db, "acme", "main"))
@@ -482,10 +515,13 @@ def test_seed_hash_edges_and_registry(monkeypatch) -> None:
     _run(seed._ensure_bootstrap_tenant_row(fresh, "acme"))
     assert fresh.tenants["acme"]["display_name"] == "acme"
     _run(seed._ensure_bootstrap_workspace_row(fresh, "acme", "main"))
-    assert fresh.workspaces["main"]["display_name"] == "main"
-    fresh.workspaces["other"] = {"workspace_id": "other", "tenant_id": "elsewhere", "display_name": "x", "status": "active"}
-    with pytest.raises(RuntimeError, match="belongs to tenant"):
-        _run(seed._ensure_bootstrap_workspace_row(fresh, "acme", "other"))
+    assert fresh.workspaces[("acme", "main")]["display_name"] == "main"
+    fresh.workspaces[("elsewhere", "other")] = {
+        "workspace_id": "other", "tenant_id": "elsewhere", "display_name": "x", "status": "active",
+    }
+    _run(seed._ensure_bootstrap_workspace_row(fresh, "acme", "other"))
+    assert fresh.workspaces[("elsewhere", "other")]["tenant_id"] == "elsewhere"
+    assert fresh.workspaces[("acme", "other")]["tenant_id"] == "acme"
     _run(seed._ensure_bootstrap_admin_principal(
         fresh, tenant_id="acme", admin_urn="hl:acme:global:user:admin", secret="secret",
     ))
@@ -531,6 +567,14 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
     with pytest.raises(HolonError) as disabled:
         _run(governance._authorize_workspace_governance(actor, "acme", "main"))
     assert disabled.value.error_name == "WorkspaceDisabled"
+    deps.authz.authorize = AsyncMock(return_value=_decision(False))
+    with pytest.raises(HolonError) as reenable_denied:
+        _run(governance._authorize_workspace_governance(actor, "acme", "main", allow_disabled=True))
+    assert reenable_denied.value.status_code == 403
+    assert reenable_denied.value.error_name == "PermissionDenied"
+    deps.authz.authorize = AsyncMock(return_value=_decision(True))
+    reenable = governance._authorize_workspace_governance(actor, "acme", "main", allow_disabled=True)
+    assert _run(reenable).endswith(":workspace:main")
     monkeypatch.setattr(governance, "get_workspace", AsyncMock(return_value={"tenant_id": "acme", "status": "active"}))
     deps.authz.authorize = AsyncMock(return_value=_decision(False))
     with pytest.raises(HolonError):
@@ -562,12 +606,12 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
         resource_type="workspace", resource_urn="urn", relation="viewer", subject_urn=actor.urn,
     ))
 
-    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[]))
-    monkeypatch.setattr(governance, "_authorize_bootstrap_governance", AsyncMock())
+    deps.authz.authorize = AsyncMock(return_value=_decision(True))
     _run(governance._authorize_principal_governance(actor, "acme"))
-    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "ops"}]))
-    monkeypatch.setattr(governance, "_authorize_workspace_governance", AsyncMock())
-    _run(governance._authorize_principal_governance(actor, "filiale"))
+    deps.authz.authorize = AsyncMock(return_value=_decision(False, "denied"))
+    with pytest.raises(HolonError) as principal_denied:
+        _run(governance._authorize_principal_governance(actor, "filiale"))
+    assert principal_denied.value.status_code == 403
 
     seen = []
 
@@ -582,34 +626,22 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
         _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None))
     assert empty.value.error_name == "TenantHasNoWorkspace"
 
-    async def _auth_second(_principal, tenant_id, workspace_id):
-        if workspace_id == "a":
-            raise HolonError.forbidden("PermissionDenied", "no")
-        return "urn"
-
-    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "a"}, {"workspace_id": "c"}]))
-    monkeypatch.setattr(governance, "_authorize_workspace_governance", _auth_second)
-    assert _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None)) == ("filiale", "c")
-
-    async def _auth_mixed(_principal, tenant_id, workspace_id):
-        if workspace_id == "a":
-            raise HolonError.forbidden("PermissionDenied", "no")
-        if workspace_id == "b":
-            raise HolonError.unavailable("SpiceDbUnavailable", "down")
-        return "urn"
-
-    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "a"}, {"workspace_id": "b"}]))
-    monkeypatch.setattr(governance, "_authorize_workspace_governance", _auth_mixed)
-    with pytest.raises(HolonError) as outage:
-        _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None))
-    assert outage.value.status_code == 503
     monkeypatch.setattr(
-        governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "a"}]),
+        governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "a"}, {"workspace_id": "c"}]),
+    )
+    with pytest.raises(HolonError) as several:
+        _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None))
+    assert several.value.error_name == "WorkspaceRequired"
+    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "only"}]))
+    assert _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None)) == (
+        "filiale",
+        "only",
     )
 
     async def _only_forbidden(*_args):
         raise HolonError.forbidden("PermissionDenied", "no")
 
+    monkeypatch.setattr(governance, "list_workspaces", AsyncMock(return_value=[{"workspace_id": "a"}]))
     monkeypatch.setattr(governance, "_authorize_workspace_governance", _only_forbidden)
     with pytest.raises(HolonError) as last:
         _run(governance._resolve_workspace_governance(actor, tenant_id="filiale", workspace_id=None))
@@ -638,6 +670,18 @@ def test_governance_validation_and_authorization(monkeypatch) -> None:
         _run(governance._authorize_project_governance(actor, "billing"))
     deps.authz.authorize = AsyncMock(return_value=_decision(True))
     assert _run(governance._authorize_project_governance(actor, "billing")).endswith(":billing")
+    both = [
+        {"name": "billing", "workspace_id": "main", "urn": "hl:acme:main:project:billing"},
+        {"name": "billing", "workspace_id": "ops", "urn": "hl:acme:ops:project:billing"},
+    ]
+    monkeypatch.setattr(governance, "list_projects", AsyncMock(return_value=both))
+    with pytest.raises(HolonError) as ambiguous:
+        _run(governance._authorize_project_governance(actor, "billing"))
+    assert ambiguous.value.error_name == "ProjectNameAmbiguous"
+    assert _run(governance._authorize_project_governance(actor, "billing", "ops")).endswith("ops:project:billing")
+    with pytest.raises(HolonError) as missing_workspace:
+        _run(governance._select_project(actor, "billing", "other"))
+    assert missing_workspace.value.status_code == 404
 
 
 # --- revocation, status, deps helpers ---
@@ -810,10 +854,8 @@ def test_deps_rate_limit_issue_and_principal_checks(monkeypatch) -> None:
         _run(deps.current_principal(request))
     assert tenant.value.error_name == "TenantDisabled"
 
-    assert callable(deps._validate_relation)
-    with pytest.raises(AttributeError):
-        deps.__getattr__("not_a_real_export")
-    assert "_validate_relation" in deps.__dir__()
+    assert callable(governance._validate_relation)
+    assert not hasattr(deps, "_validate_relation")
 
     Token = deps.TokenRequest
     assert Token(principal_urn="u", client_secret="s").principal_urn == "u"
@@ -894,17 +936,31 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
 
     from app import federation_login
 
+    from app import access_ops, directory
+
     audits: list[dict] = []
     monkeypatch.setattr(federation_login, "emit_audit", lambda **kwargs: audits.append(kwargs))
     deleted: list[dict] = []
-
-    async def drop(**kwargs):
-        deleted.append(kwargs)
-
-    monkeypatch.setattr(federation_login, "_delete_relationship_or_reraise", drop)
     writes: list[dict] = []
     deps.authz = MagicMock()
     deps.authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs))
+    deps.authz.delete_relationship = AsyncMock(side_effect=lambda **kwargs: deleted.append(kwargs))
+
+    async def read_relationships(**kwargs):
+        urn = kwargs.get("resource_urn") or ""
+        if urn.endswith(":workspace:old") and kwargs.get("relation") == "viewer":
+            return [{
+                "subject": {
+                    "object": {
+                        "objectType": "principal",
+                        "objectId": spicedb_object_id("hl:acme:global:user:ada"),
+                    },
+                },
+            }]
+        return []
+
+    deps.authz.read_relationships = read_relationships
+    monkeypatch.setattr(access_ops, "_enqueue_permission_event", AsyncMock())
 
     row = {
         "urn": "hl:acme:global:user:ada",
@@ -959,12 +1015,12 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     async def insert(_pool, **kwargs):
         return {"urn": row["urn"], **kwargs}
 
-    monkeypatch.setattr(federation_login, "insert_principal", insert)
+    monkeypatch.setattr(directory, "insert_principal", insert)
 
     async def list_ws(_pool, _tenant_id):
         return [{"workspace_id": "old"}, {"workspace_id": "ops"}]
 
-    async def get_ws(_pool, workspace_id):
+    async def get_ws(_pool, _tenant_id, workspace_id):
         if workspace_id == "missing":
             return None
         if workspace_id == "foreign":
@@ -983,7 +1039,7 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     async def clash(_pool, **_kwargs):
         raise asyncpg.UniqueViolationError()
 
-    monkeypatch.setattr(federation_login, "insert_principal", clash)
+    monkeypatch.setattr(directory, "insert_principal", clash)
     deps.pool.fetchrow = AsyncMock(return_value=None)
     with pytest.raises(HolonError) as conflict:
         _run(_login(external_id="sub-2"))
@@ -1000,3 +1056,26 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
         _run(_login())
     assert disabled.value.error_name == "PrincipalDisabled"
     assert any(item["outcome"] == "success" for item in audits)
+
+
+def test_project_lookup_by_urn_is_limited_to_the_validator(monkeypatch) -> None:
+    from app.routers import access
+
+    project = {"urn": "hl:beta:main:project:p", "tenant_id": "beta", "workspace_id": "main", "name": "p", "id": 1}
+    monkeypatch.setattr(access, "get_project", AsyncMock(return_value=project))
+    validator = _principal(
+        f"hl:{deps.TENANT_ID}:global:service-account:knowledge-project-validator", "service_account", deps.TENANT_ID
+    )
+    assert _run(access.get_project_by_urn(project["urn"], validator)) == {
+        key: project[key] for key in ("urn", "tenant_id", "workspace_id", "name")
+    }
+    other = _principal("hl:acme:global:service-account:etl", "service_account")
+    with pytest.raises(HolonError) as denied:
+        _run(access.get_project_by_urn(project["urn"], other))
+    assert denied.value.status_code == 403
+    monkeypatch.setenv("HOLON_PROJECT_LOOKUP_PRINCIPALS", f" {other.urn} ,")
+    assert _run(access.get_project_by_urn(project["urn"], other))["urn"] == project["urn"]
+    monkeypatch.setattr(access, "get_project", AsyncMock(return_value=None))
+    with pytest.raises(HolonError) as missing:
+        _run(access.get_project_by_urn(project["urn"], other))
+    assert missing.value.status_code == 404

@@ -1,6 +1,7 @@
 """OpenSearch query construction and hit presentation."""
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from holon_common import Principal
@@ -25,6 +26,17 @@ PROTECTED_LEVELS = ("confidential", "restricted")
 def _text_fields(*, visible_levels: tuple[str, ...]) -> list[str]:
     return ["text", *(f"{level}_text" for level in visible_levels)]
 
+_LUCENE_UNSAFE_RE = re.compile(r"([\\:/\[\]{}^~])")
+
+
+def _escape_lucene_field_syntax(text: str) -> str:
+    """Neutralize Lucene field-targeting (`field:term`), regex (`/re/`),
+    range (`[...]`, `{...}`), boost (`^`), and fuzzy (`~`) syntax while
+    preserving `*` and `?` wildcards for leading-wildcard search.
+    """
+    return _LUCENE_UNSAFE_RE.sub(r"\\\1", text)
+
+
 def _text_query_clause(
     query_text: str,
     *,
@@ -44,7 +56,7 @@ def _text_query_clause(
     if allow_leading_wildcards:
         return {
             "query_string": {
-                "query": query_text,
+                "query": _escape_lucene_field_syntax(query_text),
                 "fields": fields,
                 "allow_leading_wildcard": True,
                 "analyze_wildcard": True,

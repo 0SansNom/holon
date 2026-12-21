@@ -7,12 +7,12 @@ import time
 from conftest import IDENTITY, TENANT_ID, _request, _unique_name, ontology_url
 
 
-def test_group_cannot_mint_a_token(msmith_token: str) -> None:
+def test_group_cannot_mint_a_token(tenant_admin_token: str) -> None:
     name = _unique_name("grp")
     status, group = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={
             "tenant_id": TENANT_ID,
             "type": "group",
@@ -33,20 +33,20 @@ def test_group_cannot_mint_a_token(msmith_token: str) -> None:
     assert body.get("errorName") == "GroupCannotAuthenticate", body
 
 
-def test_nested_groups_are_rejected(msmith_token: str) -> None:
+def test_nested_groups_are_rejected(tenant_admin_token: str) -> None:
     parent = _unique_name("parent")
     child = _unique_name("child")
     status, parent_row = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"tenant_id": TENANT_ID, "type": "group", "local_name": parent, "display_name": "Parent"},
     )
     assert status == 201, parent_row
     status, child_row = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"tenant_id": TENANT_ID, "type": "group", "local_name": child, "display_name": "Child"},
     )
     assert status == 201, child_row
@@ -54,20 +54,20 @@ def test_nested_groups_are_rejected(msmith_token: str) -> None:
     status, body = _request(
         "POST",
         f"{IDENTITY}/principals/{parent_row['urn']}/members",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"principal_urn": child_row["urn"]},
     )
     assert status == 400, body
     assert body.get("errorName") == "NestedGroupForbidden", body
 
 
-def test_group_membership_grants_workspace_read_to_members(msmith_token: str) -> None:
+def test_group_membership_grants_workspace_read_to_members(tenant_admin_token: str) -> None:
     """A fresh user with no workspace grant inherits viewer via a group."""
     local = _unique_name("member")
     status, user = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={
             "tenant_id": TENANT_ID,
             "type": "user",
@@ -90,7 +90,7 @@ def test_group_membership_grants_workspace_read_to_members(msmith_token: str) ->
     status, group = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"tenant_id": TENANT_ID, "type": "group", "local_name": name, "display_name": "Readers"},
     )
     assert status == 201, group
@@ -98,24 +98,24 @@ def test_group_membership_grants_workspace_read_to_members(msmith_token: str) ->
     status, added = _request(
         "POST",
         f"{IDENTITY}/principals/{group['urn']}/members",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"principal_urn": user["urn"]},
     )
     assert status == 201, added
 
-    status, members = _request("GET", f"{IDENTITY}/principals/{group['urn']}/members", token=msmith_token)
+    status, members = _request("GET", f"{IDENTITY}/principals/{group['urn']}/members", token=tenant_admin_token)
     assert status == 200, members
     assert any(m["principal_urn"] == user["urn"] for m in members), members
 
     status, grant = _request(
         "POST",
         f"{IDENTITY}/principals/{group['urn']}/access/grant",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"relation": "viewer"},
     )
     assert status == 200, grant
 
-    status, listing = _request("GET", f"{IDENTITY}/access", token=msmith_token)
+    status, listing = _request("GET", f"{IDENTITY}/access", token=tenant_admin_token)
     assert status == 200, listing
     assert any(g["principal_urn"] == group["urn"] and g["relation"] == "viewer" for g in listing), listing
 
@@ -131,7 +131,7 @@ def test_group_membership_grants_workspace_read_to_members(msmith_token: str) ->
     status, removed = _request(
         "DELETE",
         f"{IDENTITY}/principals/{group['urn']}/members/{user['urn']}",
-        token=msmith_token,
+        token=tenant_admin_token,
     )
     assert status == 200, removed
 

@@ -38,7 +38,8 @@ secretBackend: kubernetes
 #   HOLON_SPICEDB_PRESHARED_KEY, POSTGRES_PASSWORD,
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (S3/MinIO — connectivity/knowledge/intelligence),
 #   HOLON_OPENSEARCH_PASSWORD (knowledge),
-#   ANTHROPIC_API_KEY (intelligence)
+#   ANTHROPIC_API_KEY (intelligence),
+#   HOLON_PLUGIN_HOST_TOKEN (knowledge + its plugin host, if pluginHost.enabled)
 # Conditionally, only if the matching feature is enabled:
 #   HOLON_OIDC_CLIENT_SECRET (if oidc.enabled), VOYAGE_API_KEY (if HOLON_EMBEDDING_PROVIDER=voyage)
 existingSecret: holon-secrets
@@ -96,6 +97,16 @@ toolPluginIsolation: subprocess
 toolPluginTimeoutSeconds: 15
 llmProvider: anthropic
 servingStoreRequireMaterialized: true
+
+# Knowledge plugins (functions, export formats, execution adapters) run in a
+# pod of their own that holds none of the service credentials. Required in
+# production (HOLON_ENV=production refuses Knowledge without it).
+pluginHost:
+  enabled: true
+  replicas: 2
+  port: 8007
+  # Cluster RuntimeClass (e.g. gVisor) for the plugin pod. Empty = node default.
+  runtimeClassName: ""
 
 # Optional Prometheus Operator CRs. Off by default — enable when your
 # cluster has ServiceMonitor / PrometheusRule CRDs. Artefacts also live

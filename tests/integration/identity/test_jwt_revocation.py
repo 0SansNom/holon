@@ -54,13 +54,13 @@ def test_snapshot_is_sa_only(jdoe_token: str) -> None:
     assert "revoked_jtis" in body
 
 
-def test_logout_revokes_bearer_on_identity_and_knowledge(msmith_token: str) -> None:
+def test_logout_revokes_bearer_on_identity_and_knowledge(tenant_admin_token: str) -> None:
     local = _unique_name("logoutjti")
     secret = f"{local}-secret"
     status, created = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={
             "tenant_id": TENANT_ID,
             "type": "user",
@@ -86,13 +86,13 @@ def test_logout_revokes_bearer_on_identity_and_knowledge(msmith_token: str) -> N
     assert rejected.get("errorName") == "TokenRevoked"
 
 
-def test_disable_principal_rejects_existing_jwt(msmith_token: str) -> None:
+def test_disable_principal_rejects_existing_jwt(tenant_admin_token: str) -> None:
     local = _unique_name("disablejti")
     secret = f"{local}-secret"
     status, created = _request(
         "POST",
         f"{IDENTITY}/principals",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={
             "tenant_id": TENANT_ID,
             "type": "user",
@@ -107,7 +107,7 @@ def test_disable_principal_rejects_existing_jwt(msmith_token: str) -> None:
     status, updated = _request(
         "POST",
         f"{IDENTITY}/principals/{created['urn']}/status",
-        token=msmith_token,
+        token=tenant_admin_token,
         body={"status": "disabled"},
     )
     assert status == 200, updated

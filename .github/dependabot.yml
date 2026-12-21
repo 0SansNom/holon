@@ -23,9 +23,18 @@ updates:
       - /tests
     schedule:
       interval: weekly
+    # Ranges (tests/requirements.txt) move only when a new version falls
+    # outside them; exact pins still follow each release.
+    versioning-strategy: increase-if-necessary
+    ignore:
+      # Registered models are joblib pickles tied to the scikit-learn version.
+      - dependency-name: "scikit-learn"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       pip-minor-patch:
         update-types: [minor, patch]
+      pip-major:
+        update-types: [major]
 
   - package-ecosystem: npm
     directory: /services/experience/web
@@ -39,3 +48,5 @@ updates:
     groups:
       npm-minor-patch:
         update-types: [minor, patch]
+      npm-major:
+        update-types: [major]

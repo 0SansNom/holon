@@ -77,6 +77,10 @@ def assert_production_posture(*, service_name: str) -> None:
         violations.append(
             "HOLON_SERVING_STORE_REQUIRE_MATERIALIZED should be truthy on Knowledge in production"
         )
+    if "knowledge" in name:
+        for key in ("HOLON_PLUGIN_HOST_URL", "HOLON_PLUGIN_HOST_TOKEN"):
+            if not (os.environ.get(key) or "").strip():
+                violations.append(f"{key} must be set on Knowledge in production (plugins run in the plugin host)")
 
     if "intelligence" in name:
         # Beta opt-in (services/intelligence/BETA.md): Intelligence may be

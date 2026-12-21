@@ -81,7 +81,7 @@ def test_project_grant_writes_relationship_event_and_audit(monkeypatch) -> None:
     target = _principal("hl:acme:global:user:alice")
 
     asyncio.run(
-        deps._apply_access_change(
+        access_ops._apply_access_change(
             granted=True,
             target=target,
             resource_type="project",
@@ -94,7 +94,7 @@ def test_project_grant_writes_relationship_event_and_audit(monkeypatch) -> None:
 
     authz.write_relationship.assert_awaited_once()
     authz.delete_relationship.assert_not_awaited()
-    authz.read_relationships.assert_not_awaited()
+    authz.read_relationships.assert_awaited()
     assert enqueued[0].event_type == "identity.permission.granted"
     assert enqueued[0].workspace_id == "main"
     assert enqueued[0].payload["resource_type"] == "project"
@@ -110,9 +110,18 @@ def test_group_revoke_fans_out_members(monkeypatch) -> None:
     monkeypatch.setattr(access_ops.outbox, "enqueue", AsyncMock())
     actor = _principal("hl:acme:global:user:admin")
     group = _principal("hl:acme:global:group:finance", type_="group")
+    from holon_common.spicedb_id import spicedb_object_id
+
+    authz.read_relationships = AsyncMock(return_value=[{
+        "relation": "editor",
+        "subject": {
+            "optionalRelation": "member",
+            "object": {"objectType": "principal", "objectId": spicedb_object_id(group.urn)},
+        },
+    }])
 
     asyncio.run(
-        deps._apply_access_change(
+        access_ops._apply_access_change(
             granted=False,
             target=group,
             resource_type="workspace",
@@ -126,7 +135,188 @@ def test_group_revoke_fans_out_members(monkeypatch) -> None:
 
     authz.delete_relationship.assert_awaited_once()
     authz.write_relationship.assert_not_awaited()
-    authz.read_relationships.assert_awaited_once()
+    assert authz.read_relationships.await_count >= 1
+
+
+def test_grant_is_removed_when_the_event_cannot_be_stored(monkeypatch) -> None:
+    authz = _install_runtime()
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: None)
+
+    async def fail(_conn, _event) -> None:
+        raise RuntimeError("outbox down")
+
+    monkeypatch.setattr(access_ops.outbox, "enqueue", fail)
+    actor = _principal("hl:acme:global:user:admin")
+    target = _principal("hl:acme:global:user:alice")
+
+    with pytest.raises(RuntimeError, match="outbox down"):
+        asyncio.run(
+            access_ops._apply_access_change(
+                granted=True,
+                target=target,
+                resource_type="workspace",
+                resource_urn="hl:acme:global:workspace:ops",
+                relation="viewer",
+                actor=actor,
+                tenant_id="acme",
+                workspace_id="ops",
+            )
+        )
+
+    authz.write_relationship.assert_awaited_once()
+    authz.delete_relationship.assert_awaited_once()
+
+
+def test_failed_repeat_grant_keeps_existing_access(monkeypatch) -> None:
+    authz = _install_runtime()
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: None)
+    from holon_common.spicedb_id import spicedb_object_id
+
+    target = _principal("hl:acme:global:user:alice")
+    authz.read_relationships = AsyncMock(return_value=[
+        {"subject": {"object": {"objectType": "user", "objectId": "nope"}}},
+        {"subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(target.urn)}}},
+    ])
+
+    async def fail(_conn, _event) -> None:
+        raise RuntimeError("outbox down")
+
+    monkeypatch.setattr(access_ops.outbox, "enqueue", fail)
+
+    with pytest.raises(RuntimeError, match="outbox down"):
+        asyncio.run(
+            access_ops._apply_access_change(
+                granted=True,
+                target=target,
+                resource_type="workspace",
+                resource_urn="hl:acme:global:workspace:ops",
+                relation="viewer",
+                actor=_principal("hl:acme:global:user:admin"),
+                tenant_id="acme",
+                workspace_id="ops",
+            )
+        )
+
+    authz.write_relationship.assert_awaited_once()
+    authz.delete_relationship.assert_not_awaited()
+
+
+def test_revoke_of_a_missing_relation_emits_nothing(monkeypatch) -> None:
+    authz = _install_runtime()
+    enqueued = AsyncMock()
+    monkeypatch.setattr(access_ops, "_enqueue_permission_event", enqueued)
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: (_ for _ in ()).throw(AssertionError("audit")))
+
+    asyncio.run(
+        access_ops._apply_access_change(
+            granted=False,
+            target=_principal("hl:acme:global:user:alice"),
+            resource_type="workspace",
+            resource_urn="hl:acme:global:workspace:ops",
+            relation="viewer",
+            actor=_principal("hl:acme:global:user:admin"),
+            tenant_id="acme",
+            workspace_id="ops",
+        )
+    )
+
+    authz.delete_relationship.assert_not_awaited()
+    enqueued.assert_not_awaited()
+
+
+def test_provisioned_group_is_a_direct_tenant_member(monkeypatch) -> None:
+    authz = _install_runtime()
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: None)
+    monkeypatch.setattr(access_ops.outbox, "enqueue", AsyncMock())
+
+    async def insert(_pool, **_kwargs):
+        return {
+            "urn": "hl:acme:global:group:finance",
+            "type": "group",
+            "tenant_id": "acme",
+            "display_name": "Finance",
+            "on_behalf_of": None,
+            "country": None,
+            "client_secret": "secret",
+        }
+
+    monkeypatch.setattr("app.directory.insert_principal", insert)
+    asyncio.run(access_ops.provision_principal(
+        tenant_id="acme", type="group", local_name="finance", display_name="Finance",
+    ))
+    written = authz.write_relationship.await_args.kwargs
+    assert written["relation"] == "member"
+    assert written["resource_type"] == "tenant"
+    assert written["optional_subject_relation"] is None
+
+
+def test_partial_tenant_grant_records_the_admin_rollback(monkeypatch) -> None:
+    from holon_common.spicedb_id import spicedb_object_id
+
+    authz = _install_runtime()
+    enqueued: list = []
+    audits: list[dict] = []
+    founder = _principal("hl:acme:global:user:ada")
+
+    monkeypatch.setattr(access_ops, "emit_audit", lambda **kwargs: audits.append(kwargs))
+
+    async def capture_enqueue(_conn, event) -> None:
+        enqueued.append(event)
+
+    monkeypatch.setattr(access_ops.outbox, "enqueue", capture_enqueue)
+
+    async def write(**kwargs):
+        if kwargs["relation"] == "member":
+            raise RuntimeError("spice")
+
+    async def read(**kwargs):
+        if kwargs["relation"] != "admin":
+            return []
+        return [{
+            "subject": {"object": {"objectType": "principal", "objectId": spicedb_object_id(founder.urn)}},
+        }]
+
+    authz.write_relationship = AsyncMock(side_effect=write)
+    authz.read_relationships = read
+
+    with pytest.raises(RuntimeError, match="spice"):
+        asyncio.run(directory._grant_new_tenant("acme", "hl:acme:global:tenant:acme", founder))
+
+    authz.delete_relationship.assert_awaited()
+    assert [event.event_type for event in enqueued] == [
+        "identity.permission.granted",
+        "identity.permission.revoked",
+    ]
+    assert [item["action"] for item in audits] == [
+        "identity.permission.granted",
+        "identity.permission.revoked",
+    ]
+
+
+def test_provision_deletes_the_row_when_the_grant_fails(monkeypatch) -> None:
+    authz = _install_runtime()
+    deps.pool.execute = AsyncMock()
+
+    async def insert(_pool, **_kwargs):
+        return {
+            "urn": "hl:acme:global:user:ada",
+            "type": "user",
+            "tenant_id": "acme",
+            "display_name": "Ada",
+            "on_behalf_of": None,
+            "country": None,
+        }
+
+    monkeypatch.setattr("app.directory.insert_principal", insert)
+    authz.write_relationship = AsyncMock(side_effect=RuntimeError("spice"))
+
+    with pytest.raises(RuntimeError, match="spice"):
+        asyncio.run(access_ops.provision_principal(
+            tenant_id="acme", type="user", local_name="ada", display_name="Ada",
+        ))
+
+    sql = deps.pool.execute.await_args.args[0]
+    assert "DELETE FROM principal" in sql
 
 
 def test_workspaces_list_falls_back_to_caller_tenant_on_403(monkeypatch) -> None:

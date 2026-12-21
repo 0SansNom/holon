@@ -1,6 +1,7 @@
 """OIDC and SAML login endpoints."""
 from __future__ import annotations
 
+import asyncio
 import os
 
 from fastapi import APIRouter, Request, Response
@@ -12,7 +13,8 @@ from holon_common.audit import emit_audit
 from .. import deps, federation
 from .. import oidc as oidc_client
 from .. import saml as saml_client
-from ..deps import TENANT_ID, _complete_federated_login
+from ..deps import TENANT_ID
+from ..federation_login import _complete_federated_login
 
 
 router = APIRouter()
@@ -76,7 +78,8 @@ async def saml_login(request: Request) -> RedirectResponse:
     """Start SAML SP-initiated SSO. 404 when no IdP metadata is configured."""
     if not saml_client.saml_enabled():
         raise HolonError.not_found('SamlNotConfigured', "SAML is not configured")
-    url = saml_client.build_login_redirect(
+    url = await asyncio.to_thread(
+        saml_client.build_login_redirect,
         https=request.url.scheme == "https",
         http_host=request.url.hostname or "localhost",
         script_name=request.url.path,
@@ -94,7 +97,8 @@ async def saml_acs(request: Request):
     form = await request.form()
     post_params = {key: value for key, value in form.items()}
     try:
-        claims = saml_client.process_acs_response(
+        claims = await asyncio.to_thread(
+            saml_client.process_acs_response,
             https=request.url.scheme == "https",
             http_host=request.url.hostname or "localhost",
             script_name=request.url.path,

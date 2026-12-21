@@ -8,14 +8,12 @@ from holon_common import HolonError, set_session_cookie
 from holon_common.audit import emit_audit
 
 from . import deps
-from .governance import _delete_relationship_or_reraise
-from .seed import (
+from .access_ops import _apply_access_change, provision_principal
+from .directory import (
     VALID_WORKSPACE_RELATIONS,
     get_tenant,
     get_workspace,
-    insert_principal,
     list_workspaces,
-    tenant_urn,
     workspace_urn,
 )
 
@@ -50,8 +48,7 @@ async def _complete_federated_login(
     row = await deps.pool.fetchrow(f"SELECT * FROM principal WHERE {lookup_column} = $1", external_id)
     if row is None:
         try:
-            created = await insert_principal(
-                deps.pool,
+            created = await provision_principal(
                 tenant_id=tenant_id,
                 type="user",
                 local_name=local_name,
@@ -64,12 +61,6 @@ async def _complete_federated_login(
                 f"{protocol} identity maps to local_name {local_name!r} which already exists; "
                 "refusing to attach this IdP subject to the existing principal",
             ) from exc
-        await deps.authz.write_relationship(
-            resource_type="tenant",
-            resource_urn=tenant_urn(tenant_id),
-            relation="member",
-            subject_urn=created["urn"],
-        )
         row = await deps.pool.fetchrow("SELECT * FROM principal WHERE urn = $1", created["urn"])
     else:
         if row["tenant_id"] != tenant_id:
@@ -99,30 +90,42 @@ async def _complete_federated_login(
             continue
         w_urn = workspace_urn(principal.tenant_id, ws["workspace_id"])
         for relation in VALID_WORKSPACE_RELATIONS:
-            await _delete_relationship_or_reraise(
+            await _apply_access_change(
+                granted=False,
+                target=principal,
                 resource_type="workspace",
                 resource_urn=w_urn,
                 relation=relation,
-                subject_urn=principal.urn,
+                actor=principal,
+                tenant_id=principal.tenant_id,
+                workspace_id=ws["workspace_id"],
             )
     synced: list[dict] = []
     for workspace_id, relation in workspace_roles.items():
-        ws = await get_workspace(deps.pool, workspace_id)
+        ws = await get_workspace(deps.pool, principal.tenant_id, workspace_id)
         if ws is None or ws["tenant_id"] != principal.tenant_id:
             continue
         w_urn = workspace_urn(principal.tenant_id, workspace_id)
-        await deps.authz.write_relationship(
+        await _apply_access_change(
+            granted=True,
+            target=principal,
             resource_type="workspace",
             resource_urn=w_urn,
             relation=relation,
-            subject_urn=principal.urn,
+            actor=principal,
+            tenant_id=principal.tenant_id,
+            workspace_id=workspace_id,
         )
         for other in VALID_WORKSPACE_RELATIONS - {relation}:
-            await _delete_relationship_or_reraise(
+            await _apply_access_change(
+                granted=False,
+                target=principal,
                 resource_type="workspace",
                 resource_urn=w_urn,
                 relation=other,
-                subject_urn=principal.urn,
+                actor=principal,
+                tenant_id=principal.tenant_id,
+                workspace_id=workspace_id,
             )
         synced.append({"workspaceId": workspace_id, "relation": relation})
         emit_audit(
