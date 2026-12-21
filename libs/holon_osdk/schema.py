@@ -197,7 +197,7 @@ def fetch_schema(*, knowledge_url: str, token: str) -> OntologySchema:
     action_types = []
     for row in action_rows:
         status, detail = client.request("GET", f"{knowledge_url}/api/holon/actions/{row['name']}", token=token)
-        if status != 200:
+        if status != 200 or not detail.get("target_object_type"):
             continue
         parameters = [
             ActionParameter(

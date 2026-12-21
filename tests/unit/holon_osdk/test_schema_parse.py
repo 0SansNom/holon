@@ -41,3 +41,37 @@ def test_parse_struct_and_array() -> None:
 def test_parse_unknown_kind_raises() -> None:
     with pytest.raises(ValueError, match="unknown property_types kind"):
         _parse_property_type({"kind": "map"})
+
+
+def test_fetch_schema_skips_actions_declared_on_an_interface(monkeypatch) -> None:
+    from holon_osdk import schema
+
+    responses = {
+        "/objectTypes": [],
+        "/valueTypes": [],
+        "/sharedPropertyTypes": [],
+        "/linkTypes": [],
+        "/interfaceTypes": [],
+        "/api/holon/actions": [{"name": "Customer.hold"}, {"name": "Holdable.release"}],
+        "/api/holon/actions/Customer.hold": {
+            "name": "Customer.hold", "target_object_type": "Customer", "description": "", "parameters": [],
+        },
+        "/api/holon/actions/Holdable.release": {
+            "name": "Holdable.release", "target_object_type": None, "description": "", "parameters": [],
+        },
+    }
+
+    class FakeClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def request(self, method: str, url: str, token: str):
+            path = url.removeprefix("http://k")
+            key = path if path.startswith("/api/holon/") else path.rsplit("/", 1)[-1].join(["/", ""])
+            return 200, responses[key]
+
+    monkeypatch.setattr(schema, "HolonClient", FakeClient)
+    result = schema.fetch_schema(knowledge_url="http://k", token="t")
+
+    assert [a.name for a in result.action_types] == ["Customer.hold"]
+    schema.validate_identifiers(result)
