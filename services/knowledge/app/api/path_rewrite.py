@@ -72,7 +72,7 @@ class ApiPathRewriteMiddleware:
             suffix = ontology_match.group(2) or "/"
             scope.setdefault("state", {})
             if isinstance(scope["state"], dict):
-                scope["state"]["api_ontology"] = ontology
+                scope["state"]["api_ontology"] = self.default_ontology if ontology == "main" else ontology
             rewritten = _rewrite_suffix(suffix)
             if rewritten is not None:
                 scope = dict(scope)

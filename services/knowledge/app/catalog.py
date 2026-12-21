@@ -36,10 +36,12 @@ from .search_metrics import (  # noqa: F401
 
 logger = logging.getLogger("knowledge.catalog")
 
+_INGEST_RESTART_DELAY_SECONDS = 5.0
+
 
 def __getattr__(name: str):
     """Expose mutable status from `catalog_state` (reassignment-safe)."""
-    if name in {"join_link_backfill_status", "search_reindex_status", "search_skipped_invalid"}:
+    if name in {"join_link_backfill_status", "search_reindex_status", "search_skipped_invalid", "ingest_status"}:
         return getattr(catalog_state, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -260,6 +262,15 @@ async def _process_sync_completed(
     )
     logger.info("catalogued %s", event.payload["dataset_version_urn"])
 
+async def _commit(consumer: EventConsumer) -> None:
+    """A failed commit (a group rebalance, a broker blip) only means the event
+    is read again, and cataloguing is idempotent: it must not end the loop."""
+    try:
+        await consumer.commit()
+    except Exception as exc:
+        logger.warning("offset commit failed; the event will be redelivered: %s", exc)
+
+
 async def consume_events(
     pool: asyncpg.Pool,
     consumer: EventConsumer,
@@ -272,7 +283,7 @@ async def consume_events(
     await consumer.start()
     async for event in consumer:
         if event.event_type != "connectivity.sync.completed":
-            await consumer.commit()
+            await _commit(consumer)
             continue
         attempts = 0
         while True:
@@ -285,8 +296,6 @@ async def consume_events(
                     opensearch_url,
                     opensearch_password,
                 )
-                await consumer.commit()
-                break
             except Exception as exc:
                 attempts += 1
                 if _is_transient(exc) and attempts < _EVENT_ATTEMPTS:
@@ -301,7 +310,39 @@ async def consume_events(
                     continue
                 logger.exception("failed to catalogue event %s", event.event_id)
                 if await consumer.quarantine_envelope(event, exc):
-                    await consumer.commit()
+                    await _commit(consumer)
                     break
                 await asyncio.sleep(_EVENT_RETRY_DELAY_SECONDS)
+                continue
+            await _commit(consumer)
+            break
+
+
+async def consume_events_forever(
+    pool: asyncpg.Pool,
+    consumer: EventConsumer,
+    workspace_id: str,
+    iceberg_config: dict,
+    opensearch_url: str,
+    opensearch_password: str,
+) -> None:
+    """Keep the ingest loop alive: any error restarts the consumer, and
+    `catalog_state.ingest_status` shows the state on `/ready`."""
+    while True:
+        catalog_state.ingest_status = "running"
+        try:
+            await consume_events(pool, consumer, workspace_id, iceberg_config, opensearch_url, opensearch_password)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            catalog_state.ingest_status = "restarting"
+            logger.exception("sync event ingest stopped; restarting the consumer")
+            try:
+                await consumer.stop()
+            except Exception:
+                logger.exception("could not stop the failed consumer")
+            await asyncio.sleep(_INGEST_RESTART_DELAY_SECONDS)
+            continue
+        catalog_state.ingest_status = "stopped"
+        return
 

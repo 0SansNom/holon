@@ -13,6 +13,14 @@ from .declarative_criteria import _deep_set, _object_type_and_instance_id_from_i
 from .hardcoded import _event
 
 
+async def _lock_instance(conn: asyncpg.Connection, tenant_id: str, object_type: str, instance_id: str) -> None:
+    """Serializes every Action write on one instance until the transaction ends."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"action-instance:{tenant_id}:{object_type}:{instance_id}",
+    )
+
+
 async def _write_instance_edits(
     conn: asyncpg.Connection,
     tenant_id: str,
@@ -392,10 +400,7 @@ async def revert_declarative_action(
     at = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                f"action-instance:{tenant_id}:{object_type}:{instance_id}",
-            )
+            await _lock_instance(conn, tenant_id, object_type, instance_id)
             row = await conn.fetchrow(
                 "SELECT * FROM action_invocation WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
                 invocation_id, tenant_id,
