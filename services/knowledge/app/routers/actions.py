@@ -7,26 +7,30 @@ generic over any ObjectType (`routers/objects/generic.py`).
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from holon_common import HolonError, Principal, build_urn, require_tenant_match
 
 from .. import actions, ontology
 from .. import core
+from ..actions.declarative import _object_type_and_instance_id_from_instance_urn
 
 router = APIRouter()
 logger = logging.getLogger("knowledge.approvals")
 
 
 async def _approval_object_type_urn(approval: dict) -> Optional[str]:
-    """Target ObjectType URN, or None when the action type is gone."""
+    """The ObjectType of the approval's instance, or None when the action
+    type is gone. Taken from the instance: an Action on an interface has
+    no `target_object_type`."""
     definition = await actions._get_action_definition(core.pool, approval["tenant_id"], approval["action_name"])
     if definition is None:
         return None
-    return await core._object_type_urn_for(definition["target_object_type"], tenant_id=approval["tenant_id"])
+    object_type, _ = _object_type_and_instance_id_from_instance_urn(approval["instance_urn"])
+    return await core._object_type_urn_for(object_type, tenant_id=approval["tenant_id"])
 
 
 async def _readable_object_type_urn(approval: dict) -> Optional[str]:
@@ -143,17 +147,37 @@ async def get_approval_by_id(approval_id: int, principal: Principal = Depends(co
     return approval
 
 
+APPROVALS_PAGE_SIZE = 100
+MAX_APPROVALS_PAGE_SIZE = 500
+
+
 @router.get("/approvals")
 async def list_pending_approvals(
-    status: Optional[str] = None, principal: Principal = Depends(core.current_principal)
+    status: Optional[str] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_APPROVALS_PAGE_SIZE)] = APPROVALS_PAGE_SIZE,
+    before_id: Optional[int] = None,
+    principal: Principal = Depends(core.current_principal),
 ) -> list[dict]:
-    """List approvals the caller is authorized to read on the target ObjectType."""
-    rows = await actions.list_approvals(core.pool, principal.tenant_id, status=status)
+    """The newest `limit` approvals (by id, below `before_id`) the caller may
+    read on their ObjectType. Read access is checked once per ObjectType."""
+    readable: dict[Optional[str], bool] = {}
     visible: list[dict] = []
-    for row in rows:
-        object_type_urn = await _readable_object_type_urn(row)
-        if object_type_urn is None:
-            continue
-        if await core._is_authorized_read(principal, object_type_urn):
-            visible.append(row)
+    cursor = before_id
+    while len(visible) < limit:
+        rows = await actions.list_approvals(
+            core.pool, principal.tenant_id, status=status, before_id=cursor, limit=limit
+        )
+        for row in rows:
+            object_type_urn = await _readable_object_type_urn(row)
+            if object_type_urn not in readable:
+                readable[object_type_urn] = object_type_urn is not None and await core._is_authorized_read(
+                    principal, object_type_urn
+                )
+            if readable[object_type_urn]:
+                visible.append(row)
+                if len(visible) == limit:
+                    break
+        if len(rows) < limit:
+            break
+        cursor = rows[-1]["id"]
     return visible

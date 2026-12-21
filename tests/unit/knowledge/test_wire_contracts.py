@@ -248,6 +248,25 @@ def test_action_wire_notify_and_event(monkeypatch):
     assert action_events._name.startswith("holon_action_events")
 
 
+def test_the_webhook_host_check_runs_off_the_event_loop(monkeypatch) -> None:
+    import threading
+
+    threads: list[int] = []
+
+    def check(url, **kwargs):
+        threads.append(threading.get_ident())
+
+    monkeypatch.setattr(notify, "assert_webhook_allowed", check)
+
+    async def loop_thread() -> int:
+        client = await notify._client("https://hooks.example.com/x", 1.0)
+        await client.aclose()
+        return threading.get_ident()
+
+    loop = _run(loop_thread())
+    assert threads and threads[0] != loop
+
+
 def test_a_tenant_webhook_cannot_target_the_platform(monkeypatch) -> None:
     from holon_common.connector_safety import ConnectorSafetyError
 

@@ -399,3 +399,16 @@ def _marking_filter(held_marking_tokens: list[str], disjunctive_held: dict[str, 
         }
     }
 
+
+
+def bulk_failures(bulk_response: dict) -> list[dict]:
+    """The item results of a `_bulk` response that OpenSearch refused
+    (the response itself is a 200 either way)."""
+    if not bulk_response.get("errors"):
+        return []
+    return [
+        result
+        for item in bulk_response.get("items") or []
+        for result in item.values()
+        if isinstance(result, dict) and result.get("error")
+    ]

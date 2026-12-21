@@ -315,3 +315,79 @@ def test_the_plugin_host_does_not_start_without_its_token(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="HOLON_PLUGIN_HOST_TOKEN"):
         asyncio.run(start())
+
+
+def test_a_non_json_504_from_the_plugin_host_is_a_timeout(probe, monkeypatch) -> None:
+    import httpx
+
+    monkeypatch.setenv("HOLON_PLUGIN_HOST_URL", "http://plugins")
+    monkeypatch.setattr(
+        plugin_sandbox, "_host_client",
+        lambda timeout: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(504, text="<html>Gateway Timeout</html>"))
+        ),
+    )
+    with pytest.raises(TimeoutError, match="plugin host timed out"):
+        asyncio.run(plugin_sandbox.call_one(probe, {}, tenant_id="acme"))
+
+
+class _Conn:
+    def __init__(self, log: list) -> None:
+        self.log = log
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    def transaction(self):
+        return self
+
+    async def execute(self, statement, *args):
+        self.log.append(statement)
+
+    async def fetchval(self, statement, *args):
+        return "ALTER ROLE x" if statement.startswith("SELECT format") else 1
+
+
+class _Pool:
+    def __init__(self) -> None:
+        self.log: list = []
+
+    def acquire(self):
+        return _Conn(self.log)
+
+
+def test_the_plugin_role_password_is_reset_after_a_ttl_and_after_a_failure(monkeypatch) -> None:
+    import types
+
+    import app
+    from app import plugin_db
+
+    pool = _Pool()
+    core = types.SimpleNamespace(JWT_SECRET="secret", pool=pool)
+    monkeypatch.setattr(app, "core", core, raising=False)
+    monkeypatch.setitem(sys.modules, "app.core", core)
+    monkeypatch.setattr(plugin_db, "_ready", {})
+    url = "postgresql://holon:pw@db:5432/holon"
+
+    def resets() -> int:
+        return sum("pg_advisory_xact_lock" in statement for statement in pool.log)
+
+    now = [1000.0]
+    monkeypatch.setattr(plugin_db.time, "monotonic", lambda: now[0])
+    first = asyncio.run(plugin_db.tenant_dsn(pool, url, "acme"))
+    assert asyncio.run(plugin_db.tenant_dsn(pool, url, "acme")) == first and resets() == 1
+    now[0] += plugin_db.DSN_TTL_SECONDS
+    asyncio.run(plugin_db.tenant_dsn(pool, url, "acme"))
+    assert resets() == 2
+
+    async def failing_run(*args, **kwargs):
+        raise plugin_sandbox.PluginError("password authentication failed")
+
+    monkeypatch.setenv("HOLON_DB_URL", url)
+    monkeypatch.setattr(plugin_sandbox, "run", failing_run)
+    with pytest.raises(plugin_sandbox.PluginError):
+        asyncio.run(plugin_sandbox.execute("x.y:Z", tenant_id="acme"))
+    assert "acme" not in plugin_db._ready
