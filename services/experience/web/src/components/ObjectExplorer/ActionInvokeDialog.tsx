@@ -11,6 +11,7 @@ export function ActionInvokeDialog({
   currentObject,
   bulkCount = 1,
   bulkCapWarning,
+  error,
   onReasonChange,
   onParametersChange,
   onClose,
@@ -25,6 +26,8 @@ export function ActionInvokeDialog({
   /** When > 1, dialog runs as a batch invoke. */
   bulkCount?: number;
   bulkCapWarning?: string | null;
+  /** Shown inside the dialog so a failed submit keeps the user's input. */
+  error?: string | null;
   onReasonChange: (reason: string) => void;
   onParametersChange: (parameters: Record<string, unknown>) => void;
   onClose: () => void;
@@ -68,6 +71,11 @@ export function ActionInvokeDialog({
           currentObject={currentObject}
         />
         <InputGroup placeholder="Reason" value={reason} onChange={(e) => onReasonChange(e.target.value)} />
+        {error && (
+          <Callout intent="danger" className="hl-mt-sm" role="alert">
+            {error}
+          </Callout>
+        )}
       </DialogBody>
       <DialogFooter
         actions={

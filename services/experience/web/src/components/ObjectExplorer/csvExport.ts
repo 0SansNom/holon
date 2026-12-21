@@ -1,9 +1,13 @@
 import { OBJECT_METADATA_KEYS } from "./objectExplorerUtils";
 
-/** Escape a CSV field (RFC-style quotes). */
+// Spreadsheet apps evaluate cells starting with these as formulas (CSV injection).
+const FORMULA_TRIGGER = /^[=+\-@\t\r]/;
+
+/** Escape a CSV field (RFC-style quotes); text that a spreadsheet would run as a formula is prefixed with `'`. */
 export function csvEscape(value: unknown): string {
   if (value == null) return "";
-  const s = typeof value === "string" ? value : Array.isArray(value) || typeof value === "object" ? JSON.stringify(value) : String(value);
+  let s = typeof value === "string" ? value : Array.isArray(value) || typeof value === "object" ? JSON.stringify(value) : String(value);
+  if (typeof value === "string" && FORMULA_TRIGGER.test(s)) s = `'${s}`;
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
@@ -24,8 +28,11 @@ export function rowsToCsv(
   return [header, ...lines].join("\n");
 }
 
+/** Excel only reads a CSV as UTF-8 when it starts with a byte order mark. */
+export const UTF8_BOM = "\uFEFF";
+
 export function downloadCsv(filename: string, csv: string): void {
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const blob = new Blob([UTF8_BOM, csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

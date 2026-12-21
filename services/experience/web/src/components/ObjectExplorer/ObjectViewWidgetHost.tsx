@@ -80,7 +80,6 @@ function ConfiguredWidget({ widget, ctx }: { widget: ObjectViewWidget; ctx: Obje
         <ObjectViewOverview
           object={ctx.object}
           objectType={ctx.objectType}
-          objectTypeName={ctx.objectTypeName}
           maskedFields={ctx.maskedFields}
           fkFieldTargets={ctx.fkFieldTargets}
           formatsBySourceKey={ctx.formatsBySourceKey}

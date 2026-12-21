@@ -10,6 +10,8 @@ import {
   formatSingleInvokeMessage,
   frozenLeftOffset,
   FROZEN_SELECT_WIDTH,
+  isObjectWalkTruncated,
+  OBJECT_WALK_LIMIT,
   nextFocusedRowId,
   resolveInvokeActionName,
   selectObjectTableBaseRows,
@@ -25,6 +27,19 @@ const setStatus: ActionDefinition = {
   description: "Set status",
   parameters: [{ name: "status", required: true, value_type: "string" }],
 };
+
+describe("isObjectWalkTruncated", () => {
+  it("flags the client-side walk once it reaches the cap", () => {
+    expect(isObjectWalkTruncated({ useServerPaging: false, allRowCount: OBJECT_WALK_LIMIT })).toBe(true);
+    expect(isObjectWalkTruncated({ useServerPaging: false, listId: "l1", allRowCount: OBJECT_WALK_LIMIT })).toBe(true);
+    expect(isObjectWalkTruncated({ useServerPaging: false, allRowCount: OBJECT_WALK_LIMIT - 1 })).toBe(false);
+  });
+
+  it("ignores server paging and Object Set evaluation, which do not use the walk", () => {
+    expect(isObjectWalkTruncated({ useServerPaging: true, allRowCount: OBJECT_WALK_LIMIT })).toBe(false);
+    expect(isObjectWalkTruncated({ useServerPaging: false, setName: "fraud", allRowCount: OBJECT_WALK_LIMIT })).toBe(false);
+  });
+});
 
 describe("shouldUseServerPaging", () => {
   it("is true only for unfiltered all-instances browse", () => {

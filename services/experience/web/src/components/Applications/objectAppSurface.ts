@@ -40,6 +40,22 @@ export function resolveObjectAppSurface(application: Application): {
   };
 }
 
+/**
+ * Local names of the declared actions the object app can run. The backend invokes
+ * `${objectType}.${local}` and checks that exact name against actionRefs, so actions declared
+ * on an interface (`Iface.act`) cannot run from here and are not offered.
+ */
+export function objectAppActionNames(
+  objectType: string,
+  actionRefs: Array<{ action: string }>,
+  actions: Array<Pick<ActionType, "name" | "target_object_type">>,
+): string[] {
+  const declared = new Set(actionRefs.map((a) => a.action));
+  return actions
+    .filter((a) => declared.has(a.name) && a.target_object_type === objectType && a.name.startsWith(`${objectType}.`))
+    .map((a) => a.name.slice(objectType.length + 1));
+}
+
 export function declaredRelatedLinks(objectType: string, declared: string[], relationTypes: RelationType[]): RelatedLink[] {
   const wantedLinks = new Set(declared);
   if (wantedLinks.size === 0) return [];

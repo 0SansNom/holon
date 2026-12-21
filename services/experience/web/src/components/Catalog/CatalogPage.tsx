@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Button, Callout, Spinner, Tag } from "@blueprintjs/core";
 import { useDatasetPreview, useDatasetStats, useDatasetVersions, useDatasets, useObjectTypes } from "../../api/hooks";
 import type { CatalogDataset, ObjectType } from "../../api/knowledge";
 import { EmptyState } from "../common/ListPrimitives";
 import { RegistryPage } from "../common/PageLayout";
-import { urnShortName } from "../ObjectExplorer/objectExplorerUtils";
+import { resolveCatalogSelection } from "./catalogSelection";
 
 function formatWhen(value: string): string {
   try {
@@ -217,7 +217,7 @@ export function CatalogPage() {
   const navigate = useNavigate();
   const { data: datasets } = useDatasets();
   const { data: objectTypes } = useObjectTypes();
-  const [selectedUrn, setSelectedUrn] = useState<string | null>(null);
+  const [clicked, setClicked] = useState<{ urn: string; preselect: string | undefined } | null>(null);
 
   const otsByDatasetUrn = useMemo(() => {
     const map = new Map<string, ObjectType[]>();
@@ -230,18 +230,9 @@ export function CatalogPage() {
     return map;
   }, [objectTypes]);
 
-  useEffect(() => {
-    if (preselect) {
-      const match = (datasets ?? []).find(
-        (d) => d.display_name === preselect || urnShortName(d.urn) === preselect,
-      );
-      if (match) setSelectedUrn(match.urn);
-      return;
-    }
-    if (!selectedUrn && (datasets ?? []).length > 0) {
-      setSelectedUrn(datasets[0].urn);
-    }
-  }, [preselect, datasets, selectedUrn]);
+  // A click only counts for the ?dataset= it was made under, so a new "Open in catalog" link wins.
+  const clickedUrn = clicked && clicked.preselect === preselect ? clicked.urn : null;
+  const selectedUrn = resolveCatalogSelection(datasets ?? [], preselect, clickedUrn);
 
   const selected = (datasets ?? []).find((d) => d.urn === selectedUrn) ?? null;
   const mappedForSelected = selected ? (otsByDatasetUrn.get(selected.urn) ?? []) : [];
@@ -277,7 +268,7 @@ export function CatalogPage() {
                       key={ds.urn}
                       className="hl-data-table-row"
                       data-selected={active}
-                      onClick={() => setSelectedUrn(ds.urn)}
+                      onClick={() => setClicked({ urn: ds.urn, preselect })}
                       style={{ cursor: "pointer" }}
                     >
                       <td>
