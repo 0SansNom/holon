@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import time
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import asyncpg
 
 _ROLE_PREFIX = "holon_plugin_"
-_ready: dict[str, str] = {}
+# The password is reset at most this long after another replica (one still
+# on the previous signing secret, during a rotation) set a different one.
+DSN_TTL_SECONDS = 300.0
+_ready: dict[str, tuple[str, float]] = {}
 
 
 def role_name(tenant_id: str) -> str:
@@ -31,9 +35,11 @@ def _dsn(base_url: str, role: str, password: str) -> str:
 
 async def tenant_dsn(pool: asyncpg.Pool, base_url: str, tenant_id: str) -> str:
     """The connection string of `tenant_id`'s plugin role, creating the role
-    (or resetting its password) on first use in this process."""
-    if tenant_id in _ready:
-        return _ready[tenant_id]
+    (or resetting its password) on first use in this process, again once
+    `DSN_TTL_SECONDS` have passed, and after `forget`."""
+    cached = _ready.get(tenant_id)
+    if cached is not None and time.monotonic() - cached[1] < DSN_TTL_SECONDS:
+        return cached[0]
     role, password = role_name(tenant_id), _password(tenant_id)
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"plugin-role:{role}")
@@ -52,5 +58,12 @@ async def tenant_dsn(pool: asyncpg.Pool, base_url: str, tenant_id: str) -> str:
             "INSERT INTO plugin_db_role (role_name, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             role, tenant_id,
         )
-    _ready[tenant_id] = _dsn(base_url, role, password)
-    return _ready[tenant_id]
+    dsn = _dsn(base_url, role, password)
+    _ready[tenant_id] = (dsn, time.monotonic())
+    return dsn
+
+
+def forget(tenant_id: str) -> None:
+    """The next `tenant_dsn` resets the role's password: a failed adapter
+    run may have been refused with a password another replica replaced."""
+    _ready.pop(tenant_id, None)
