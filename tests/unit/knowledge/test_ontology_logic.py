@@ -541,6 +541,24 @@ def test_definition_names_that_would_break_urns_are_refused(name):
         urns.validate_definition_name(name, kind="ObjectType")
 
 
+def test_source_dataset_urn_of_the_callers_tenant_is_accepted():
+    urn = f"hl:{T}:main:dataset:orders"
+    assert urns.validate_source_dataset_urn(urn, tenant_id=T) == urn
+
+
+@pytest.mark.parametrize(
+    ("urn", "message"),
+    [
+        ("hl:globex:main:dataset:orders", "does not belong to tenant"),
+        ("orders", "invalid source_dataset_urn"),
+        (None, "invalid source_dataset_urn"),
+    ],
+)
+def test_source_dataset_urn_outside_the_callers_tenant_is_refused(urn, message):
+    with pytest.raises(urns.InvalidDefinition, match=message):
+        urns.validate_source_dataset_urn(urn, tenant_id=T)
+
+
 # --- whole-ontology versions ---
 
 
