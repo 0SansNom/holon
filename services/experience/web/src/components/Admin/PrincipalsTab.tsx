@@ -104,6 +104,15 @@ function ManageMembersDialog({ group, onClose }: { group: IdentityPrincipal; onC
     }
   }
 
+  async function onRemove(principalUrn: string) {
+    setError(null);
+    try {
+      await remove.mutateAsync({ groupUrn: group.urn, memberUrn: principalUrn });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Request failed");
+    }
+  }
+
   return (
     <Dialog isOpen title={`Members — ${group.display_name}`} onClose={onClose}>
       <DialogBody>
@@ -120,7 +129,7 @@ function ManageMembersDialog({ group, onClose }: { group: IdentityPrincipal; onC
                 minimal
                 intent="danger"
                 loading={remove.isPending}
-                onClick={() => void remove.mutateAsync({ groupUrn: group.urn, memberUrn: m.principal_urn })}
+                onClick={() => void onRemove(m.principal_urn)}
               >
                 Remove
               </Button>
@@ -193,6 +202,13 @@ export function PrincipalsTab() {
     }
   }
 
+  // The client secret is shown once: never leave it for the next time the dialog opens.
+  function closeCreate() {
+    setCreateOpen(false);
+    setCreatedSecret(null);
+    setCreateError(null);
+  }
+
   return (
     <div>
       <OntologyTabHeader
@@ -259,7 +275,7 @@ export function PrincipalsTab() {
         <ManageMembersDialog group={managingMembers} onClose={() => setManagingMembers(null)} />
       )}
 
-      <Dialog isOpen={createOpen} title="Create principal" onClose={() => setCreateOpen(false)}>
+      <Dialog isOpen={createOpen} title="Create principal" onClose={closeCreate}>
         <DialogBody>
           <FormGroup label="Type">
             <HTMLSelect

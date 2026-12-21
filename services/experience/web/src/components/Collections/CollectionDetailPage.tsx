@@ -4,6 +4,8 @@ import { Button, ButtonGroup, Checkbox, Dialog, DialogBody, DialogFooter } from 
 import { useCollection, useDeleteCollection, useObjectTypes, useApplications, useToggleCollectionMember } from "../../api/hooks";
 import { CardGrid, EmptyState } from "../common/ListPrimitives";
 import { DetailPage } from "../common/PageLayout";
+import { RegistryDialog } from "../common/RegistryDialog";
+import { getErrorMessage } from "../../api/client";
 import { showSuccess } from "../../lib/toast";
 
 function AddResourcesDialog({
@@ -53,6 +55,8 @@ export function CollectionDetailPage() {
   const deleteCollection = useDeleteCollection();
   const toggleMember = useToggleCollectionMember();
   const [adding, setAdding] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   if (!collection) return <p className="hl-text-muted">No collection with id {id}.</p>;
 
@@ -79,14 +83,9 @@ export function CollectionDetailPage() {
             icon="trash"
             intent="danger"
             minimal
-            loading={deleteCollection.isPending}
             onClick={() => {
-              deleteCollection.mutate(collectionId, {
-                onSuccess: () => {
-                  showSuccess(`Collection "${collection.name}" deleted`);
-                  void navigate({ to: "/collections" });
-                },
-              });
+              setDeleteError(null);
+              setConfirmingDelete(true);
             }}
           >
             Delete collection
@@ -117,6 +116,28 @@ export function CollectionDetailPage() {
           </EmptyState>
         )}
       </CardGrid>
+
+      <RegistryDialog
+        isOpen={confirmingDelete}
+        title="Delete collection"
+        intent="danger"
+        submitLabel="Delete"
+        isPending={deleteCollection.isPending}
+        error={deleteError}
+        onClose={() => setConfirmingDelete(false)}
+        onSubmit={() =>
+          deleteCollection.mutate(collectionId, {
+            onSuccess: () => {
+              setConfirmingDelete(false);
+              showSuccess(`Collection "${collection.name}" deleted`);
+              void navigate({ to: "/collections" });
+            },
+            onError: (err) => setDeleteError(getErrorMessage(err)),
+          })
+        }
+      >
+        <p>Delete the collection “{collection.name}”?</p>
+      </RegistryDialog>
 
       {adding && (
         <AddResourcesDialog

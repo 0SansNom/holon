@@ -29,7 +29,8 @@ import { FormattedValue } from "../common/PropertyFormat";
 import { useAuthStore } from "../../store/auth";
 import { prefillActionParameters } from "../ObjectExplorer/actionParameterPrefill";
 import { hasTypeClass } from "../Ontology/typeClassUtils";
-import { declaredRelatedLinks, EMPTY_OBJECT_APP_LINKS, resolveObjectAppSurface } from "./objectAppSurface";
+import { declaredRelatedLinks, EMPTY_OBJECT_APP_LINKS, objectAppActionNames, resolveObjectAppSurface } from "./objectAppSurface";
+import { submitActionDialog } from "../ObjectExplorer/actionDialogSubmit";
 
 const METADATA_KEYS = OBJECT_METADATA_KEYS;
 
@@ -43,6 +44,7 @@ export function ObjectAppView({ application }: { application: Application }) {
   const [reason, setReason] = useState("");
   const [actionParameters, setActionParameters] = useState<Record<string, unknown>>({});
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const principalUrn = useAuthStore((s) => s.session?.principal.urn);
 
   const { data: objectType } = useObjectType(surfaceObjectType ?? "");
@@ -68,23 +70,16 @@ export function ObjectAppView({ application }: { application: Application }) {
 
   const surface = useMemo<{ objectType: string; actions: string[]; links: RelatedLink[] } | null>(() => {
     if (!surfaceObjectType) return null;
-    const declaredFullNames = new Set(application.definition.actionRefs.map((a) => a.action));
-    const implementedInterfaces = objectType?.implements ?? [];
-    const actions = (allActions as ActionDefinition[])
-      .filter(
-        (a) =>
-          declaredFullNames.has(a.name) &&
-          (a.target_object_type === surfaceObjectType ||
-            (a.target_interface && implementedInterfaces.includes(a.target_interface))) &&
-          !hasTypeClass(a.type_classes, "explorer", "hide-action"),
-      )
-      .map((a) => a.name.split(".").slice(1).join("."));
+    const visibleActions = (allActions as ActionDefinition[]).filter(
+      (a) => !hasTypeClass(a.type_classes, "explorer", "hide-action"),
+    );
+    const actions = objectAppActionNames(surfaceObjectType, application.definition.actionRefs, visibleActions);
     return {
       objectType: surfaceObjectType,
       actions,
       links: declaredRelatedLinks(surfaceObjectType, surfaceLinks, relationTypes),
     };
-  }, [surfaceObjectType, application.definition.actionRefs, allActions, objectType, surfaceLinks, relationTypes]);
+  }, [surfaceObjectType, application.definition.actionRefs, allActions, surfaceLinks, relationTypes]);
   const {
     data: rows,
     hasNextPage,
@@ -114,28 +109,32 @@ export function ObjectAppView({ application }: { application: Application }) {
 
   async function submitAction() {
     if (!activeAction || selectedId === undefined) return;
-    try {
-      const response = await invokeAction.mutateAsync({
-        id: selectedId,
-        actionName: activeAction,
-        reason,
-        parameters: actionParameters,
-      });
-      const status = (response as { status?: string }).status;
-      setResult({
-        ok: true,
-        message:
-          status === "pending_approval"
-            ? "Submitted for approval (high-risk Action)."
-            : "Applied.",
-      });
-    } catch (err) {
-      setResult({ ok: false, message: err instanceof Error ? err.message : "Action failed" });
-    } finally {
-      setActiveAction(null);
-      setReason("");
-      setActionParameters({});
-    }
+    await submitActionDialog(
+      async () => {
+        const response = await invokeAction.mutateAsync({
+          id: selectedId,
+          actionName: activeAction,
+          reason,
+          parameters: actionParameters,
+        });
+        const status = (response as { status?: string }).status;
+        setResult({
+          ok: true,
+          message:
+            status === "pending_approval"
+              ? "Submitted for approval (high-risk Action)."
+              : "Applied.",
+        });
+      },
+      { close: closeActionDialog, showError: setActionError },
+    );
+  }
+
+  function closeActionDialog() {
+    setActiveAction(null);
+    setReason("");
+    setActionParameters({});
+    setActionError(null);
   }
 
   if (application.status !== "promoted") {
@@ -238,12 +237,11 @@ export function ObjectAppView({ application }: { application: Application }) {
               fkFieldTargets={fkFieldTargets}
               result={result}
               onStartAction={(localName) => {
-                const action =
-                  allActions.find((a) => a.name === `${surface.objectType}.${localName}`) ??
-                  allActions.find((a) => a.name.endsWith(`.${localName}`));
+                const action = allActions.find((a) => a.name === `${surface.objectType}.${localName}`);
                 const currentObject =
                   (rows ?? []).find((r) => String(r.id) === String(selectedId)) ?? null;
                 setActiveAction(localName);
+                setActionError(null);
                 setActionParameters(
                   prefillActionParameters(action?.parameters, {
                     principalUrn,
@@ -257,7 +255,7 @@ export function ObjectAppView({ application }: { application: Application }) {
         )}
       </div>
 
-      <Dialog isOpen={activeAction !== null} onClose={() => setActiveAction(null)} title={activeAction ?? ""}>
+      <Dialog isOpen={activeAction !== null} onClose={closeActionDialog} title={activeAction ?? ""}>
         <DialogBody>
           <ActionParameterFields
             parameters={allActions.find((a) => a.name === `${surface?.objectType}.${activeAction}`)?.parameters ?? []}
@@ -272,6 +270,11 @@ export function ObjectAppView({ application }: { application: Application }) {
             }
           />
           <InputGroup placeholder="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />
+          {actionError && (
+            <Callout intent="danger" className="hl-mt-sm" role="alert">
+              {actionError}
+            </Callout>
+          )}
         </DialogBody>
         <DialogFooter
           actions={

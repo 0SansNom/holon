@@ -7,6 +7,7 @@ import {
   applyBulkPropertyPatch,
   automapStructFieldsFromKeys,
   collectStructSampleKeys,
+  propertyWantsStructSample,
   type EditableProperty,
   type EditableStructField,
   emptyProperty,
@@ -230,11 +231,7 @@ export function ObjectTypePropertyEditor({
   const [bulkFormatKind, setBulkFormatKind] = useState<EditableProperty["formatKind"] | "keep">("keep");
 
   const structSampleKeys = useMemo(() => {
-    if (!selected) return [];
-    const wantsStruct =
-      selected.typeKind === "struct" ||
-      (selected.typeKind === "array" && selected.arrayElementKind === "struct");
-    if (!wantsStruct) return [];
+    if (!selected || !propertyWantsStructSample(selected)) return [];
     const samples = sampleRows
       .map((row) => row[selected.name] ?? (selected.column ? row[selected.column] : undefined))
       .filter((v) => v != null);

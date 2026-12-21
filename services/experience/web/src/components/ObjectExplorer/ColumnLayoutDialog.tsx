@@ -7,6 +7,7 @@ import { RegistryDialog } from "../common/RegistryDialog";
 import {
   normalizeColumnLayout,
   resolveVisibleColumnOrder,
+  toggleHidden,
   type ObjectTableColumnLayout,
 } from "./columnLayout";
 
@@ -140,14 +141,7 @@ export function ColumnLayoutDialog({
                     id={id}
                     hidden={hiddenSet.has(id)}
                     frozen={frozenIds.has(id)}
-                    onToggleHidden={(hide) =>
-                      setDraft((prev) => {
-                        const next = new Set(prev.hidden);
-                        if (hide) next.add(id);
-                        else next.delete(id);
-                        return { ...prev, hidden: [...next] };
-                      })
-                    }
+                    onToggleHidden={(hide) => setDraft((prev) => toggleHidden(prev, id, hide))}
                   />
                 ))}
               </div>
