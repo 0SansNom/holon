@@ -237,7 +237,7 @@ def test_run_pipeline_propagates_tenant_and_workspace(monkeypatch) -> None:
         patch.object(ingest_pipeline.pipeline, "get_pipeline", new_callable=AsyncMock, return_value=definition),
         patch.object(ingest_pipeline.pipeline, "record_run", new_callable=AsyncMock, return_value={"status": "succeeded"}),
         patch.object(ingest_pipeline, "_latest_dataset_version_urn", new_callable=AsyncMock, return_value="dv1") as latest_dv,
-        patch.object(ingest_pipeline.iceberg_reader, "iter_table_batches", side_effect=lambda *a, **k: iter([[{"id": 1}]])),
+        patch.object(ingest_pipeline.iceberg_reader, "iter_table_batches", side_effect=lambda *a, **k: (batch for batch in [[{"id": 1}]])),
         patch.object(ingest_pipeline.iceberg_writer, "SnapshotWriter", return_value=MagicMock()),
         patch.object(ingest_pipeline, "_function_invocation_token", return_value="tok") as fn_tok,
         patch.object(ingest_pipeline, "_finalize_sync", new_callable=AsyncMock, return_value=sync_res) as finalize,
