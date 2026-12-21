@@ -29,8 +29,6 @@ export function buildActionTypeBranchDefinition(at: ActionType): Record<string, 
   };
 }
 
-export const actionTypeBranchDefinition = buildActionTypeBranchDefinition;
-
 export interface ActionTypeFormState {
   targetKind: "object_type" | "interface";
   targetObjectType: string;

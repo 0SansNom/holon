@@ -13,7 +13,7 @@ import { ActionTypeFormFields } from "./ActionTypeFormFields";
 import {
   DEFAULT_ACTION_TYPE_FORM,
   actionTypeFormFromRecord,
-  actionTypeBranchDefinition,
+  buildActionTypeBranchDefinition,
   isActionTypeCreateValid,
   parseActionTypeJsonFields,
   type ActionTypeFormState,
@@ -214,7 +214,7 @@ export function ActionTypesTab() {
         <BranchesDialog
           kind="action_type"
           resourceName={branching.name}
-          currentDefinition={actionTypeBranchDefinition(branching)}
+          currentDefinition={buildActionTypeBranchDefinition(branching)}
           onClose={() => setBranching(null)}
         />
       )}
