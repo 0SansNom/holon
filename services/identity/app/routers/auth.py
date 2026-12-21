@@ -24,7 +24,7 @@ from ..deps import (
     _require_active_principal_row,
     current_principal,
 )
-from ..governance import _resolve_workspace_governance
+from ..governance import _authorize_tenant_audit
 from ..seed import verify_and_migrate_secret
 
 
@@ -223,12 +223,12 @@ async def list_identity_audit_events(
     traceId: str | None = None,
     pageSize: int | None = None,
     pageToken: str | None = None,
-    workspace_id: str | None = None,
 ) -> dict:
     """Queryable Identity durable audit trail (login, grants, OIDC sync).
 
     Distinct from Knowledge ``/api/holon/audit-events`` — each service owns
-    its Postgres ``audit_event`` table. Requires workspace ``approve``.
+    its Postgres ``audit_event`` table. Tenant-wide, so it requires tenant
+    ``approve`` (or ``approve`` on the tenant's only workspace).
     """
     import base64
     import json as json_mod
@@ -236,9 +236,8 @@ async def list_identity_audit_events(
     from holon_common.audit import CATEGORIES
     from holon_common.audit_store import list_events
 
-    tid, _wid = await _resolve_workspace_governance(
-        principal, tenant_id=principal.tenant_id, workspace_id=workspace_id
-    )
+    tid = principal.tenant_id
+    await _authorize_tenant_audit(principal, tid)
     if category is not None and category not in CATEGORIES:
         raise HolonError.invalid_argument("InvalidAuditCategory", f"unknown category: {category}", category=category)
     page_size = 50 if pageSize is None else pageSize

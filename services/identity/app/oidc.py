@@ -11,6 +11,26 @@ from urllib.parse import urlencode
 
 import asyncpg
 
+# Binds the login flow to the browser that started it (RFC 6749 §10.12):
+# a callback URL carrying someone else's state is refused.
+STATE_COOKIE = "holon_oidc_state"
+STATE_COOKIE_TTL_SECONDS = 600
+
+
+def set_state_cookie(response: Any, state: str) -> None:
+    # Lax, not Strict: the callback is a top-level navigation coming from the IdP's site.
+    response.set_cookie(
+        key=STATE_COOKIE, value=state, max_age=STATE_COOKIE_TTL_SECONDS,
+        httponly=True, secure=True, samesite="lax", path="/",
+    )
+
+
+def clear_state_cookie(response: Any) -> None:
+    response.delete_cookie(key=STATE_COOKIE, path="/", httponly=True, secure=True, samesite="lax")
+
+
+def state_cookie_matches(cookie_value: str | None, state: str) -> bool:
+    return bool(cookie_value) and bool(state) and secrets.compare_digest(cookie_value, state)
 
 
 def oidc_enabled() -> bool:

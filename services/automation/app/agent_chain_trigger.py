@@ -117,6 +117,18 @@ async def _spawn_next_session(
     )
 
 
+def _chain_depths(payload: dict) -> Optional[tuple[int, int]]:
+    """(depth, max_chain_depth) from a completion event, or None when malformed."""
+    depth = payload.get("causation_depth", 0)
+    max_chain_depth = payload.get("max_chain_depth", 10)
+    for value in (depth, max_chain_depth):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+    if depth < 0:
+        return None
+    return depth, min(max(1, max_chain_depth), 10)
+
+
 async def consume_events(
     consumer: EventConsumer,
     *,
@@ -144,8 +156,16 @@ async def consume_events(
                         await consumer.commit()
                         last_transient_exc = None
                         break
-                    depth = event.payload.get("causation_depth", 0)
-                    max_chain_depth = event.payload.get("max_chain_depth", 10)
+                    depths = _chain_depths(event.payload)
+                    if depths is None:
+                        logger.warning(
+                            "agent chain event %s has an invalid causation_depth/max_chain_depth; not chaining",
+                            event.event_id,
+                        )
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    depth, max_chain_depth = depths
                     next_depth = depth + 1
                     if next_depth > max_chain_depth:
                         logger.info(
