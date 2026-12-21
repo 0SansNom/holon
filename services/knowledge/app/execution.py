@@ -20,7 +20,7 @@ import functools
 import hashlib
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import asyncpg
 import duckdb
@@ -90,8 +90,15 @@ def _json_default(o: object) -> str:
     return isoformat() if callable(isoformat) else str(o)
 
 
-async def build_overlay(pool: asyncpg.Pool, principal, definition: dict) -> dict:
-    """Knowledge's state for one ObjectType, as `principal` may see it."""
+async def build_overlay(
+    pool: asyncpg.Pool, principal, definition: dict, *, properties: Optional[Iterable[str]] = None
+) -> dict:
+    """Knowledge's state for one ObjectType, as `principal` may see it.
+
+    `properties` limits the edits to those properties, for an operation
+    that reads no other column: other edits cannot change its result, and
+    would only grow the plan and invalidate its cache. None loads them all.
+    """
     from . import core
 
     tenant_id = principal.tenant_id
@@ -117,11 +124,15 @@ async def build_overlay(pool: asyncpg.Pool, principal, definition: dict) -> dict
 
     exclude = tombstoned | blocked
     edits: dict[str, dict] = {}
-    for row in await pool.fetch(
+    edit_query = (
         "SELECT instance_id, property_name, property_value FROM object_instance_edit "
-        "WHERE tenant_id = $1 AND object_type = $2",
-        tenant_id, name,
-    ):
+        "WHERE tenant_id = $1 AND object_type = $2"
+    )
+    edit_args: list = [tenant_id, name]
+    if properties is not None:
+        edit_query += " AND property_name = ANY($3::text[])"
+        edit_args.append(sorted({p for p in properties if p}))
+    for row in await pool.fetch(edit_query, *edit_args):
         if row["instance_id"] in exclude:
             continue
         value = row["property_value"]
@@ -344,11 +355,16 @@ def _dataset_name(dataset_urn: str) -> str:
 
 async def _latest_version(
     pool: asyncpg.Pool, dataset_urn: str, what: str, *, tenant_id: str | None = None
-) -> str:
-    version = await catalog.latest_dataset_version_urn(pool, dataset_urn, tenant_id=tenant_id)
+) -> tuple[str, Optional[int]]:
+    """The latest catalogued version and its snapshot: a plan reads that
+    snapshot, not whatever the table holds now, so its hash and replay agree."""
+    version_urn = await catalog.latest_dataset_version_urn(pool, dataset_urn, tenant_id=tenant_id)
+    if version_urn is None:
+        raise ValueError(f"{what} has never been synced — nothing to execute against")
+    version = await catalog.get_dataset_version_by_urn(pool, version_urn)
     if version is None:
         raise ValueError(f"{what} has never been synced — nothing to execute against")
-    return version
+    return version_urn, version["snapshot_id"]
 
 
 _FRESHNESS_KEYS = ("materializedAt", "sourceLagSeconds", "degraded")
@@ -415,12 +431,13 @@ async def get_or_execute(
     if object_type_row is None:
         raise ValueError(f"unknown ObjectType: {object_type_name}")
     dataset_name = _dataset_name(object_type_row["source_dataset_urn"])
-    dataset_version_urn = await _latest_version(
+    dataset_version_urn, snapshot_id = await _latest_version(
         pool, object_type_row["source_dataset_urn"], object_type_name, tenant_id=tenant_id
     )
 
     target_dataset_name = target_dataset_version_urn = target_id_column = None
     bridge_dataset_name = bridge_dataset_version_urn = None
+    target_snapshot_id = bridge_snapshot_id = None
     aggregate_source_column = None
     source_column = None
 
@@ -460,7 +477,7 @@ async def get_or_execute(
         if target_object_type_row is None:
             raise ValueError(f"unknown ObjectType: {target_object_type_name}")
         target_dataset_name = _dataset_name(target_object_type_row["source_dataset_urn"])
-        target_dataset_version_urn = await _latest_version(
+        target_dataset_version_urn, target_snapshot_id = await _latest_version(
             pool, target_object_type_row["source_dataset_urn"], target_object_type_name, tenant_id=tenant_id
         )
         target_id_column = ontology.primary_key_column(target_object_type_row)
@@ -489,7 +506,7 @@ async def get_or_execute(
                     "bridge_target_column, and source_id_column"
                 )
             bridge_dataset_name = _dataset_name(bridge_dataset_urn)
-            bridge_dataset_version_urn = await _latest_version(
+            bridge_dataset_version_urn, bridge_snapshot_id = await _latest_version(
                 pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}", tenant_id=tenant_id
             )
             source_column = source_id_column
@@ -558,6 +575,7 @@ async def get_or_execute(
                 dataset_name, source_column, list(property_mapping.values()),
                 target_dataset_name, target_id_column, list(target_property_mapping.values()),
                 iceberg_config,
+                source_snapshot_id=snapshot_id, target_snapshot_id=target_snapshot_id,
                 source_overlay=source_overlay, target_overlay=overlays["target"],
             )
         else:
@@ -567,13 +585,15 @@ async def get_or_execute(
                 bridge_dataset_name, bridge_source_column, bridge_target_column,
                 target_dataset_name, target_id_column, list(target_property_mapping.values()),
                 iceberg_config,
+                source_snapshot_id=snapshot_id, bridge_snapshot_id=bridge_snapshot_id,
+                target_snapshot_id=target_snapshot_id,
                 source_overlay=source_overlay, bridge_overlay=overlays.get("bridge"),
                 bridge_links=overlays.get("links"), target_overlay=overlays["target"],
             )
     else:
         raw_result = await asyncio.to_thread(
             _execute_duckdb_operation, dataset_name, source_column, filter_value, operation, iceberg_config,
-            aggregate_source_column=aggregate_source_column, aggregate_function=aggregate_function,
+            snapshot_id=snapshot_id, aggregate_source_column=aggregate_source_column, aggregate_function=aggregate_function,
             overlay=source_overlay,
         )
 

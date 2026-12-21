@@ -12,6 +12,7 @@ import asyncpg
 MAX_GRAPH_DEPTH = 8
 DEFAULT_GRAPH_DEPTH = 4
 MAX_GRAPH_NODES = 80
+GRAPH_VERSION_HISTORY = 8
 
 async def record_edge(
     conn: asyncpg.Connection,
@@ -260,6 +261,15 @@ def assemble_graph(
     }
 
 
+def _latest_by_dataset(versions) -> dict[str, str]:
+    latest: dict[str, dict] = {}
+    for version in versions:
+        current = latest.get(version["dataset_urn"])
+        if current is None or version["created_at"] >= current["created_at"]:
+            latest[version["dataset_urn"]] = version
+    return {dataset_urn: version["urn"] for dataset_urn, version in latest.items()}
+
+
 def _merged_edge(group: list[dict]) -> dict:
     head = group[0]
     mappings = [
@@ -313,7 +323,7 @@ def _node_payload(
         if edge["relation"] == "derived_from" and target_dataset == node_id:
             stale = stale or any(edge_stale(raw) for raw in raws)
     history = []
-    for item in (versions_by_dataset.get(node_id) or [])[:8]:
+    for item in (versions_by_dataset.get(node_id) or [])[:GRAPH_VERSION_HISTORY]:
         history.append({
             "urn": item["urn"],
             "created_at": _iso(item["created_at"]),
@@ -356,42 +366,77 @@ def _edge_target_dataset(edge: dict, versions_by_urn: dict) -> Optional[str]:
 
 
 async def graph(pool: asyncpg.Pool, tenant_id: str, urn: str, *, depth: int = DEFAULT_GRAPH_DEPTH, direction: str = "both") -> dict:
-    """Walk the tenant lineage and collapse it to the current dataset graph."""
-    edge_rows = await pool.fetch(
+    """Walk the tenant lineage and collapse it to the current dataset graph.
+
+    The walk only ever leaves a dataset through its representative version
+    (its latest, or the opened one), so only edges touching those versions
+    are loaded, with the newest versions of each dataset for the sidebar.
+    Older syncs' edges stay in the table without being read.
+    """
+    version_rows = [dict(row) for row in await pool.fetch(
+        """
+        SELECT urn, dataset_urn, row_count, created_at, producer FROM (
+            SELECT urn, dataset_urn, row_count, created_at, producer,
+                   row_number() OVER (PARTITION BY dataset_urn ORDER BY created_at DESC) AS rank
+            FROM dataset_version
+            WHERE tenant_id = $1
+        ) ranked
+        WHERE rank <= $2
+        UNION ALL
+        SELECT urn, dataset_urn, row_count, created_at, producer
+        FROM dataset_version
+        WHERE tenant_id = $1 AND urn = $3
+        """,
+        tenant_id,
+        GRAPH_VERSION_HISTORY,
+        urn,
+    )]
+    versions_by_urn = {row["urn"]: row for row in version_rows}
+    latest_by_dataset = _latest_by_dataset(versions_by_urn.values())
+    representatives = sorted(set(latest_by_dataset.values()) | ({urn} if urn in versions_by_urn else set()))
+    edge_rows = [dict(row) for row in await pool.fetch(
         """
         SELECT source_urn, target_urn, relation, source_column, target_property, created_at
         FROM lineage_edge
-        WHERE tenant_id = $1
+        WHERE tenant_id = $1 AND (source_urn = ANY($2::text[]) OR target_urn = ANY($2::text[]))
         ORDER BY created_at
         """,
         tenant_id,
-    )
-    version_rows = await pool.fetch(
-        """
-        SELECT urn, dataset_urn, row_count, created_at, producer
-        FROM dataset_version
-        WHERE tenant_id = $1
-        """,
-        tenant_id,
-    )
+        representatives,
+    )]
+    endpoints = {edge[side] for edge in edge_rows for side in ("source_urn", "target_urn")}
+    missing = sorted(endpoints - set(versions_by_urn))
+    if missing:
+        for row in await pool.fetch(
+            """
+            SELECT urn, dataset_urn, row_count, created_at, producer
+            FROM dataset_version
+            WHERE tenant_id = $1 AND urn = ANY($2::text[])
+            """,
+            tenant_id,
+            missing,
+        ):
+            versions_by_urn[row["urn"]] = dict(row)
+    named = sorted(endpoints | {urn} | {version["dataset_urn"] for version in versions_by_urn.values()})
     dataset_rows = await pool.fetch(
-        "SELECT urn, display_name FROM dataset WHERE tenant_id = $1",
+        "SELECT urn, display_name FROM dataset WHERE tenant_id = $1 AND urn = ANY($2::text[])",
         tenant_id,
+        named,
     )
     type_rows = await pool.fetch(
-        "SELECT urn, name FROM object_type WHERE tenant_id = $1",
+        "SELECT urn, name FROM object_type WHERE tenant_id = $1 AND urn = ANY($2::text[])",
         tenant_id,
+        named,
     )
     assembled = assemble_graph(
         root=urn,
         depth=depth,
         direction=direction,
-        edges=[dict(row) for row in edge_rows],
-        versions=[dict(row) for row in version_rows],
+        edges=edge_rows,
+        versions=list(versions_by_urn.values()),
         datasets=[dict(row) for row in dataset_rows],
         object_types=[dict(row) for row in type_rows],
     )
-    versions_by_urn = {row["urn"]: dict(row) for row in version_rows}
     public_edges = []
     for edge in assembled["edges"]:
         raws = edge.get("_raw_edges") or []
@@ -401,15 +446,7 @@ async def graph(pool: asyncpg.Pool, tenant_id: str, urn: str, *, depth: int = DE
                 source_version = versions_by_urn.get(raw["source_urn"])
                 if source_version is None:
                     continue
-                dataset_urn = source_version["dataset_urn"]
-                latest_urn = None
-                latest_at = None
-                for candidate in version_rows:
-                    if candidate["dataset_urn"] != dataset_urn:
-                        continue
-                    if latest_at is None or candidate["created_at"] >= latest_at:
-                        latest_at = candidate["created_at"]
-                        latest_urn = candidate["urn"]
+                latest_urn = latest_by_dataset.get(source_version["dataset_urn"])
                 if latest_urn is not None and raw["source_urn"] != latest_urn:
                     stale = True
         source = edge["source_urn"]

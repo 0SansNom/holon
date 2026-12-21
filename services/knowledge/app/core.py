@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Optional
 
-from fastapi import Depends, Header, Query
+from fastapi import Depends, Header, Query, Request
 
 from holon_common import HolonError, Principal, active_jwt, build_urn, make_principal_dependency, require_urn_tenant_match
 from holon_common.iceberg_env import iceberg_catalog_config_from_env
@@ -82,12 +82,15 @@ async def current_principal(principal: Principal = Depends(_authenticated_princi
 
 
 async def current_workspace(
+    request: Request,
     workspace_id: Optional[str] = Query(None, alias="workspaceId"),
     x_holon_workspace_id: Optional[str] = Header(None, alias="X-Holon-Workspace-Id"),
 ) -> str:
-    """Resolve the target workspace ID from query params, header, or default.
+    """Resolve the target workspace ID from query params, header, the
+    `/api/ontologies/{ontology}` path segment, or default.
     Also the workspace the request's ontology writes attach new definitions to."""
-    resolved = workspace_id or x_holon_workspace_id or WORKSPACE_ID
+    path_ontology = getattr(request.state, "api_ontology", None)
+    resolved = workspace_id or x_holon_workspace_id or path_ontology or WORKSPACE_ID
     ontology.set_ontology_workspace(resolved)
     return resolved
 
