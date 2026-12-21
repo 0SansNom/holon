@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import uuid
@@ -34,14 +35,22 @@ _RESUME_TABLES = {
 }
 
 
-async def _adopt_committed_resume(pool: asyncpg.Pool, *, tenant_id: str, dataset_name: str, kind_name: str) -> None:
+async def _adopt_committed_resume(
+    pool: asyncpg.Pool, *, tenant_id: str, dataset_name: str, kind_name: str, generation: Optional[str]
+) -> None:
     """If the last snapshot's cursor never reached the database, store it before reading again."""
     spec = _RESUME_TABLES.get(kind_name)
-    if spec is None:
+    if spec is None or generation is None:
         return
     table, column, boundary_column = spec
     cursor, boundary = await asyncio.to_thread(
-        iceberg_writer.read_snapshot_resume, dataset_name, tenant_id=tenant_id, **ICEBERG_CONFIG
+        functools.partial(
+            iceberg_writer.read_snapshot_resume,
+            dataset_name,
+            tenant_id=tenant_id,
+            generation=generation,
+            **ICEBERG_CONFIG,
+        )
     )
     if not cursor:
         return
@@ -240,6 +249,31 @@ async def _record_sync_failure(
         extra={"connector_urn": connector_urn, "error_name": error_name, "timed_out": timed_out},
     )
 
+_DATASET_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
+_DATASET_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
+
+
+@contextlib.asynccontextmanager
+async def _dataset_sync_lock(tenant_id: str, dataset_name: str):
+    """One sync per (tenant, dataset) across replicas: two appends from the same cursor duplicate rows."""
+    key = f"connectivity-sync/{tenant_id}/{dataset_name}"
+    async with deps.pool.acquire() as conn:
+        if not await conn.fetchval(_DATASET_LOCK_SQL, key):
+            raise HolonError.conflict(
+                "SyncInProgress",
+                f"a sync of {dataset_name!r} is already running — try again when it finishes",
+                dataset_name=dataset_name,
+            )
+        try:
+            yield
+        finally:
+            try:
+                await conn.fetchval(_DATASET_UNLOCK_SQL, key)
+            except Exception:
+                # The lock is session-level: it goes away with the connection.
+                logger.warning("could not release the sync lock of %r", dataset_name, exc_info=True)
+
+
 async def _run_sync_for_dataset(
     dataset_name: str,
     *,
@@ -249,6 +283,20 @@ async def _run_sync_for_dataset(
     fetch_timeout: Optional[float] = None,
 ) -> SyncResult:
     """Execute sync pipeline: fetch data from source, write Iceberg snapshot, and finalize."""
+    async with _dataset_sync_lock(tenant_id, dataset_name):
+        return await _sync_dataset(
+            dataset_name, actor=actor, tenant_id=tenant_id, workspace_id=workspace_id, fetch_timeout=fetch_timeout
+        )
+
+
+async def _sync_dataset(
+    dataset_name: str,
+    *,
+    actor: EventActor,
+    tenant_id: str,
+    workspace_id: str,
+    fetch_timeout: Optional[float],
+) -> SyncResult:
     write_mode: Literal["overwrite", "append"] = "overwrite"
     kind_name: Optional[str] = None
     plugin = await plugin_registry.load_active_plugin_for_dataset(deps.pool, dataset_name, tenant_id)
@@ -284,6 +332,7 @@ async def _run_sync_for_dataset(
             write_mode = "append"
 
     started_at = datetime.now(timezone.utc)
+    generation: Optional[str] = None
     try:
         commit_cursor = None
         writer = iceberg_writer.SnapshotWriter(dataset_name, mode=write_mode, tenant_id=tenant_id, **ICEBERG_CONFIG)
@@ -291,9 +340,16 @@ async def _run_sync_for_dataset(
         try:
             # The deadline covers fetching and staging; nothing is visible until the commit below.
             async with fetch_deadline:
-                if kind_name is not None and write_mode == "append":
+                if kind_name in _RESUME_TABLES and write_mode == "append":
+                    generation = await source_registry_base.cursor_generation(
+                        deps.pool, table=_RESUME_TABLES[kind_name][0], tenant_id=tenant_id, name=dataset_name
+                    )
                     await _adopt_committed_resume(
-                        deps.pool, tenant_id=tenant_id, dataset_name=dataset_name, kind_name=kind_name
+                        deps.pool,
+                        tenant_id=tenant_id,
+                        dataset_name=dataset_name,
+                        kind_name=kind_name,
+                        generation=generation,
                     )
                 source_rows, commit_cursor = await read()
                 async for batch in _row_batches(source_rows, INGEST_BATCH_ROWS):
@@ -319,7 +375,7 @@ async def _run_sync_for_dataset(
 
         def _commit():
             if stamped is not None:
-                writer.note_resume(stamped[0], stamped[1])
+                writer.note_resume(stamped[0], stamped[1], generation)
             return writer.commit()
 
         result = await asyncio.to_thread(_commit)

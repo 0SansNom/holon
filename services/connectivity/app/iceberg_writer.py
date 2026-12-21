@@ -14,13 +14,19 @@ import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import CommitFailedException, NamespaceAlreadyExistsError, NoSuchTableError
 
-from holon_common.iceberg_ident import NAMESPACE, iceberg_legacy_identifier, iceberg_table_identifier
+from holon_common.iceberg_ident import (
+    NAMESPACE,
+    iceberg_legacy_identifier,
+    iceberg_table_identifier,
+    legacy_iceberg_enabled_for,
+)
 
 _OVERWRITE_RETRIES = 4
 _OVERWRITE_RETRY_DELAY_SECONDS = 1.5
 _SYNC_ID_PROPERTY = "holon.sync-id"
 _CURSOR_PROPERTY = "holon.cursor"
 _CURSOR_BOUNDARY_PROPERTY = "holon.cursor-boundary"
+_CURSOR_GENERATION_PROPERTY = "holon.cursor-generation"
 
 
 @dataclass
@@ -191,7 +197,7 @@ class SnapshotWriter:
         self._wrote_first = False
         self.rows_written = 0
 
-    def note_resume(self, cursor: str, boundary: str = "") -> None:
+    def note_resume(self, cursor: str, boundary: str = "", generation: Optional[str] = None) -> None:
         """Record the cursor on the snapshot that this commit will publish.
 
         The database copy is written after the commit. If that write is lost,
@@ -208,6 +214,8 @@ class SnapshotWriter:
             summary[_CURSOR_PROPERTY] = cursor
             if boundary:
                 summary[_CURSOR_BOUNDARY_PROPERTY] = boundary
+            if generation:
+                summary[_CURSOR_GENERATION_PROPERTY] = generation
             return
 
     def add(self, rows: list[dict]) -> None:
@@ -293,8 +301,9 @@ def read_snapshot_resume(
     access_key: str,
     secret_key: str,
     region: str,
+    generation: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Cursor stamped on the current snapshot, if the table exists."""
+    """Cursor stamped on the current snapshot, if the table exists and the stamp is of `generation`."""
     catalog = _load_catalog(catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
     try:
         table = catalog.load_table(iceberg_table_identifier(tenant_id, table_name))
@@ -304,6 +313,8 @@ def read_snapshot_resume(
     if snapshot is None or snapshot.summary is None:
         return None, None
     summary = snapshot.summary
+    if summary.get(_CURSOR_GENERATION_PROPERTY) != generation:
+        return None, None
     return summary.get(_CURSOR_PROPERTY), summary.get(_CURSOR_BOUNDARY_PROPERTY)
 
 
@@ -312,10 +323,13 @@ def _without_null_fields(schema: pa.Schema) -> pa.Schema:
 
 
 def _ensure_prefixed_identifier(catalog, tenant_id: str, table_name: str) -> tuple[str, str]:
-    """Rename `raw.<table>` → `raw.<tenant>__<table>` when the legacy
-    unprefixed table is the only one present (in-place upgrade).
+    """Return `raw.<tenant>__<table>`, only renaming a legacy unprefixed
+    `raw.<table>` when `tenant_id` matches the explicitly configured
+    `HOLON_ICEBERG_LEGACY_TENANT` owner.
     """
     new_id = iceberg_table_identifier(tenant_id, table_name)
+    if not legacy_iceberg_enabled_for(tenant_id):
+        return new_id
     try:
         catalog.load_table(new_id)
         return new_id

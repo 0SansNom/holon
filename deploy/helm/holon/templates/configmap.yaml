@@ -49,7 +49,7 @@ data:
   HOLON_OIDC_TENANT_GROUP_PREFIX: {{ .Values.oidc.tenantGroupPrefix | default "tenant:" | quote }}
   HOLON_OIDC_WORKSPACE_GROUP_PREFIX: {{ .Values.oidc.workspaceGroupPrefix | default "workspace:" | quote }}
   {{- end }}
-  HOLON_INTELLIGENCE_ENABLED: {{ .Values.intelligenceEnabled | default true | quote }}
+  HOLON_INTELLIGENCE_ENABLED: {{ if kindIs "invalid" .Values.intelligenceEnabled }}"true"{{ else }}{{ .Values.intelligenceEnabled | quote }}{{ end }}
   {{- if .Values.intelligenceEnabled }}
   {{- if .Values.intelligenceBetaOptIn }}
   HOLON_INTELLIGENCE_BETA_OPT_IN: "true"
@@ -63,11 +63,22 @@ data:
   HOLON_TOOL_PLUGIN_TIMEOUT_SECONDS: {{ .Values.toolPluginTimeoutSeconds | default 15 | quote }}
   {{- end }}
   HOLON_LLM_PROVIDER: {{ .Values.llmProvider | default "anthropic" | quote }}
-  HOLON_SERVING_STORE_REQUIRE_MATERIALIZED: {{ .Values.servingStoreRequireMaterialized | default true | quote }}
+  HOLON_SERVING_STORE_REQUIRE_MATERIALIZED: {{ if kindIs "invalid" .Values.servingStoreRequireMaterialized }}"true"{{ else }}{{ .Values.servingStoreRequireMaterialized | quote }}{{ end }}
   {{- if .Values.corsOrigins }}
   HOLON_CORS_ORIGINS: {{ .Values.corsOrigins | quote }}
   {{- end }}
   HOLON_JWT_ALG: {{ .Values.jwt.algorithm | default "HS256" | quote }}
   {{- if .Values.jwt.requireAsymmetric }}
   HOLON_JWT_REQUIRE_ASYMMETRIC: "true"
+  {{- end }}
+  {{- if eq (.Values.jwt.algorithm | default "HS256") "RS256" }}
+  {{- $serviceKids := dict }}
+  {{- range $name, $svc := .Values.services }}
+  {{- if ne $name "identity" }}
+  {{- range ($svc.jwtKids | default (list $name)) }}
+  {{- $_ := set $serviceKids . ($svc.mintablePrincipals | default list) }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  HOLON_JWT_SERVICE_KIDS: {{ $serviceKids | toJson | quote }}
   {{- end }}

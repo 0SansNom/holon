@@ -52,6 +52,9 @@ def configure_json_logging(service_name: str, *, level: int = logging.INFO) -> N
 
 
 
+# Label for requests no route matched: raw paths would make one series per URL.
+UNMATCHED_PATH = "<unmatched>"
+
 _REQUEST_COUNT = Counter(
     "http_requests_total", "Total HTTP requests", ["service", "method", "path", "status"]
 )
@@ -67,13 +70,19 @@ class _MetricsMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         start = time.monotonic()
-        response = await call_next(request)
-        duration = time.monotonic() - start
-        route = request.scope.get("route")
-        path = route.path if route is not None else request.url.path  # templated path, not raw (avoids per-id cardinality)
-        _REQUEST_COUNT.labels(self._service_name, request.method, path, response.status_code).inc()
-        _REQUEST_LATENCY.labels(self._service_name, request.method, path).observe(duration)
-        return response
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            # Unhandled exceptions leave call_next before the outer error
+            # handler turns them into a 500, so they are counted here.
+            duration = time.monotonic() - start
+            route = request.scope.get("route")
+            path = route.path if route is not None else UNMATCHED_PATH
+            _REQUEST_COUNT.labels(self._service_name, request.method, path, status).inc()
+            _REQUEST_LATENCY.labels(self._service_name, request.method, path).observe(duration)
 
 
 def instrument_cors(app: FastAPI) -> None:

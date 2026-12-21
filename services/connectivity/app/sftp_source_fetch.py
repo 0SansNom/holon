@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import socket
 import stat
 import threading
 from typing import AsyncIterator, Awaitable, Callable, Iterator, Optional
@@ -122,10 +123,15 @@ class _SftpStream(io.RawIOBase):
         return self._handle.tell()
 
 
+def _open_pinned_socket(address: str, port: int, timeout: float) -> socket.socket:
+    return socket.create_connection((address, port), timeout=timeout)
+
+
 def _iter_sftp_batches(
     *,
     host: str,
     port: int,
+    address: Optional[str] = None,
     username: str,
     password: str,
     remote_path: Optional[str],
@@ -138,9 +144,12 @@ def _iter_sftp_batches(
     client = paramiko.SSHClient()
     _configure_host_key_policy(client)
     try:
+        # Dial the vetted address; paramiko checks the host key against the configured name.
+        sock = _open_pinned_socket(address, port, 15) if address else None
         client.connect(
             hostname=host,
             port=port,
+            sock=sock,
             username=username,
             password=password,
             look_for_keys=False,
@@ -273,7 +282,8 @@ async def fetch_for_dataset(
     ) or ""
 
     kwargs = dict(
-        host=pinned_host,
+        host=connection["host"],
+        address=pinned_host,
         port=connection["port"],
         username=connection["username"],
         password=password,

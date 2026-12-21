@@ -34,6 +34,7 @@ async def _index_serving_rows(
     opensearch_password: str,
     generation: int,
     indexed_at: float,
+    raise_on_rejected: bool = True,
 ) -> tuple[list[str], int]:
     """Index serving-store rows as reads see them (pending Action edits laid
     over). Returns the ids written and how many failed Value Type checks."""
@@ -82,6 +83,7 @@ async def _index_serving_rows(
         instance_marking_groups=marking_groups,
         index_generation=generation,
         indexed_at=indexed_at,
+        raise_on_rejected=raise_on_rejected,
     )
     return ids, skipped
 
@@ -116,6 +118,8 @@ async def reindex_instances(
             opensearch_password=opensearch_password,
             generation=time.time_ns(),
             indexed_at=time.time(),
+            # A refused document must not hold up the shared queue; it is counted.
+            raise_on_rejected=False,
         )
     gone = [i for i in instance_ids if i not in set(written)]
     if gone:
@@ -128,20 +132,34 @@ _QUEUE_BATCH = 200
 
 
 async def drain_instance_reindex_queue(pool: asyncpg.Pool, opensearch_url: str, opensearch_password: str) -> int:
-    """Reindexes queued instances (see migration 0020's triggers). A row
-    re-queued while it was being indexed stays queued for the next pass."""
+    """Reindexes queued instances (see migration 0020's triggers).
+
+    Claims a batch inside a short transaction (DELETE ... RETURNING) so no
+    DB connection or transaction is held across OpenSearch HTTP calls or
+    nested pool acquisitions. Failed groups are re-queued so no update is lost.
+    """
     async with pool.acquire() as conn, conn.transaction():
         claimed = await conn.fetch(
             """
-            SELECT tenant_id, object_type, instance_id, queued_at FROM search_reindex_queue
-            ORDER BY queued_at LIMIT $1 FOR UPDATE SKIP LOCKED
+            DELETE FROM search_reindex_queue
+            WHERE (tenant_id, object_type, instance_id) IN (
+                SELECT tenant_id, object_type, instance_id FROM search_reindex_queue
+                ORDER BY queued_at LIMIT $1 FOR UPDATE SKIP LOCKED
+            )
+            RETURNING tenant_id, object_type, instance_id, queued_at
             """,
             _QUEUE_BATCH,
         )
-        groups: dict[tuple[str, str], list[str]] = {}
-        for row in claimed:
-            groups.setdefault((row["tenant_id"], row["object_type"]), []).append(row["instance_id"])
-        for (tenant_id, object_type_name), ids in groups.items():
+    if not claimed:
+        return 0
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for row in claimed:
+        groups.setdefault((row["tenant_id"], row["object_type"]), []).append(dict(row))
+
+    failed_rows: list[dict] = []
+    for (tenant_id, object_type_name), rows in groups.items():
+        ids = [r["instance_id"] for r in rows]
+        try:
             await reindex_instances(
                 pool,
                 tenant_id=tenant_id,
@@ -150,13 +168,27 @@ async def drain_instance_reindex_queue(pool: asyncpg.Pool, opensearch_url: str, 
                 opensearch_url=opensearch_url,
                 opensearch_password=opensearch_password,
             )
-        for row in claimed:
-            await conn.execute(
-                "DELETE FROM search_reindex_queue WHERE tenant_id = $1 AND object_type = $2 "
-                "AND instance_id = $3 AND queued_at <= $4",
-                row["tenant_id"], row["object_type"], row["instance_id"], row["queued_at"],
+        except Exception:
+            logger.exception(
+                "instance search reindex failed for tenant=%s object_type=%s (%d instances) — re-queueing",
+                tenant_id, object_type_name, len(rows),
             )
-    return len(claimed)
+            failed_rows.extend(rows)
+
+    if failed_rows:
+        async with pool.acquire() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO search_reindex_queue (tenant_id, object_type, instance_id, queued_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (tenant_id, object_type, instance_id) DO NOTHING
+                """,
+                [
+                    (r["tenant_id"], r["object_type"], r["instance_id"], r["queued_at"])
+                    for r in failed_rows
+                ],
+            )
+    return len(claimed) - len(failed_rows)
 
 
 async def drain_instance_reindex_queue_forever(

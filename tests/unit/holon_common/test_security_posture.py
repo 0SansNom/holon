@@ -39,6 +39,11 @@ def _clear_posture_env(monkeypatch) -> None:
         "HOLON_JWT_PUBLIC_KEY",
         "HOLON_PLUGIN_HOST_URL",
         "HOLON_PLUGIN_HOST_TOKEN",
+        "HOLON_JWT_SERVICE_KIDS",
+        "HOLON_JWT_PRIVATE_KEYS",
+        "HOLON_JWT_PRIVATE_KEY",
+        "HOLON_JWT_SECRETS",
+        "HOLON_JWT_ACTIVE_KID",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -191,4 +196,54 @@ def test_assert_production_posture_require_asymmetric(monkeypatch) -> None:
     with pytest.raises(ProductionSecurityError, match="HOLON_JWT_PUBLIC_KEYS"):
         assert_production_posture(service_name="identity-platform")
     monkeypatch.setenv("HOLON_JWT_PUBLIC_KEYS", '{"k1":"-----BEGIN PUBLIC KEY-----\\nMIIB\\n-----END PUBLIC KEY-----"}')
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", '{"identity-1":"pem"}')
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"connectivity-1":["connectivity-pipeline-runner"]}')
     assert_production_posture(service_name="identity-platform")
+
+
+def _rs256_prod(monkeypatch) -> None:
+    _base_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_JWT_ALG", "RS256")
+    monkeypatch.setenv("HOLON_JWT_REQUIRE_ASYMMETRIC", "true")
+    monkeypatch.setenv("HOLON_JWT_PUBLIC_KEYS", '{"identity-1":"pub","connectivity-1":"pub"}')
+
+
+def test_rs256_production_requires_service_kids(monkeypatch) -> None:
+    _rs256_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "connectivity-pipeline-runner")
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", '{"connectivity-1":"pem"}')
+    with pytest.raises(ProductionSecurityError, match="HOLON_JWT_SERVICE_KIDS must be set"):
+        assert_production_posture(service_name="connectivity-platform")
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", "[1]")
+    with pytest.raises(ProductionSecurityError, match="HOLON_JWT_SERVICE_KIDS is invalid"):
+        assert_production_posture(service_name="connectivity-platform")
+
+
+def test_rs256_production_refuses_identity_key_on_a_service(monkeypatch) -> None:
+    _rs256_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "connectivity-pipeline-runner")
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"connectivity-1":["connectivity-pipeline-runner"]}')
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", '{"identity-1":"pem","connectivity-1":"pem"}')
+    monkeypatch.setenv("HOLON_JWT_ACTIVE_KID", "connectivity-1")
+    with pytest.raises(ProductionSecurityError, match="identity-1"):
+        assert_production_posture(service_name="connectivity-platform")
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", '{"connectivity-1":"pem"}')
+    assert_production_posture(service_name="connectivity-platform")
+
+
+def test_rs256_production_identity_key_must_not_be_a_service_kid(monkeypatch) -> None:
+    _rs256_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "")
+    monkeypatch.setenv("HOLON_ALLOW_USER_JWT_MINT", "true")
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"identity-1":["x"]}')
+    monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", '{"identity-1":"pem"}')
+    with pytest.raises(ProductionSecurityError, match="must not be listed"):
+        assert_production_posture(service_name="identity-platform")
+
+
+def test_rs256_production_reports_unloadable_private_keys(monkeypatch) -> None:
+    _rs256_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "connectivity-pipeline-runner")
+    monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"connectivity-1":["connectivity-pipeline-runner"]}')
+    with pytest.raises(ProductionSecurityError, match="could not be loaded"):
+        assert_production_posture(service_name="connectivity-platform")

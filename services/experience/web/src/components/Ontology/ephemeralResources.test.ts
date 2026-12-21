@@ -9,6 +9,14 @@ describe("isEphemeralTestName", () => {
     expect(isEphemeralTestName("putOnCreditHold")).toBe(false);
   });
 
+  it("keeps names ending in a date or year", () => {
+    expect(isEphemeralTestName("Invoice2024")).toBe(false);
+    expect(isEphemeralTestName("Report20241231")).toBe(false);
+    expect(isEphemeralTestName("orders_202401")).toBe(false);
+    expect(isEphemeralTestName("Snapshot202401")).toBe(false);
+    expect(isEphemeralTestName("building_facade")).toBe(false);
+  });
+
   it("flags pytest unique-name patterns", () => {
     expect(isEphemeralTestName("OsdkReview_1786514842831")).toBe(true);
     expect(isEphemeralTestName("MetaType_1786548686683")).toBe(true);

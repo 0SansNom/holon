@@ -69,15 +69,41 @@ def test_apply_cursor_appends_where_or_and() -> None:
             "SystemModstamp",
             "2024-01-01T00:00:00Z",
         )
-        == "SELECT Id FROM Account WHERE Name != null AND SystemModstamp >= 2024-01-01T00:00:00Z ORDER BY Name"
+        == "SELECT Id FROM Account WHERE (Name != null) AND SystemModstamp >= 2024-01-01T00:00:00Z ORDER BY Name"
     )
 
 
 def test_apply_cursor_ignores_order_by_inside_a_string() -> None:
     soql = "SELECT Id FROM Account WHERE Name = 'order by trick' ORDER BY Id"
     assert _apply_cursor(soql, "SystemModstamp", "2024-01-01T00:00:00Z") == (
-        "SELECT Id FROM Account WHERE Name = 'order by trick' "
+        "SELECT Id FROM Account WHERE (Name = 'order by trick') "
         "AND SystemModstamp >= 2024-01-01T00:00:00Z ORDER BY Id"
+    )
+
+
+def test_apply_cursor_handles_multiline_soql() -> None:
+    soql = "SELECT Id\nFROM Account\nWHERE Name != null\nORDER BY Id\nLIMIT 10"
+    assert _apply_cursor(soql, "SystemModstamp", "2024-01-01T00:00:00Z") == (
+        "SELECT Id\nFROM Account WHERE (Name != null) AND SystemModstamp >= 2024-01-01T00:00:00Z"
+        "\nORDER BY Id\nLIMIT 10"
+    )
+    assert _apply_cursor("SELECT Id\nFROM Account", "SystemModstamp", "2024-01-01") == (
+        "SELECT Id\nFROM Account WHERE SystemModstamp >= 2024-01-01"
+    )
+
+
+def test_apply_cursor_keeps_an_or_apart_from_the_cursor() -> None:
+    soql = "SELECT Id FROM Account WHERE Type = 'A' OR Type = 'B'"
+    assert _apply_cursor(soql, "SystemModstamp", "2024-01-01") == (
+        "SELECT Id FROM Account WHERE (Type = 'A' OR Type = 'B') AND SystemModstamp >= 2024-01-01"
+    )
+
+
+def test_apply_cursor_ignores_clauses_inside_subqueries() -> None:
+    soql = "SELECT Id, (SELECT Id FROM Contacts WHERE Email != null ORDER BY Id) FROM Account GROUP BY Id"
+    assert _apply_cursor(soql, "SystemModstamp", "2024-01-01") == (
+        "SELECT Id, (SELECT Id FROM Contacts WHERE Email != null ORDER BY Id) FROM Account "
+        "WHERE SystemModstamp >= 2024-01-01 GROUP BY Id"
     )
 
 

@@ -37,13 +37,49 @@ def _fk_filtered_fetch(fetch_fn, filter_column: str):
     return _call
 
 
+def _ids_page(ids: list, *, after_id: Optional[str]) -> list[str]:
+    """Neighbor ids, unique, in keyset order, after `after_id`."""
+    from .paging import _sort_key
+
+    ordered = sorted({str(i) for i in ids}, key=_sort_key)
+    if after_id is None:
+        return ordered
+    after = _sort_key(after_id)
+    return [i for i in ordered if _sort_key(i) > after]
+
+
+async def _resolve_ids_page(
+    object_type: str, tenant_id: str, ids: list[str], *, principal: Principal, object_type_urn: str,
+    limit: Optional[int],
+) -> list[dict]:
+    """Rows of `ids` in order, read in chunks until `limit` rows survive
+    markings: only the rows of one page are read."""
+    if limit is None:
+        return await _resolve_many_by_ids(
+            object_type, tenant_id, ids, principal=principal, object_type_urn=object_type_urn
+        )
+    collected: list[dict] = []
+    start = 0
+    while start < len(ids) and len(collected) < limit:
+        chunk = ids[start : start + max((limit - len(collected)) * 2, 16)]
+        start += len(chunk)
+        collected.extend(await _resolve_many_by_ids(
+            object_type, tenant_id, chunk, principal=principal, object_type_urn=object_type_urn
+        ))
+    return collected[:limit]
+
+
 async def _resolve_relation_neighbors(
     relation: dict, current_type: str, current_id, current_row: dict, principal: Principal,
     *, authorized_types: set[str], property_mapping_cache: dict[str, dict],
+    after_id: Optional[str] = None, limit: Optional[int] = None,
 ) -> Optional[tuple[str, list[dict], str]]:
     """Applies one RelationType to one instance, in whichever direction
     `current_type` sits on. Supports foreign_key, join_dataset (M:N), and
     object_backed storage kinds.
+
+    With `limit`, at most `limit` neighbors after `after_id` are read, in
+    keyset order.
     """
     source_name = relation["source_object_type_urn"].rsplit(":", 1)[-1]
     target_name = relation["target_object_type_urn"].rsplit(":", 1)[-1]
@@ -56,7 +92,7 @@ async def _resolve_relation_neighbors(
         return await _resolve_join_dataset_neighbors(
             relation, current_type, current_id, principal,
             source_name=source_name, target_name=target_name,
-            authorized_types=authorized_types,
+            authorized_types=authorized_types, after_id=after_id, limit=limit,
         )
 
     if storage == "object_backed":
@@ -65,6 +101,7 @@ async def _resolve_relation_neighbors(
             source_name=source_name, target_name=target_name,
             authorized_types=authorized_types,
             property_mapping_cache=property_mapping_cache,
+            after_id=after_id, limit=limit,
         )
 
     mapping = property_mapping_cache.get(relation["source_object_type_urn"])
@@ -86,6 +123,8 @@ async def _resolve_relation_neighbors(
         fk_value = current_row.get(col)
         if fk_value is None:
             return None
+        if after_id is not None:
+            return neighbor_type, [], "toward_one"
         if neighbor_type not in authorized_types:
             if not await core._is_authorized_read(principal, handle["urn"]):
                 return None
@@ -108,6 +147,7 @@ async def _resolve_relation_neighbors(
         neighbor_type, principal.tenant_id, fetch_fn, principal=principal,
         filter_column=col, filter_kwarg=col, filter_value=current_id,
         filter_property=relation["source_property"],
+        after_id=after_id, limit=limit,
     )
     return neighbor_type, neighbor_rows, "toward_many"
 
@@ -115,6 +155,7 @@ async def _resolve_relation_neighbors(
 async def _resolve_join_dataset_neighbors(
     relation: dict, current_type: str, current_id, principal: Principal,
     *, source_name: str, target_name: str, authorized_types: set[str],
+    after_id: Optional[str] = None, limit: Optional[int] = None,
 ) -> Optional[tuple[str, list[dict], str]]:
     from . import link_overlays, relation_links
 
@@ -160,8 +201,9 @@ async def _resolve_join_dataset_neighbors(
         if not await core._is_authorized_read(principal, handle["urn"]):
             return None
         authorized_types.add(neighbor_type)
-    neighbors = await _resolve_many_by_ids(
-        neighbor_type, principal.tenant_id, neighbor_ids, principal=principal, object_type_urn=handle["urn"]
+    neighbors = await _resolve_ids_page(
+        neighbor_type, principal.tenant_id, _ids_page(neighbor_ids, after_id=after_id),
+        principal=principal, object_type_urn=handle["urn"], limit=limit,
     )
     return neighbor_type, neighbors, direction
 
@@ -170,6 +212,7 @@ async def _resolve_object_backed_neighbors(
     relation: dict, current_type: str, current_id, principal: Principal,
     *, source_name: str, target_name: str, authorized_types: set[str],
     property_mapping_cache: dict[str, dict],
+    after_id: Optional[str] = None, limit: Optional[int] = None,
 ) -> Optional[tuple[str, list[dict], str]]:
     from . import link_overlays
 
@@ -234,8 +277,9 @@ async def _resolve_object_backed_neighbors(
         if not await core._is_authorized_read(principal, handle["urn"]):
             return None
         authorized_types.add(neighbor_type)
-    neighbors = await _resolve_many_by_ids(
-        neighbor_type, principal.tenant_id, neighbor_ids, principal=principal, object_type_urn=handle["urn"]
+    neighbors = await _resolve_ids_page(
+        neighbor_type, principal.tenant_id, _ids_page(neighbor_ids, after_id=after_id),
+        principal=principal, object_type_urn=handle["urn"], limit=limit,
     )
     attached: list[dict] = []
     for row in neighbors:

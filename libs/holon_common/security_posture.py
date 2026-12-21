@@ -59,6 +59,9 @@ def assert_production_posture(*, service_name: str) -> None:
         if not (os.environ.get("HOLON_JWT_PUBLIC_KEYS") or os.environ.get("HOLON_JWT_PUBLIC_KEY") or "").strip():
             violations.append("HOLON_JWT_PUBLIC_KEYS (or HOLON_JWT_PUBLIC_KEY) must be set when HOLON_JWT_ALG=RS256")
 
+    if jwt_algorithm() == "RS256":
+        violations.extend(_service_kid_violations(name))
+
     if "identity" in name:
         if not _truthy("HOLON_ALLOW_USER_JWT_MINT"):
             violations.append("HOLON_ALLOW_USER_JWT_MINT must be truthy on Identity in production")
@@ -137,3 +140,31 @@ def assert_production_posture(*, service_name: str) -> None:
         raise ProductionSecurityError(
             f"production security posture failed for {service_name}: " + "; ".join(violations)
         )
+
+
+def _service_kid_violations(name: str) -> list[str]:
+    """Under RS256 each service signs with its own kid, scoped by
+    HOLON_JWT_SERVICE_KIDS, and only Identity holds a user-capable key."""
+    from .auth import jwt_service_kid_policy, load_jwt_secrets
+
+    try:
+        policy = jwt_service_kid_policy()
+    except ValueError as exc:
+        return [f"HOLON_JWT_SERVICE_KIDS is invalid: {exc}"]
+    if not policy:
+        return ["HOLON_JWT_SERVICE_KIDS must be set under RS256 in production (kid -> principals each service may sign)"]
+    try:
+        sign_keys, active = load_jwt_secrets()
+    except Exception as exc:  # noqa: BLE001 — any load failure is a posture failure
+        return [f"JWT private keys could not be loaded: {exc}"]
+    if "identity" in name:
+        if active in policy:
+            return [f"Identity's active JWT kid {active!r} must not be listed in HOLON_JWT_SERVICE_KIDS"]
+        return []
+    foreign = sorted(kid for kid in sign_keys if kid not in policy)
+    if foreign:
+        return [
+            f"JWT private keys {foreign} are not service kids in HOLON_JWT_SERVICE_KIDS "
+            "(only Identity may hold a key that signs user tokens)"
+        ]
+    return []

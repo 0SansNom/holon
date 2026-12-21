@@ -189,7 +189,11 @@ async def _remote(host: str, body: dict, *, timeout: float) -> Any:
     except httpx.HTTPError as exc:
         raise PluginError(f"plugin host unreachable: {type(exc).__name__}") from exc
     if response.status_code == 504:
-        raise TimeoutError(response.json()["detail"])
+        try:
+            detail = response.json()["detail"]
+        except (ValueError, KeyError, TypeError):
+            detail = "plugin host timed out"
+        raise TimeoutError(detail)
     if response.status_code != 200:
         try:
             detail = response.json()["detail"]
@@ -252,6 +256,10 @@ async def execute(entry_point: str, *, tenant_id: str, **operation) -> Any:
     from . import core, plugin_db
 
     database_url = await plugin_db.tenant_dsn(core.pool, os.environ["HOLON_DB_URL"], tenant_id)
-    return await run(
-        "execute", entry_point, {"tenant_id": tenant_id, **operation}, tenant_id=tenant_id, database_url=database_url
-    )
+    try:
+        return await run(
+            "execute", entry_point, {"tenant_id": tenant_id, **operation}, tenant_id=tenant_id, database_url=database_url
+        )
+    except PluginError:
+        plugin_db.forget(tenant_id)
+        raise

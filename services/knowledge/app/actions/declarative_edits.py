@@ -13,6 +13,14 @@ from .declarative_criteria import _deep_set, _object_type_and_instance_id_from_i
 from .hardcoded import _event
 
 
+async def _lock_instance(conn: asyncpg.Connection, tenant_id: str, object_type: str, instance_id: str) -> None:
+    """Serializes every Action write on one instance until the transaction ends."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"action-instance:{tenant_id}:{object_type}:{instance_id}",
+    )
+
+
 async def _write_instance_edits(
     conn: asyncpg.Connection,
     tenant_id: str,
@@ -34,6 +42,9 @@ async def _write_instance_edits(
     prior: dict[str, Any] = {}
 
     top_level: dict[str, Any] = {}
+    loaded_base: Optional[dict] = base_instance
+    loaded_mapping: Optional[dict] = None
+    base_checked = base_instance is not None
     for key, value in resolved.items():
         if "." not in key:
             top_level[key] = value
@@ -48,8 +59,26 @@ async def _write_instance_edits(
             )
             if existing_row is not None:
                 existing_val = json.loads(existing_row["property_value"])
-            elif base_instance is not None:
-                existing_val = base_instance.get(top)
+            else:
+                if not base_checked:
+                    base_checked = True
+                    from .. import ontology, serving_store
+
+                    loaded_base = await serving_store.get_instance(conn, object_type, tenant_id, instance_id)
+                    if loaded_base is not None:
+                        ot_def = await ontology.get_object_type_by_name(conn, tenant_id, object_type)
+                        loaded_mapping = (ot_def or {}).get("property_mapping") or {}
+                if loaded_base is not None:
+                    src_col = (loaded_mapping or {}).get(top) or top
+                    raw_base = loaded_base.get(src_col)
+                    if raw_base is None and src_col != top:
+                        raw_base = loaded_base.get(top)
+                    if isinstance(raw_base, str):
+                        try:
+                            raw_base = json.loads(raw_base)
+                        except ValueError:
+                            raw_base = None
+                    existing_val = dict(raw_base) if isinstance(raw_base, dict) else None
             if not isinstance(existing_val, dict):
                 existing_val = {}
             top_level[top] = existing_val
@@ -352,64 +381,65 @@ async def revert_declarative_action(
     subsequent edit has been made to that object, even on a different
     property."
     """
-    row = await pool.fetchrow(
-        "SELECT * FROM action_invocation WHERE id = $1 AND tenant_id = $2", invocation_id, tenant_id
+    preview = await pool.fetchrow(
+        "SELECT action_name, instance_urn FROM action_invocation WHERE id = $1 AND tenant_id = $2",
+        invocation_id, tenant_id,
     )
-    if row is None:
+    if preview is None:
         raise LookupError(f"action invocation {invocation_id} not found")
-    if row["edits"] is None:
-        raise ValueError("this invocation made no declarative edits and cannot be reverted")
-    if row["reverted_at"] is not None:
-        raise ValueError(f"invocation {invocation_id} was already reverted")
-    if row["actor_urn"] != actor.urn:
-        raise ValueError("only the user who applied this action can revert it")
 
     from . import _get_action_definition
 
-    definition = await _get_action_definition(pool, tenant_id, row["action_name"])
+    definition = await _get_action_definition(pool, tenant_id, preview["action_name"])
     if (definition or {}).get("writeback_dataset"):
         raise ValueError("this Action writes back to an external dataset — the external write cannot be undone, so it cannot be reverted")
 
-    later = await pool.fetchval(
-        "SELECT 1 FROM action_invocation WHERE tenant_id = $1 AND instance_urn = $2 AND edits IS NOT NULL "
-        "AND reverted_at IS NULL AND id > $3 LIMIT 1",
-        tenant_id, row["instance_urn"], invocation_id,
-    )
-    if later:
-        raise ValueError("a later action has been applied to this object since — only the most recent edit can be reverted")
-
-    object_type, instance_id = _object_type_and_instance_id_from_instance_urn(row["instance_urn"])
-    prior_values = row["prior_values"]
-    if isinstance(prior_values, str):
-        prior_values = json.loads(prior_values)
-    edits_payload = row["edits"]
-    if isinstance(edits_payload, str):
-        edits_payload = json.loads(edits_payload)
-
+    object_type, instance_id = _object_type_and_instance_id_from_instance_urn(preview["instance_urn"])
     from ..action_structural import STRUCTURAL_KEY, property_edit_keys, revert_structural
 
-    property_priors = {
-        key: prior_values[key]
-        for key in property_edit_keys(prior_values)
-        if isinstance(prior_values.get(key), dict) and "existed" in prior_values[key]
-    }
-    structural = None
-    if isinstance(edits_payload, dict):
-        structural = edits_payload.get(STRUCTURAL_KEY)
-    if structural is None and isinstance(prior_values, dict):
-        structural = prior_values.get(STRUCTURAL_KEY)
-
     at = datetime.now(timezone.utc)
-    event = _event(
-        event_type="knowledge.action.reverted",
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-        instance_urn=row["instance_urn"],
-        actor=actor,
-        payload={"action_name": row["action_name"], "instance_urn": row["instance_urn"], "invocation_id": invocation_id},
-    )
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _lock_instance(conn, tenant_id, object_type, instance_id)
+            row = await conn.fetchrow(
+                "SELECT * FROM action_invocation WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                invocation_id, tenant_id,
+            )
+            if row is None:
+                raise LookupError(f"action invocation {invocation_id} not found")
+            if row["edits"] is None:
+                raise ValueError("this invocation made no declarative edits and cannot be reverted")
+            if row["reverted_at"] is not None:
+                raise ValueError(f"invocation {invocation_id} was already reverted")
+            if row["actor_urn"] != actor.urn:
+                raise ValueError("only the user who applied this action can revert it")
+
+            later = await conn.fetchval(
+                "SELECT 1 FROM action_invocation WHERE tenant_id = $1 AND instance_urn = $2 AND edits IS NOT NULL "
+                "AND reverted_at IS NULL AND id > $3 LIMIT 1",
+                tenant_id, row["instance_urn"], invocation_id,
+            )
+            if later:
+                raise ValueError("a later action has been applied to this object since — only the most recent edit can be reverted")
+
+            prior_values = row["prior_values"]
+            if isinstance(prior_values, str):
+                prior_values = json.loads(prior_values)
+            edits_payload = row["edits"]
+            if isinstance(edits_payload, str):
+                edits_payload = json.loads(edits_payload)
+
+            property_priors = {
+                key: prior_values[key]
+                for key in property_edit_keys(prior_values)
+                if isinstance(prior_values.get(key), dict) and "existed" in prior_values[key]
+            }
+            structural = None
+            if isinstance(edits_payload, dict):
+                structural = edits_payload.get(STRUCTURAL_KEY)
+            if structural is None and isinstance(prior_values, dict):
+                structural = prior_values.get(STRUCTURAL_KEY)
+
             for property_name, prior in property_priors.items():
                 if prior["existed"]:
                     await conn.execute(
@@ -433,7 +463,20 @@ async def revert_declarative_action(
                     actor=actor,
                     at=at,
                 )
-            await conn.execute("UPDATE action_invocation SET reverted_at = $1 WHERE id = $2", at, invocation_id)
+            updated = await conn.execute(
+                "UPDATE action_invocation SET reverted_at = $1 WHERE id = $2 AND tenant_id = $3 AND reverted_at IS NULL",
+                at, invocation_id, tenant_id,
+            )
+            if updated != "UPDATE 1":
+                raise ValueError(f"invocation {invocation_id} was already reverted")
+            event = _event(
+                event_type="knowledge.action.reverted",
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                instance_urn=row["instance_urn"],
+                actor=actor,
+                payload={"action_name": row["action_name"], "instance_urn": row["instance_urn"], "invocation_id": invocation_id},
+            )
             await outbox.enqueue(conn, event)
 
     return {

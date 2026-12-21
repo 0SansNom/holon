@@ -2,142 +2,14 @@ import { useRef, useState } from "react";
 import { DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { arrayMove } from "@dnd-kit/sortable";
 import { Button, Callout } from "@blueprintjs/core";
-import type { ApplicationDefinition, ApplicationSurface } from "../../../api/experience";
-import { isAgentAppSurface, isDashboardSurface, isObjectAppSurface } from "../../../api/experience";
+import type { ApplicationDefinition } from "../../../api/experience";
 import type { ObjectSet, ObjectType, ActionDefinition, RelationType } from "../../../api/knowledge";
 import type { ToolDefinition } from "../../../api/intelligence";
 import { WidgetPalette } from "./WidgetPalette";
-import { ObjectAppSection, type ObjectAppValue } from "./ObjectAppSection";
-import { DashboardSection, type DashboardValue, type DashboardWidgetConfig } from "./DashboardSection";
-import { AgentAppSection, type AgentAppValue } from "./AgentAppSection";
-
-interface BuilderState {
-  objectApp: ObjectAppValue;
-  dashboard: DashboardValue;
-  agentApp: AgentAppValue;
-}
-
-const DEFAULT_STATE: BuilderState = {
-  objectApp: { enabled: false, objectType: "", objectSet: "", route: "", actions: [], links: [] },
-  dashboard: { enabled: false, route: "", widgets: [] },
-  agentApp: {
-    enabled: false,
-    route: "",
-    systemPrompt: "",
-    tools: [],
-    maxIterations: 10,
-    maxToolCalls: 25,
-    maxTokens: 50_000,
-  },
-};
-
-function definitionToState(definition: ApplicationDefinition): BuilderState {
-  const surfaces = definition.surfaces ?? [];
-  const objectAppSurface = surfaces.find(isObjectAppSurface);
-  const dashboardSurface = surfaces.find(isDashboardSurface);
-  const agentAppSurface = surfaces.find(isAgentAppSurface);
-
-  const objectAppActions = objectAppSurface
-    ? (definition.actionRefs ?? [])
-        .map((a) => a.action)
-        .filter((name) => name.split(".", 2)[0] === objectAppSurface.objectType)
-    : [];
-
-  return {
-    objectApp: objectAppSurface
-      ? {
-          enabled: true,
-          objectType: objectAppSurface.objectType ?? "",
-          objectSet: objectAppSurface.objectSet ?? "",
-          route: objectAppSurface.route ?? "",
-          actions: objectAppActions,
-          links: objectAppSurface.links ?? [],
-        }
-      : DEFAULT_STATE.objectApp,
-    dashboard: dashboardSurface
-      ? {
-          enabled: true,
-          route: dashboardSurface.route ?? "",
-          widgets: (dashboardSurface.widgets ?? []).map((w) => ({
-            id: crypto.randomUUID(),
-            component: w.component === "kpi" ? "kpi" : "table",
-            objectType: w.objectType ?? "",
-            objectSet: w.objectSet ?? "",
-            label: w.label ?? "",
-          })),
-        }
-      : DEFAULT_STATE.dashboard,
-    agentApp: agentAppSurface
-      ? {
-          enabled: true,
-          route: agentAppSurface.route ?? "",
-          systemPrompt: agentAppSurface.systemPrompt ?? "",
-          tools: agentAppSurface.tools ?? [],
-          maxIterations: agentAppSurface.budget?.max_iterations ?? DEFAULT_STATE.agentApp.maxIterations,
-          maxToolCalls: agentAppSurface.budget?.max_tool_calls ?? DEFAULT_STATE.agentApp.maxToolCalls,
-          maxTokens: agentAppSurface.budget?.max_tokens ?? DEFAULT_STATE.agentApp.maxTokens,
-        }
-      : DEFAULT_STATE.agentApp,
-  };
-}
-
-function stateToDefinition(state: BuilderState, actions: ActionDefinition[], existingSurfaces: ApplicationSurface[]): ApplicationDefinition {
-  const preservedSurfaces = existingSurfaces.filter(
-    (s) => !isObjectAppSurface(s) && !isDashboardSurface(s) && !isAgentAppSurface(s),
-  );
-  const surfaces: ApplicationSurface[] = [...preservedSurfaces];
-  const bindings: ApplicationDefinition["bindings"] = [];
-  const actionRefs: ApplicationDefinition["actionRefs"] = [];
-
-  if (state.objectApp.enabled && state.objectApp.objectType) {
-    surfaces.push({
-      type: "objectApp",
-      objectType: state.objectApp.objectType,
-      ...(state.objectApp.objectSet ? { objectSet: state.objectApp.objectSet } : {}),
-      ...(state.objectApp.links.length > 0 ? { links: state.objectApp.links } : {}),
-      route: state.objectApp.route || "/apps/app",
-    });
-    bindings.push(
-      { component: "table", objectType: state.objectApp.objectType },
-      { component: "detail", objectType: state.objectApp.objectType },
-    );
-    for (const actionName of state.objectApp.actions) {
-      const riskLevel = actions.find((a) => a.name === actionName)?.risk_level ?? "low";
-      actionRefs.push({ action: actionName, riskClass: riskLevel });
-    }
-  }
-
-  if (state.dashboard.enabled) {
-    surfaces.push({
-      type: "dashboard",
-      route: state.dashboard.route || "/apps/app/dashboard",
-      widgets: state.dashboard.widgets
-        .filter((w) => w.objectType)
-        .map((w) => ({
-          component: w.component,
-          objectType: w.objectType,
-          ...(w.objectSet ? { objectSet: w.objectSet } : {}),
-          label: w.label || w.objectSet || w.objectType,
-        })),
-    });
-  }
-
-  if (state.agentApp.enabled) {
-    surfaces.push({
-      type: "agentApp",
-      route: state.agentApp.route || "/apps/app/agent",
-      tools: state.agentApp.tools,
-      systemPrompt: state.agentApp.systemPrompt,
-      budget: {
-        max_iterations: state.agentApp.maxIterations,
-        max_tool_calls: state.agentApp.maxToolCalls,
-        max_tokens: state.agentApp.maxTokens,
-      },
-    });
-  }
-
-  return { surfaces, bindings, actionRefs };
-}
+import { ObjectAppSection } from "./ObjectAppSection";
+import { DashboardSection, type DashboardWidgetConfig } from "./DashboardSection";
+import { AgentAppSection } from "./AgentAppSection";
+import { type BuilderState, definitionToState, stateToDefinition } from "./builderDefinition";
 
 export function ApplicationBuilder({
   definition,
@@ -232,7 +104,7 @@ export function ApplicationBuilder({
             intent="primary"
             loading={saving}
             className="hl-self-start"
-            onClick={() => onSave(stateToDefinition(state, actions, definition.surfaces ?? []))}
+            onClick={() => onSave(stateToDefinition(state, actions, definition))}
           >
             Save draft
           </Button>

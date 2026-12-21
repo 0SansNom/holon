@@ -23,7 +23,7 @@ both emitters) never needs to represent unbounded nesting.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterable, Optional
 
 from holon_sdk import HolonClient
 
@@ -197,7 +197,7 @@ def fetch_schema(*, knowledge_url: str, token: str) -> OntologySchema:
     action_types = []
     for row in action_rows:
         status, detail = client.request("GET", f"{knowledge_url}/api/holon/actions/{row['name']}", token=token)
-        if status != 200:
+        if status != 200 or not detail.get("target_object_type"):
             continue
         parameters = [
             ActionParameter(
@@ -260,3 +260,49 @@ def fetch_schema(*, knowledge_url: str, token: str) -> OntologySchema:
         relation_types=relation_types,
         interface_types=interface_types,
     )
+
+
+def code_text(text: object) -> str:
+    """Free text (descriptions, display names) for a one-line comment or
+    docstring: every line break, including U+2028/U+2029, becomes a space."""
+    return " ".join(str(text or "").split())
+
+
+def _identifiers(schema: OntologySchema) -> Iterable[tuple[str, str]]:
+    for ot in schema.object_types:
+        yield "object type", ot.name
+        for name in ot.property_mapping:
+            yield f"{ot.name} property", name
+        for prop in ot.property_types.values():
+            leaf = prop.element if prop.kind == "array" and prop.element is not None else prop
+            for name in leaf.properties:
+                yield f"{ot.name} struct field", name
+    for spt in schema.shared_property_types.values():
+        for name in spt.struct_properties or {}:
+            yield f"{spt.api_name} struct field", name
+    for action in schema.action_types:
+        for part in action.name.split("."):
+            yield "action", part
+        yield "action", action.local_name
+        yield "action target", action.target_object_type
+        for param in action.parameters:
+            yield f"{action.name} parameter", param.name
+    for rel in schema.relation_types:
+        yield "link source", rel.source_object_type
+        yield "link target", rel.target_object_type
+        yield "link api name", rel.source_api_name
+        yield "link api name", rel.target_api_name
+    for iface in schema.interface_types:
+        yield "interface", iface.name
+        for name in iface.required_properties:
+            yield f"{iface.name} property", name
+        for name in iface.parent_interfaces:
+            yield f"{iface.name} parent", name
+
+
+def validate_identifiers(schema: OntologySchema) -> None:
+    """Every name the emitters write as code must be a plain identifier, so
+    an ontology string can never close a literal or inject a statement."""
+    for what, name in _identifiers(schema):
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"refusing to generate code: {what} name {name!r} is not a valid identifier")

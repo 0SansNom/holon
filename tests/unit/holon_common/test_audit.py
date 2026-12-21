@@ -119,3 +119,62 @@ def test_list_events_page_rejects_bad_category() -> None:
             assert exc.error_name == "InvalidAuditCategory"
 
     asyncio.run(_run())
+
+
+def test_durable_writes_are_serialized_and_flushed() -> None:
+    import asyncio
+
+    from holon_common.audit import flush_durable_audit
+
+    seen: list[str] = []
+    active = 0
+    peak = 0
+
+    async def _hook(record: dict) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        seen.append(record["action"])
+        active -= 1
+
+    async def _run() -> None:
+        register_durable_audit(_hook)
+        for i in range(20):
+            emit_audit(category="authz", action=f"a{i}", outcome="allow", tenant_id="t1")
+        await flush_durable_audit()
+
+    asyncio.run(_run())
+    assert seen == [f"a{i}" for i in range(20)]
+    assert peak == 1
+
+
+def test_full_queue_drops_records_instead_of_growing(monkeypatch) -> None:
+    import asyncio
+
+    from holon_common import audit
+
+    monkeypatch.setattr(audit, "_QUEUE_MAX", 2)
+    monkeypatch.setattr(audit, "_dropped", 0)
+    seen: list[str] = []
+
+    async def _hook(record: dict) -> None:
+        seen.append(record["action"])
+
+    async def _run() -> None:
+        register_durable_audit(_hook)
+        for i in range(5):
+            emit_audit(category="authz", action=f"a{i}", outcome="allow", tenant_id="t1")
+        await audit.flush_durable_audit()
+
+    asyncio.run(_run())
+    assert seen == ["a0", "a1"]
+    assert audit._dropped == 3
+
+
+def test_flush_without_writer_is_a_noop() -> None:
+    import asyncio
+
+    from holon_common.audit import flush_durable_audit
+
+    asyncio.run(flush_durable_audit())

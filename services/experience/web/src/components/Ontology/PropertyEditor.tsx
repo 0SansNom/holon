@@ -7,6 +7,7 @@ import {
   applyBulkPropertyPatch,
   automapStructFieldsFromKeys,
   collectStructSampleKeys,
+  propertyWantsStructSample,
   type EditableProperty,
   type EditableStructField,
   emptyProperty,
@@ -197,6 +198,65 @@ function StructFieldsEditor({
   );
 }
 
+// Selection and renames are keyed by name, so a name another property
+// already has stays a draft here instead of being applied.
+function PropertyNameField({
+  name,
+  isTaken,
+  onRename,
+}: {
+  name: string;
+  isTaken: (candidate: string) => boolean;
+  onRename: (next: string) => void;
+}) {
+  const [draft, setDraft] = useState(name);
+  const taken = draft !== name && isTaken(draft);
+  return (
+    <FormGroup
+      label="API name"
+      helperText={taken ? `Another property is already named "${draft}"` : "Programmatic property name (property_mapping key)"}
+      intent={taken ? "danger" : "none"}
+    >
+      <InputGroup
+        className="hl-mono"
+        value={draft}
+        intent={taken ? "danger" : "none"}
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          if (!isTaken(next)) onRename(next);
+        }}
+        onBlur={() => setDraft(name)}
+      />
+    </FormGroup>
+  );
+}
+
+// The raw text stays local so a trailing separator survives the next keystroke.
+function TypeClassesField({
+  typeClasses,
+  onChange,
+}: {
+  typeClasses: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const [draft, setDraft] = useState(() => typeClasses.join(", "));
+  return (
+    <FormGroup label="Type classes" helperText="Bare tags or kind:name (e.g. display:media_url, display:icon)">
+      <InputGroup
+        className="hl-mono"
+        value={draft}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          onChange(parseTypeClassesInput(e.target.value));
+        }}
+        onBlur={() => setDraft(typeClasses.join(", "))}
+        placeholder="display:media_url, priority"
+      />
+    </FormGroup>
+  );
+}
+
 /** Split-pane property editor: list + form for the selected property. */
 export function ObjectTypePropertyEditor({
   properties,
@@ -230,11 +290,7 @@ export function ObjectTypePropertyEditor({
   const [bulkFormatKind, setBulkFormatKind] = useState<EditableProperty["formatKind"] | "keep">("keep");
 
   const structSampleKeys = useMemo(() => {
-    if (!selected) return [];
-    const wantsStruct =
-      selected.typeKind === "struct" ||
-      (selected.typeKind === "array" && selected.arrayElementKind === "struct");
-    if (!wantsStruct) return [];
+    if (!selected || !propertyWantsStructSample(selected)) return [];
     const samples = sampleRows
       .map((row) => row[selected.name] ?? (selected.column ? row[selected.column] : undefined))
       .filter((v) => v != null);
@@ -442,9 +498,12 @@ export function ObjectTypePropertyEditor({
           <p className="hl-text-muted">Select a property to edit its type, format, visibility, and backing column.</p>
         ) : (
           <>
-            <FormGroup label="API name" helperText="Programmatic property name (property_mapping key)">
-              <InputGroup className="hl-mono" value={selected.name} onChange={(e) => renameSelected(e.target.value)} />
-            </FormGroup>
+            <PropertyNameField
+              key={properties.indexOf(selected)}
+              name={selected.name}
+              isTaken={(candidate) => properties.some((p) => p !== selected && p.name === candidate)}
+              onRename={renameSelected}
+            />
             <FormGroup label="Backing column" helperText="Dataset column this property maps to">
               <InputGroup
                 className="hl-mono"
@@ -507,14 +566,11 @@ export function ObjectTypePropertyEditor({
                 ))}
               </div>
             </FormGroup>
-            <FormGroup label="Type classes" helperText="Bare tags or kind:name (e.g. display:media_url, display:icon)">
-              <InputGroup
-                className="hl-mono"
-                value={selected.typeClasses.join(", ")}
-                onChange={(e) => updateSelected({ typeClasses: parseTypeClassesInput(e.target.value) })}
-                placeholder="display:media_url, priority"
-              />
-            </FormGroup>
+            <TypeClassesField
+              key={properties.indexOf(selected)}
+              typeClasses={selected.typeClasses}
+              onChange={(typeClasses) => updateSelected({ typeClasses })}
+            />
 
             <FormGroup label="Base type kind">
               <HTMLSelect

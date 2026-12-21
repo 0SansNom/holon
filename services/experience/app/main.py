@@ -6,11 +6,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI
 
 from holon_common import (
-    CircuitBreaker,
     assert_production_posture,
     configure_json_logging,
     install_error_handlers,
@@ -23,6 +21,7 @@ from holon_common.correlation import instrument_correlation
 from holon_common.readiness import check_kafka_bootstrap, check_opa, check_postgres, check_spicedb, report_ready
 from holon_common.service_runtime import (
     boot_postgres,
+    flush_durable_audit,
     reset_durable_audit,
     start_principal_status,
     stop_principal_status,
@@ -44,33 +43,9 @@ from .deps import (
     _TIMEOUT_SECONDS,
 )
 from .routers import router as api_router
+from .routers import spa
 
 configure_json_logging(SERVICE_NAME)
-
-STATIC_DIR = Path(__file__).parent / "static"
-
-# Hashed Vite chunks under /assets/ can be cached forever. index.html and
-# unhashed files must revalidate — a cached shell after `npm run build`
-# points at deleted filenames.
-_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
-_HTML_CACHE_CONTROL = "no-cache, must-revalidate"
-_STATIC_ASSET_SUFFIXES = {
-    ".css",
-    ".eot",
-    ".gif",
-    ".ico",
-    ".jpeg",
-    ".jpg",
-    ".js",
-    ".json",
-    ".map",
-    ".png",
-    ".svg",
-    ".ttf",
-    ".webp",
-    ".woff",
-    ".woff2",
-}
 
 
 @asynccontextmanager
@@ -79,9 +54,8 @@ async def lifespan(app: FastAPI):
     app.state.client = httpx.AsyncClient(
         timeout=_TIMEOUT_SECONDS, limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
     )
-    app.state.breaker = CircuitBreaker(name="experience-proxy", failure_threshold=5, cooldown_seconds=30.0)
     deps.client = app.state.client
-    deps.breaker = app.state.breaker
+    deps.breakers.clear()
 
     # Experience-owned tables live in app/migrations/0000_baseline.sql.
     await boot_postgres(
@@ -119,6 +93,7 @@ async def lifespan(app: FastAPI):
 
     yield
     await stop_principal_status(status_handle)
+    await flush_durable_audit()
     await app.state.pool.close()
     await app.state.client.aclose()
 
@@ -154,28 +129,5 @@ async def ready() -> dict:
     )
 
 
-def _looks_like_static_asset(full_path: str) -> bool:
-    if full_path.startswith("assets/"):
-        return True
-    return Path(full_path).suffix.lower() in _STATIC_ASSET_SUFFIXES
-
-
-@app.get("/{full_path:path}")
-async def spa(full_path: str) -> FileResponse:
-    """SPA shell + static asset server.
-
-    Registered last so every real API route above wins the match first.
-    Serves the requested file if it exists under STATIC_DIR (built JS/CSS
-    chunks, favicon, ...); otherwise falls back to index.html so the
-    client-side router can render deep links (e.g. a hard refresh on
-    `/applications/foo`). Missing hashed assets return 404 — never HTML —
-    so a stale import does not execute the shell as a module.
-    """
-    index = STATIC_DIR / "index.html"
-    candidate = (STATIC_DIR / full_path).resolve()
-    if full_path and candidate.is_file() and STATIC_DIR.resolve() in candidate.parents:
-        cache = _ASSET_CACHE_CONTROL if full_path.startswith("assets/") else _HTML_CACHE_CONTROL
-        return FileResponse(candidate, headers={"Cache-Control": cache})
-    if _looks_like_static_asset(full_path):
-        raise HTTPException(status_code=404, detail="Not Found")
-    return FileResponse(index, headers={"Cache-Control": _HTML_CACHE_CONTROL})
+# Last: its catch-all must not shadow any API route above.
+app.include_router(spa.router)

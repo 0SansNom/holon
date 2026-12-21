@@ -16,15 +16,16 @@ sys.path.insert(0, str(REPO / "services" / "intelligence"))
 from app.model_registry import joblib_models_allowed  # noqa: E402
 
 
-def test_joblib_allowed_by_default_outside_production(monkeypatch) -> None:
+def test_joblib_refused_by_default_in_every_environment(monkeypatch) -> None:
+    monkeypatch.delenv("HOLON_ALLOW_JOBLIB_MODELS", raising=False)
+    for env in ("", "staging", "preprod", "production"):
+        monkeypatch.setenv("HOLON_ENV", env)
+        assert joblib_models_allowed() is False
+
+
+def test_joblib_allowed_only_when_explicitly_enabled(monkeypatch) -> None:
     monkeypatch.delenv("HOLON_ENV", raising=False)
-    monkeypatch.delenv("HOLON_ALLOW_JOBLIB_MODELS", raising=False)
-    assert joblib_models_allowed() is True
-
-
-def test_joblib_refused_in_production_unless_forced(monkeypatch) -> None:
-    monkeypatch.setenv("HOLON_ENV", "production")
-    monkeypatch.delenv("HOLON_ALLOW_JOBLIB_MODELS", raising=False)
+    monkeypatch.setenv("HOLON_ALLOW_JOBLIB_MODELS", "false")
     assert joblib_models_allowed() is False
     monkeypatch.setenv("HOLON_ALLOW_JOBLIB_MODELS", "true")
     assert joblib_models_allowed() is True

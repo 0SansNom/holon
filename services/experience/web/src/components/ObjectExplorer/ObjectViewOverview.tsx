@@ -41,7 +41,6 @@ export function ObjectViewOverview({
 }: {
   object: Record<string, unknown>;
   objectType?: ObjectType | null;
-  objectTypeName: string;
   maskedFields: string[];
   fkFieldTargets: Map<string, string>;
   formatsBySourceKey: Map<string, PropertyFormatRule>;

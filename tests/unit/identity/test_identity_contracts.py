@@ -946,18 +946,36 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     deps.authz.write_relationship = AsyncMock(side_effect=lambda **kwargs: writes.append(kwargs))
     deps.authz.delete_relationship = AsyncMock(side_effect=lambda **kwargs: deleted.append(kwargs))
 
+    ada = spicedb_object_id("hl:acme:global:user:ada")
+    read_calls: list[dict] = []
+
+    def _tuple(workspace: str, relation: str, *, subject: str = ada, subject_relation: str | None = None) -> dict:
+        tup = {
+            "resource": {"objectType": "workspace", "objectId": spicedb_object_id(f"hl:acme:global:workspace:{workspace}")},
+            "relation": relation,
+            "subject": {"object": {"objectType": "principal", "objectId": subject}},
+        }
+        if subject_relation:
+            tup["subject"]["optionalRelation"] = subject_relation
+        return tup
+
+    held_tuples = [
+        _tuple("old", "viewer"),
+        _tuple("ops", "editor"),
+        _tuple("old", "admin", subject="someone-else"),
+        _tuple("old", "editor", subject_relation="member"),
+    ]
+
     async def read_relationships(**kwargs):
-        urn = kwargs.get("resource_urn") or ""
-        if urn.endswith(":workspace:old") and kwargs.get("relation") == "viewer":
-            return [{
-                "subject": {
-                    "object": {
-                        "objectType": "principal",
-                        "objectId": spicedb_object_id("hl:acme:global:user:ada"),
-                    },
-                },
-            }]
-        return []
+        read_calls.append(kwargs)
+        if kwargs.get("resource_urn") is None:
+            assert kwargs["subject_urn"] == "hl:acme:global:user:ada"
+            return held_tuples
+        return [
+            t for t in held_tuples
+            if t["resource"]["objectId"] == spicedb_object_id(kwargs["resource_urn"])
+            and t["relation"] == kwargs.get("relation")
+        ]
 
     deps.authz.read_relationships = read_relationships
     monkeypatch.setattr(access_ops, "_enqueue_permission_event", AsyncMock())
@@ -1035,6 +1053,12 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     assert any(item["relation"] == "member" for item in writes)
     assert any(item["relation"] == "admin" for item in writes)
     assert any(item["relation"] == "viewer" and item["resource_urn"].endswith(":workspace:old") for item in deleted)
+    assert any(item["relation"] == "editor" and item["resource_urn"].endswith(":workspace:ops") for item in deleted)
+    assert len(deleted) == 2
+    # tenant#member at provisioning, one subject-filtered read for the sync,
+    # then one per workspace relation actually held or granted.
+    assert sum(1 for call in read_calls if call.get("resource_urn") is None) == 1
+    assert len(read_calls) == 5
 
     async def clash(_pool, **_kwargs):
         raise asyncpg.UniqueViolationError()

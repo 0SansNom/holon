@@ -14,6 +14,7 @@ import { BranchesDialog } from "./BranchesDialog";
 import { ActionTypeFormFields } from "./ActionTypeFormFields";
 import {
   actionTypeFormFromRecord,
+  buildActionTypeBranchDefinition,
   parseActionTypeJsonFields,
   type ActionTypeFormState,
   DEFAULT_ACTION_TYPE_FORM,
@@ -342,25 +343,7 @@ export function ActionTypeDetailPage() {
         <BranchesDialog
           kind="action_type"
           resourceName={actionType.name}
-          currentDefinition={{
-            target_object_type: actionType.target_object_type,
-            target_interface: actionType.target_interface,
-            required_permission: actionType.required_permission,
-            risk_level: actionType.risk_level,
-            description: actionType.description,
-            parameters: actionType.parameters,
-            edits: actionType.edits,
-            submission_criteria: actionType.submission_criteria,
-            function_side_effect: actionType.function_side_effect,
-            writeback_dataset: actionType.writeback_dataset,
-            edit_function: actionType.edit_function,
-            sections: actionType.sections,
-            type_classes: actionType.type_classes ?? [],
-            lifecycle_status: actionType.lifecycle_status,
-            deprecation_reason: actionType.deprecation_reason,
-            deprecation_deadline: actionType.deprecation_deadline,
-            replacement_urn: actionType.replacement_urn,
-          }}
+          currentDefinition={buildActionTypeBranchDefinition(actionType)}
           onClose={() => setBranching(false)}
         />
       )}

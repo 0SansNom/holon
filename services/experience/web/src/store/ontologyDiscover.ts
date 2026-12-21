@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { principalScopedStorage, scopeToPrincipal } from "./principalScoped";
 
 export type OntologyResourceKind =
   | "object_type"
@@ -53,8 +54,11 @@ export const useOntologyDiscoverStore = create<OntologyDiscoverState>()(
     }),
     {
       name: "hl-om-discover",
+      storage: principalScopedStorage,
       version: 1,
       partialize: (state) => ({ favorites: state.favorites, recent: state.recent }),
     },
   ),
 );
+
+scopeToPrincipal(useOntologyDiscoverStore);

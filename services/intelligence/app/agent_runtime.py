@@ -13,7 +13,7 @@ import asyncpg
 import httpx
 
 from .knowledge_urls import holon_url, ontology_url
-from holon_common import EventActor, EventEnvelope, build_urn, outbox
+from holon_common import EventActor, EventEnvelope, HolonError, build_urn, outbox
 from holon_common.correlation import current_correlation_id
 
 from . import tool_plugin_registry, tool_plugin_sandbox
@@ -51,6 +51,8 @@ async def create_session(
     system_prompt: Optional[str] = None,
 ) -> dict:
     max_chain_depth = min(max(1, max_chain_depth), 10)
+    if causation_depth < 0:
+        raise ValueError("causation_depth must not be negative")
     if chain_trigger and causation_depth > max_chain_depth:
         raise ValueError(
             f"refusing to start a chained agent session at causation_depth={causation_depth} "
@@ -150,6 +152,7 @@ async def _list_tools(
     knowledge_url: str,
     headers: dict,
     *,
+    tenant_id: str,
     allowed_tool_names: Optional[list[str]] = None,
 ) -> tuple[list[dict], dict[str, dict]]:
     """Compile allowed ontology actions and active tool plugins for an agent session."""
@@ -174,7 +177,7 @@ async def _list_tools(
             }
         )
 
-    for registration in await tool_plugin_registry.list_active_tool_plugins(pool):
+    for registration in await tool_plugin_registry.list_active_tool_plugins(pool, tenant_id):
         manifest = registration["manifest"]
         tool_name = manifest["tool_name"]
         by_tool_name[tool_name] = {"kind": "agent_tool_plugin", "manifest": manifest}
@@ -190,10 +193,23 @@ async def _list_tools(
     return tools, by_tool_name
 
 
-async def list_tools(pool: asyncpg.Pool, http: httpx.AsyncClient, knowledge_url: str, headers: dict) -> list[dict]:
+async def list_tools(
+    pool: asyncpg.Pool, http: httpx.AsyncClient, knowledge_url: str, headers: dict, *, tenant_id: str
+) -> list[dict]:
     """Return list of available agent tools and plugins."""
-    tools, _ = await _list_tools(pool, http, knowledge_url, headers)
+    tools, _ = await _list_tools(pool, http, knowledge_url, headers, tenant_id=tenant_id)
     return tools
+
+
+def _integer_instance_id(raw: Any) -> Optional[int]:
+    """The model supplies instance_id; anything but an integer could rewrite the action URL path."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
 
 
 async def _invoke_tool(http: httpx.AsyncClient, knowledge_url: str, headers: dict, entry: dict, tool_input: dict) -> dict:
@@ -210,7 +226,9 @@ async def _invoke_tool(http: httpx.AsyncClient, knowledge_url: str, headers: dic
     action = entry
     target_object_type = action["target_object_type"]
     local_name = action["name"].split(".", 1)[1]
-    instance_id = tool_input["instance_id"]
+    instance_id = _integer_instance_id(tool_input.get("instance_id"))
+    if instance_id is None:
+        return {"status_code": 400, "body": {"error": "instance_id must be an integer"}}
     response = await http.post(
         ontology_url(knowledge_url, f"/objects/{target_object_type}/{instance_id}/actions/{local_name}"),
         headers=headers,
@@ -262,14 +280,27 @@ async def _finish_session(pool: asyncpg.Pool, session: dict, status: str, consum
 
 
 async def run_turn(
-    pool: asyncpg.Pool, *, session_urn: str, user_message: str, knowledge_url: str, authorization: str, llm: LLMClient
+    pool: asyncpg.Pool,
+    *,
+    session_urn: str,
+    user_message: str,
+    knowledge_url: str,
+    authorization: str,
+    llm: LLMClient,
+    usage: Optional[dict] = None,
 ) -> dict:
     """Run one user message to completion (possibly several LLM/tool loops).
 
     Interactive sessions stay ``running`` so Agent App can send further
     turns with the same transcript. Chain-trigger sessions still close
     after one turn (automation listens for ``session_completed``).
+
+    ``usage["tokens"]`` is kept at the tokens this turn spent so far, so the
+    caller can charge them even when the turn is aborted or fails.
     """
+    if usage is None:
+        usage = {}
+    usage["tokens"] = 0
     session = await get_session(pool, session_urn)
     if session is None:
         raise ValueError(f"no agent_session found for {session_urn!r}")
@@ -279,91 +310,125 @@ async def run_turn(
         await _finish_session(pool, session, "aborted", session["consumed"])
         raise ValueError(f"session {session_urn} has expired (TTL)")
 
-    budget = session["budget"]
-    consumed = dict(session["consumed"])
-    system_prompt = session.get("system_prompt") or _SYSTEM_PROMPT
-
-    prior = await get_transcript(pool, session_urn)
-    messages = messages_from_transcript(prior)
-    await _record_turn(pool, session_urn, "user", {"text": user_message})
-    messages.append({"role": "user", "content": user_message})
-
-    headers = {"Authorization": authorization}
-    final_text = ""
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        tools, by_tool_name = await _list_tools(
-            pool, http, knowledge_url, headers, allowed_tool_names=session.get("allowed_tools")
-        )
-
-        while True:
-            if consumed["iterations"] >= budget["max_iterations"]:
-                await _finish_session(pool, session, "aborted", consumed)
-                raise ValueError(f"session {session_urn} exceeded max_iterations ({budget['max_iterations']})")
-
-            response = await llm.complete(system=system_prompt, messages=messages, max_tokens=1024, tools=tools)
-            consumed["iterations"] += 1
-            consumed["tokens"] += response.input_tokens + response.output_tokens
-            if consumed["tokens"] > budget["max_tokens"]:
-                await _finish_session(pool, session, "aborted", consumed)
-                raise ValueError(f"session {session_urn} exceeded max_tokens ({budget['max_tokens']})")
-
-            await _record_turn(pool, session_urn, "assistant", {"content_blocks": response.content_blocks})
-            messages.append({"role": "assistant", "content": response.content_blocks})
-
-            tool_use_blocks = [b for b in response.content_blocks if b.get("type") == "tool_use"]
-            if not tool_use_blocks:
-                final_text = response.text
-                break
-
-            tool_results = []
-            for block in tool_use_blocks:
-                if consumed["tool_calls"] >= budget["max_tool_calls"]:
-                    await _finish_session(pool, session, "aborted", consumed)
-                    raise ValueError(f"session {session_urn} exceeded max_tool_calls ({budget['max_tool_calls']})")
-                action = by_tool_name.get(block["name"])
-                result = (
-                    {"error": f"unknown tool {block['name']!r}"}
-                    if action is None
-                    else await _invoke_tool(http, knowledge_url, headers, action, block["input"])
-                )
-                consumed["tool_calls"] += 1
-                await _record_turn(pool, session_urn, "tool", {"tool_use_id": block["id"], "result": result})
-                tool_results.append({"type": "tool_result", "tool_use_id": block["id"], "content": json.dumps(result)})
-
-            messages.append({"role": "user", "content": tool_results})
-            await pool.execute(
-                "UPDATE agent_session SET consumed = $1::jsonb, updated_at = now() WHERE urn = $2",
-                json.dumps(consumed),
-                session_urn,
-            )
-
-    # Sliding TTL for interactive multi-turn chats.
-    new_expires = datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_TTL_SECONDS)
-    await pool.execute(
-        "UPDATE agent_session SET consumed = $1::jsonb, expires_at = $2, updated_at = now() WHERE urn = $3",
-        json.dumps(consumed),
-        new_expires,
+    locked = await pool.fetchrow(
+        """
+        UPDATE agent_session
+        SET turn_in_progress = TRUE, turn_started_at = now(), updated_at = now()
+        WHERE urn = $1 AND status = 'running'
+          AND (turn_in_progress = FALSE OR turn_started_at < now() - interval '15 minutes')
+        RETURNING consumed, turn_started_at
+        """,
         session_urn,
     )
+    if locked is None:
+        raise HolonError.conflict(
+            "SessionTurnInProgress",
+            f"another turn is already running for session {session_urn}",
+        )
+    lock_token = locked["turn_started_at"]
 
-    # Chain-trigger sessions are one-shot: automation consumes session_completed.
-    if session.get("chain_trigger"):
-        await _finish_session(pool, session, "completed", consumed)
+    budget = session["budget"]
+    consumed = dict(json.loads(locked["consumed"]) if isinstance(locked["consumed"], str) else locked["consumed"])
+    turn_input_tokens = 0
+    turn_output_tokens = 0
+    system_prompt = session.get("system_prompt") or _SYSTEM_PROMPT
+
+    try:
+        prior = await get_transcript(pool, session_urn)
+        messages = messages_from_transcript(prior)
+        await _record_turn(pool, session_urn, "user", {"text": user_message})
+        messages.append({"role": "user", "content": user_message})
+
+        headers = {"Authorization": authorization}
+        final_text = ""
+        async with httpx.AsyncClient(timeout=15.0) as http:
+            tools, by_tool_name = await _list_tools(
+                pool, http, knowledge_url, headers,
+                tenant_id=session.get("tenant_id"), allowed_tool_names=session.get("allowed_tools"),
+            )
+
+            while True:
+                if consumed["iterations"] >= budget["max_iterations"]:
+                    await _finish_session(pool, session, "aborted", consumed)
+                    raise ValueError(f"session {session_urn} exceeded max_iterations ({budget['max_iterations']})")
+
+                response = await llm.complete(system=system_prompt, messages=messages, max_tokens=1024, tools=tools)
+                consumed["iterations"] += 1
+                turn_input_tokens += int(response.input_tokens or 0)
+                turn_output_tokens += int(response.output_tokens or 0)
+                spent = int(response.input_tokens or 0) + int(response.output_tokens or 0)
+                consumed["tokens"] += spent
+                usage["tokens"] += spent
+                if consumed["tokens"] > budget["max_tokens"]:
+                    await _finish_session(pool, session, "aborted", consumed)
+                    raise ValueError(f"session {session_urn} exceeded max_tokens ({budget['max_tokens']})")
+
+                await _record_turn(pool, session_urn, "assistant", {"content_blocks": response.content_blocks})
+                messages.append({"role": "assistant", "content": response.content_blocks})
+
+                tool_use_blocks = [b for b in response.content_blocks if b.get("type") == "tool_use"]
+                if not tool_use_blocks:
+                    final_text = response.text
+                    break
+
+                tool_results = []
+                for block in tool_use_blocks:
+                    if consumed["tool_calls"] >= budget["max_tool_calls"]:
+                        await _finish_session(pool, session, "aborted", consumed)
+                        raise ValueError(f"session {session_urn} exceeded max_tool_calls ({budget['max_tool_calls']})")
+                    action = by_tool_name.get(block["name"])
+                    result = (
+                        {"error": f"unknown tool {block['name']!r}"}
+                        if action is None
+                        else await _invoke_tool(http, knowledge_url, headers, action, block["input"])
+                    )
+                    consumed["tool_calls"] += 1
+                    await _record_turn(pool, session_urn, "tool", {"tool_use_id": block["id"], "result": result})
+                    tool_results.append({"type": "tool_result", "tool_use_id": block["id"], "content": json.dumps(result)})
+
+                messages.append({"role": "user", "content": tool_results})
+                await pool.execute(
+                    "UPDATE agent_session SET consumed = $1::jsonb, updated_at = now() WHERE urn = $2",
+                    json.dumps(consumed),
+                    session_urn,
+                )
+
+        # Sliding TTL for interactive multi-turn chats.
+        new_expires = datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_TTL_SECONDS)
+        await pool.execute(
+            "UPDATE agent_session SET consumed = $1::jsonb, expires_at = $2, updated_at = now() WHERE urn = $3",
+            json.dumps(consumed),
+            new_expires,
+            session_urn,
+        )
+
+        # Chain-trigger sessions are one-shot: automation consumes session_completed.
+        if session.get("chain_trigger"):
+            await _finish_session(pool, session, "completed", consumed)
+            return {
+                "sessionUrn": session_urn,
+                "status": "completed",
+                "sessionStatus": "completed",
+                "text": final_text,
+                "consumed": consumed,
+                "tokens": {"input": turn_input_tokens, "output": turn_output_tokens},
+            }
+
         return {
             "sessionUrn": session_urn,
             "status": "completed",
-            "sessionStatus": "completed",
+            "sessionStatus": "running",
             "text": final_text,
             "consumed": consumed,
+            "tokens": {"input": turn_input_tokens, "output": turn_output_tokens},
         }
-
-    return {
-        "sessionUrn": session_urn,
-        "status": "completed",
-        "sessionStatus": "running",
-        "text": final_text,
-        "consumed": consumed,
-    }
+    finally:
+        await pool.execute(
+            "UPDATE agent_session SET turn_in_progress = FALSE, turn_started_at = NULL, updated_at = now() "
+            "WHERE urn = $1 AND turn_started_at = $2",
+            session_urn,
+            lock_token,
+        )
 
 
 async def replay_session(pool: asyncpg.Pool, *, session_urn: str, llm: LLMClient) -> dict:
@@ -389,6 +454,10 @@ async def replay_session(pool: asyncpg.Pool, *, session_urn: str, llm: LLMClient
         "sessionUrn": session_urn,
         "originalText": original_text,
         "replayedText": response.text,
+        "tokens": {
+            "input": int(response.input_tokens or 0),
+            "output": int(response.output_tokens or 0),
+        },
         "note": "LLM output is not guaranteed byte-identical — "
         "this proves the pinned context/prompt was faithfully reconstructed, not text equality.",
     }

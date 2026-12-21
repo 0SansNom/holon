@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { principalScopedStorage, scopeToPrincipal } from "./principalScoped";
 import {
   normalizeExploration,
   normalizeObjectList,
@@ -51,6 +52,7 @@ export const useObjectExplorerViewsStore = create<ObjectExplorerViewsState>()(
     }),
     {
       name: "hl-oe-saved-views",
+      storage: principalScopedStorage,
       version: 1,
       partialize: (state) => ({ explorations: state.explorations, lists: state.lists }),
       migrate: (persisted) => {
@@ -67,3 +69,5 @@ export const useObjectExplorerViewsStore = create<ObjectExplorerViewsState>()(
     },
   ),
 );
+
+scopeToPrincipal(useObjectExplorerViewsStore);

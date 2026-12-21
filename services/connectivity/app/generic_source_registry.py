@@ -18,6 +18,7 @@ from app.source_registry_base import (
     SourceConfigError,
     SourceFetchError as SourceFetchError,
     assert_dataset_available,
+    cursor_reset_assignments,
 )
 from holon_common.connector_safety import (
     ConnectorSafetyError,
@@ -266,7 +267,7 @@ async def register_source(
     )
 
     await pool.execute(
-        """
+        f"""
         INSERT INTO generic_rest_source
             (tenant_id, name, workspace_id, base_url, auth_header_name, auth_header_value, record_path, next_page_path,
              connection_name, schedule_interval_minutes, cursor_property, incremental_param, status, created_by_urn)
@@ -283,7 +284,8 @@ async def register_source(
             schedule_interval_minutes = EXCLUDED.schedule_interval_minutes,
             cursor_property = EXCLUDED.cursor_property,
             incremental_param = EXCLUDED.incremental_param,
-            -- Preserve system-managed last_cursor_value during edit.
+            -- Resume state survives an edit unless what the source reads changed.
+            {cursor_reset_assignments("generic_rest_source")},
             status = 'active'
         """,
         tenant_id, name, workspace_id, base_url, auth_header_name, auth_header_value, record_path, next_page_path,
