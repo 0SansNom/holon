@@ -4,6 +4,7 @@ import { CONNECTIVITY_URL } from "./config";
 export interface GenericSource {
   tenant_id: string;
   name: string;
+  workspace_id: string;
   base_url: string;
   auth_header_name: string | null;
   has_auth_header_value: boolean;
