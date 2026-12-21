@@ -65,13 +65,42 @@ function metaFromSpt(spt: SharedPropertyType): MetaState {
   };
 }
 
-function serializeFormat(meta: MetaState): PropertyFormatRule | null {
-  if (meta.formatKind === "currency") return { kind: "currency", currency: meta.formatCurrency || "EUR" };
-  if (meta.formatKind === "numeric") return { kind: "numeric", style: "decimal" };
-  if (meta.formatKind === "datetime") return { kind: "datetime", style: meta.formatDatetimeStyle };
+export function serializeFormat(
+  meta: MetaState,
+  existingFormat?: PropertyFormatRule | null,
+): PropertyFormatRule | null {
+  if (meta.formatKind === "currency") {
+    const currency = meta.formatCurrency || "EUR";
+    if (existingFormat?.kind === "currency") {
+      return { ...existingFormat, kind: "currency", currency };
+    }
+    return { kind: "currency", currency };
+  }
+  if (meta.formatKind === "numeric") {
+    if (existingFormat?.kind === "numeric") {
+      return { ...existingFormat, kind: "numeric" };
+    }
+    return { kind: "numeric", style: "decimal" };
+  }
+  if (meta.formatKind === "datetime") {
+    if (existingFormat?.kind === "datetime") {
+      return { ...existingFormat, kind: "datetime", style: meta.formatDatetimeStyle };
+    }
+    return { kind: "datetime", style: meta.formatDatetimeStyle };
+  }
   if (meta.formatKind === "principal") return { kind: "principal" };
-  if (meta.formatKind === "resource-link") return { kind: "resource-link", resourceType: "object-type" };
-  if (meta.formatKind === "badge") return { kind: "badge", colors: {} };
+  if (meta.formatKind === "resource-link") {
+    if (existingFormat?.kind === "resource-link") {
+      return { ...existingFormat, kind: "resource-link" };
+    }
+    return { kind: "resource-link", resourceType: "object-type" };
+  }
+  if (meta.formatKind === "badge") {
+    if (existingFormat?.kind === "badge") {
+      return { ...existingFormat, kind: "badge" };
+    }
+    return { kind: "badge", colors: {} };
+  }
   return null;
 }
 
@@ -380,7 +409,9 @@ export function SharedPropertyTypesTab() {
     isPending: editPending,
   } = useAsyncAction(async () => {
     if (!editing) return;
-    const format = serializeFormat(editMeta);
+    const existingFormat = editing.property_format ?? null;
+    const format = serializeFormat(editMeta, existingFormat);
+    const formatChanged = JSON.stringify(format) !== JSON.stringify(existingFormat);
     const previousProject = editing.project_urn ?? "";
     await updateSharedPropertyType.mutateAsync({
       apiName: editing.api_name,
@@ -391,8 +422,12 @@ export function SharedPropertyTypesTab() {
         render_hints: editMeta.renderHints,
         type_classes: parseTypeClassesInput(editMeta.typeClasses),
         aliases: parseAliasesInput(editMeta.aliases),
-        property_format: format ?? undefined,
-        clear_property_format: format === null,
+        ...(formatChanged
+          ? {
+              property_format: format ?? undefined,
+              clear_property_format: format === null,
+            }
+          : {}),
         project_urn: editProjectUrn || undefined,
         clear_project_urn: !editProjectUrn && !!previousProject,
       },

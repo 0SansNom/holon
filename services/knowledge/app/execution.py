@@ -353,10 +353,12 @@ def _dataset_name(dataset_urn: str) -> str:
     return dataset_urn.rsplit(":", 1)[-1]
 
 
-async def _latest_version(pool: asyncpg.Pool, dataset_urn: str, what: str) -> tuple[str, Optional[int]]:
+async def _latest_version(
+    pool: asyncpg.Pool, dataset_urn: str, what: str, *, tenant_id: str | None = None
+) -> tuple[str, Optional[int]]:
     """The latest catalogued version and its snapshot: a plan reads that
     snapshot, not whatever the table holds now, so its hash and replay agree."""
-    version_urn = await catalog.latest_dataset_version_urn(pool, dataset_urn)
+    version_urn = await catalog.latest_dataset_version_urn(pool, dataset_urn, tenant_id=tenant_id)
     if version_urn is None:
         raise ValueError(f"{what} has never been synced — nothing to execute against")
     version = await catalog.get_dataset_version_by_urn(pool, version_urn)
@@ -430,7 +432,7 @@ async def get_or_execute(
         raise ValueError(f"unknown ObjectType: {object_type_name}")
     dataset_name = _dataset_name(object_type_row["source_dataset_urn"])
     dataset_version_urn, snapshot_id = await _latest_version(
-        pool, object_type_row["source_dataset_urn"], object_type_name
+        pool, object_type_row["source_dataset_urn"], object_type_name, tenant_id=tenant_id
     )
 
     target_dataset_name = target_dataset_version_urn = target_id_column = None
@@ -476,7 +478,7 @@ async def get_or_execute(
             raise ValueError(f"unknown ObjectType: {target_object_type_name}")
         target_dataset_name = _dataset_name(target_object_type_row["source_dataset_urn"])
         target_dataset_version_urn, target_snapshot_id = await _latest_version(
-            pool, target_object_type_row["source_dataset_urn"], target_object_type_name
+            pool, target_object_type_row["source_dataset_urn"], target_object_type_name, tenant_id=tenant_id
         )
         target_id_column = ontology.primary_key_column(target_object_type_row)
 
@@ -505,7 +507,7 @@ async def get_or_execute(
                 )
             bridge_dataset_name = _dataset_name(bridge_dataset_urn)
             bridge_dataset_version_urn, bridge_snapshot_id = await _latest_version(
-                pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}"
+                pool, bridge_dataset_urn, f"bridge dataset {bridge_dataset_name!r}", tenant_id=tenant_id
             )
             source_column = source_id_column
             hash_fields = {

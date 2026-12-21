@@ -80,3 +80,14 @@ def test_bearer_token_parsing() -> None:
 
 def test_function_backed_actions_with_no_static_edits_are_not_refused(monkeypatch) -> None:
     _check(monkeypatch, httpx.Response(200, json={"allowed_properties": {}}), edits=[])
+
+
+@pytest.mark.parametrize("name", [None, "", "orders", "sales.orders_v2"])
+def test_valid_writeback_dataset_names_pass(name) -> None:
+    assert writeback_targets.validate_writeback_dataset(name) == name
+
+
+@pytest.mark.parametrize("name", ["1orders", "a/b", "a..b", "x" * 129])
+def test_invalid_writeback_dataset_names_are_refused(name) -> None:
+    with pytest.raises(ValueError, match="invalid writeback_dataset"):
+        writeback_targets.validate_writeback_dataset(name)

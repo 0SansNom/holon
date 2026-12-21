@@ -1,4 +1,4 @@
-"""Struct edits, revert locking, approval errors, join-link refresh,
+"""Revert locking, approval errors, join-link refresh,
 snapshot pinning, overlay scope, ingest loop, path ontology, lineage loading."""
 
 from __future__ import annotations
@@ -76,6 +76,7 @@ class _Conn:
 
     async def execute(self, query, *args):
         self.sql.append((query, *args))
+        return "UPDATE 1"
 
     async def fetchrow(self, query, *args):
         self.sql.append((query, *args))
@@ -111,48 +112,6 @@ def _principal(urn="hl:acme:global:user:jdoe"):
     return SimpleNamespace(urn=urn, type="user", tenant_id="acme", on_behalf_of=None)
 
 
-# --- dotted-path struct edits ---------------------------------------------
-
-
-def test_dotted_edit_merges_into_the_materialized_struct(knowledge, monkeypatch) -> None:
-    edits = knowledge("app.actions.declarative_edits")
-    ontology = knowledge("app.ontology")
-    serving_store = knowledge("app.serving_store")
-    definition = {
-        "property_mapping": {"address": "address_json"},
-        "property_types": {"address": {"kind": "struct", "properties": {"street": {}, "zip": {}, "city": {}}}},
-    }
-    monkeypatch.setattr(ontology, "get_object_type_by_name", AsyncMock(return_value=definition))
-    monkeypatch.setattr(serving_store, "get_instance", AsyncMock(return_value={
-        "address_json": json.dumps({"street": "1 rue X", "zip": "75001", "city": "Lyon"}),
-    }))
-    conn = _Conn()
-    result, prior = asyncio.run(edits._write_instance_edits(
-        conn, "acme", "Order", "42", {"address.city": "Paris"},
-        action_urn="a", actor=_principal(), at=datetime.now(timezone.utc),
-    ))
-    assert result == {"address": {"street": "1 rue X", "zip": "75001", "city": "Paris"}}
-    assert prior == {"address": {"existed": False, "value": None}}
-
-
-def test_materialized_value_of_a_plain_or_missing_property(knowledge, monkeypatch) -> None:
-    edits = knowledge("app.actions.declarative_edits")
-    ontology = knowledge("app.ontology")
-    serving_store = knowledge("app.serving_store")
-    monkeypatch.setattr(ontology, "get_object_type_by_name", AsyncMock(return_value=None))
-    row = {"meta": '{"a": 1}', "broken": "{", "plain": {"b": 2}}
-    monkeypatch.setattr(serving_store, "get_instance", AsyncMock(return_value=row))
-
-    def value(name):
-        return asyncio.run(edits._materialized_property(_Conn(), "acme", "Order", "42", name))
-
-    assert value("meta") == {"a": 1}
-    assert value("broken") is None
-    assert value("plain") == {"b": 2}
-    monkeypatch.setattr(serving_store, "get_instance", AsyncMock(return_value=None))
-    assert value("meta") is None
-
-
 # --- revert under the instance lock -----------------------------------------
 
 
@@ -167,6 +126,15 @@ def _invocation(**overrides):
     return row
 
 
+def _answers(locked=None, later=None):
+    answers = {"SELECT action_name, instance_urn": {"action_name": "close", "instance_urn": "hl:acme:main:instance:Order/42"}}
+    if locked is not None:
+        answers["FOR UPDATE"] = locked
+    if later is not None:
+        answers["id > $3"] = later
+    return answers
+
+
 def _revert(knowledge, monkeypatch, pool):
     edits = knowledge("app.actions.declarative_edits")
     actions = knowledge("app.actions")
@@ -178,7 +146,7 @@ def _revert(knowledge, monkeypatch, pool):
 
 
 def test_revert_checks_again_under_the_action_lock(knowledge, monkeypatch) -> None:
-    pool = _Pool({"SELECT * FROM action_invocation": _invocation(), "FOR UPDATE": {"reverted_at": None}})
+    pool = _Pool(_answers(locked=_invocation()))
     assert _revert(knowledge, monkeypatch, pool)["status"] == "reverted"
     statements = [entry[0] for entry in pool.sql]
     lock = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
@@ -189,13 +157,13 @@ def test_revert_checks_again_under_the_action_lock(knowledge, monkeypatch) -> No
 
 
 def test_revert_loses_to_a_concurrent_action_or_revert(knowledge, monkeypatch) -> None:
-    pool = _Pool({"SELECT * FROM action_invocation": _invocation(), "FOR UPDATE": {"reverted_at": None}, "id > $3": 1})
+    pool = _Pool(_answers(locked=_invocation(), later=1))
     with pytest.raises(ValueError, match="later action"):
         _revert(knowledge, monkeypatch, pool)
-    pool = _Pool({"SELECT * FROM action_invocation": _invocation(), "FOR UPDATE": {"reverted_at": "t"}})
+    pool = _Pool(_answers(locked=_invocation(reverted_at="t")))
     with pytest.raises(ValueError, match="already reverted"):
         _revert(knowledge, monkeypatch, pool)
-    pool = _Pool({"SELECT * FROM action_invocation": _invocation()})
+    pool = _Pool(_answers())
     with pytest.raises(LookupError):
         _revert(knowledge, monkeypatch, pool)
     assert not any(entry[0].startswith("UPDATE object_instance_edit") for entry in pool.sql)

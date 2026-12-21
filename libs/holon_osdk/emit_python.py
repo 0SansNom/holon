@@ -72,6 +72,19 @@ def _python_type_for(
     raise ValueError(f"unknown property_types kind: {prop.kind!r}")
 
 
+def _escape_comment(text: str) -> str:
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _escape_docstring(text: str) -> str:
+    return (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+    )
+
+
 def _field_comment(prop: PropertyType, shared_property_types: dict[str, SharedPropertyType]) -> str:
     """A Shared Property Type's `display_name`/`description` has no
     other place to surface in a dataclass field — an inline comment is
@@ -83,7 +96,7 @@ def _field_comment(prop: PropertyType, shared_property_types: dict[str, SharedPr
         return ""
     spt = shared_property_types[prop.shared_property_type]
     text = spt.display_name + (f" — {spt.description}" if spt.description else "")
-    return f"  # {text}"
+    return f"  # {_escape_comment(text)}"
 
 
 def _emit_object_type(
@@ -118,7 +131,7 @@ def _emit_object_type(
             field_lines.append(f"    {property_name}: Optional[{python_type}] = None{_field_comment(prop, shared_property_types)}")
 
     body = "\n".join(field_lines) or "    pass"
-    class_def = f'@dataclass\nclass {object_type.name}:\n    """{object_type.description}"""\n\n{body}\n'
+    class_def = f'@dataclass\nclass {object_type.name}:\n    """{_escape_docstring(object_type.description)}"""\n\n{body}\n'
     return "\n".join(struct_classes) + class_def
 
 
@@ -143,7 +156,7 @@ def _emit_action_function(action: ActionTypeSchema) -> str:
     return (
         f"def {function_name}(client: HolonClient, knowledge_url: str, token: str, instance_id: str, "
         f"*, reason: str{signature_tail}) -> dict:\n"
-        f'    """{action.description}"""\n'
+        f'    """{_escape_docstring(action.description)}"""\n'
         # `_status`/`_result`, not `status`/`result` — a declarative
         # Action's own parameter can itself be named "status", so the
         # HTTP response's own unpacking must use names no ontology
@@ -244,9 +257,9 @@ def _emit_ontology_interface(
         py_type = _python_type_for(prop, value_types, shared_property_types)
         comment = _field_comment(prop, shared_property_types)
         field_lines.append(f"    {prop_name}: Optional[{py_type}] = None{comment}")
-    doc_bits = [iface.description] if iface.description else []
+    doc_bits = [_escape_docstring(iface.description)] if iface.description else []
     if iface.parent_interfaces:
-        doc_bits.append(f"extends {', '.join(iface.parent_interfaces)}")
+        doc_bits.append(f"extends {', '.join(_escape_docstring(p) for p in iface.parent_interfaces)}")
     doc = f'    """{" — ".join(doc_bits)}"""\n' if doc_bits else ""
     class_block = (
         f"@dataclass\n"

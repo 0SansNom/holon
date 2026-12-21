@@ -67,12 +67,21 @@ async def get_dataset_version_by_urn(pool: asyncpg.Pool, dataset_version_urn: st
     row = await pool.fetchrow("SELECT * FROM dataset_version WHERE urn = $1", dataset_version_urn)
     return dict(row) if row else None
 
-async def latest_dataset_version_urn(pool: asyncpg.Pool, dataset_urn: str) -> str | None:
+async def latest_dataset_version_urn(
+    pool: asyncpg.Pool, dataset_urn: str, *, tenant_id: str | None = None
+) -> str | None:
     """Fetch the URN of the latest version for a dataset."""
-    row = await pool.fetchrow(
-        "SELECT urn FROM dataset_version WHERE dataset_urn = $1 ORDER BY created_at DESC LIMIT 1",
-        dataset_urn,
-    )
+    if tenant_id is not None:
+        row = await pool.fetchrow(
+            "SELECT urn FROM dataset_version WHERE tenant_id = $1 AND dataset_urn = $2 ORDER BY created_at DESC LIMIT 1",
+            tenant_id,
+            dataset_urn,
+        )
+    else:
+        row = await pool.fetchrow(
+            "SELECT urn FROM dataset_version WHERE dataset_urn = $1 ORDER BY created_at DESC LIMIT 1",
+            dataset_urn,
+        )
     return row["urn"] if row else None
 
 async def list_dataset_versions(pool: asyncpg.Pool, tenant_id: str, dataset_urn: str) -> list[dict]:

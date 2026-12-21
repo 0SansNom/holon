@@ -111,7 +111,7 @@ spec:
         - protocol: TCP
           port: 443
     {{- end }}
-    {{- else if .Values.networkPolicy.intelligence.allowPublicHttps | default true }}
+    {{- else if or (kindIs "invalid" .Values.networkPolicy.intelligence.allowPublicHttps) .Values.networkPolicy.intelligence.allowPublicHttps }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

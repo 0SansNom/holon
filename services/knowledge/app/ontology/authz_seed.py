@@ -219,6 +219,8 @@ async def ensure_authz_seeded_all(
         tenant: global_parent_workspace(workspaces, default_workspace)
         for tenant, workspaces in by_tenant.items()
     }
+    for tenant, parent_ws in global_parent_by_tenant.items():
+        pairs.add((tenant, parent_ws))
     for tenant, workspace in sorted(pairs):
         await ensure_authz_seeded(
             client,
