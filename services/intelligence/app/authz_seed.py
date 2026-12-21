@@ -89,7 +89,7 @@ async def ensure_authz_seeded(client: PermissionClient, pool: asyncpg.Pool) -> N
         for row in await conn.fetch("SELECT urn, tenant_id FROM agent_session"):
             sessions.append(dict(row))
         for row in await conn.fetch(
-            "SELECT name FROM plugin_registration WHERE plugin_type = 'agent_tool'"
+            "SELECT name, tenant_id FROM plugin_registration WHERE plugin_type = 'agent_tool'"
         ):
             plugins.append(dict(row))
         for row in await conn.fetch("SELECT name, tenant_id FROM model_registration"):
@@ -109,11 +109,10 @@ async def ensure_authz_seeded(client: PermissionClient, pool: asyncpg.Pool) -> N
                 "authz seed failed for agent_session urn=%s", row["urn"]
             )
 
-    # Tool plugins are tenant-global registrations; seed under the process tenant.
     for row in plugins:
         try:
             await seed_tool_plugin_parent_workspace(
-                client, tenant_id=TENANT_ID, name=row["name"]
+                client, tenant_id=row.get("tenant_id") or TENANT_ID, name=row["name"]
             )
         except Exception:
             failed += 1

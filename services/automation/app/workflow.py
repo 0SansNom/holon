@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from urllib.parse import quote
 import uuid
 from typing import Optional
@@ -36,6 +37,13 @@ logger = logging.getLogger("automation.workflow")
 _TIMEOUT_SECONDS = 10.0
 
 WRITEBACK_FAILURE_SENTINEL = "__simulate_failure__"
+FAILURE_HOOK_ENV = "HOLON_AUTOMATION_FAILURE_HOOK"
+
+
+def failure_hook_enabled() -> bool:
+    """The saga test hook needs an explicit opt-in and is never active in production."""
+    raw = (os.environ.get(FAILURE_HOOK_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes"} and not is_production()
 
 
 def _mint(principal: Principal, jwt_secret: str, *, ttl_seconds: int = 60) -> str:
@@ -185,8 +193,7 @@ async def _run_workflow(
     )
 
     try:
-        # Test failure sentinel hook — strictly disabled in production
-        if not is_production() and reason == WRITEBACK_FAILURE_SENTINEL:
+        if reason == WRITEBACK_FAILURE_SENTINEL and failure_hook_enabled():
             raise httpx.HTTPError("simulated downstream failure")
         await _notify_generic_write_target(
             client, connectivity_breaker,
@@ -243,6 +250,19 @@ async def _run_workflow(
         resource_urn=instance_urn,
         extra={"approval_id": approval_id, "action_name": action_name},
     )
+
+
+async def _record_failed_execution(
+    pool: asyncpg.Pool, *, tenant_id: str, approval_id: int, action_name: str, error: str
+) -> None:
+    try:
+        await pool.execute(
+            "INSERT INTO workflow_execution (tenant_id, approval_id, action_name, status, error) "
+            "VALUES ($1, $2, $3, 'failed', $4)",
+            tenant_id, approval_id, action_name, error,
+        )
+    except Exception:  # noqa: BLE001 — the DLQ copy is the durable record when Postgres is down
+        logger.exception("could not record failed workflow for approval %s", approval_id)
 
 
 async def consume_events(
@@ -337,6 +357,12 @@ async def consume_events(
                     break
 
             if last_transient_exc is not None:
+                approval_id = (event.payload or {}).get("approval_id")
+                if approval_id is not None:
+                    await _record_failed_execution(
+                        pool, tenant_id=event.tenant_id, approval_id=approval_id,
+                        action_name=str(event.payload.get("action_name", "")), error=str(last_transient_exc),
+                    )
                 dlq_attempt = 0
                 while not await consumer.quarantine_envelope(event, last_transient_exc):
                     delay = min(30.0, max(retry_base_delay, 0.1) * (2 ** min(dlq_attempt, 6)))

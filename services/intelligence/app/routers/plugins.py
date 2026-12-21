@@ -41,7 +41,8 @@ async def register_tool_plugin(
     async with httpx.AsyncClient(timeout=15.0) as http:
         try:
             registration = await tool_plugin_registry.register_tool_plugin(
-                deps.pool, http, entry_point=body.entry_point, knowledge_url=KNOWLEDGE_URL,
+                deps.pool, http, tenant_id=principal.tenant_id, entry_point=body.entry_point,
+                knowledge_url=KNOWLEDGE_URL,
                 headers={"Authorization": authorization},
             )
         except ValueError as exc:
@@ -52,7 +53,9 @@ async def register_tool_plugin(
     name = registration["name"]
 
     async def _compensate():
-        await deps.pool.execute("DELETE FROM plugin_registration WHERE name = $1", name)
+        await deps.pool.execute(
+            "DELETE FROM plugin_registration WHERE tenant_id = $1 AND name = $2", principal.tenant_id, name
+        )
 
     await _seed_tool_plugin_authz(
         tenant_id=principal.tenant_id, name=name, compensate_delete=_compensate
@@ -74,7 +77,7 @@ async def register_tool_plugin(
 
 @router.get("/tool-plugins/{name}")
 async def get_tool_plugin(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, name)
+    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, principal.tenant_id, name)
     if registration is None:
         raise tool_plugin_not_found(name)
     await _authorize_tool_plugin(principal, "read", name=name)
@@ -84,20 +87,20 @@ async def get_tool_plugin(name: str, principal: Principal = Depends(current_prin
 @router.post("/tool-plugins/{name}/disable")
 async def disable_tool_plugin(name: str, principal: Principal = Depends(current_principal)) -> dict:
     require_intelligence_enabled()
-    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, name)
+    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, principal.tenant_id, name)
     if registration is None:
         raise tool_plugin_not_found(name)
     await _authorize_tool_plugin(principal, "write", name=name)
-    return await tool_plugin_registry.set_tool_plugin_status(deps.pool, name, "disabled")
+    return await tool_plugin_registry.set_tool_plugin_status(deps.pool, principal.tenant_id, name, "disabled")
 
 
 @router.post("/tool-plugins/{name}/enable")
 async def enable_tool_plugin(name: str, principal: Principal = Depends(current_principal)) -> dict:
     require_intelligence_enabled()
-    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, name)
+    registration = await tool_plugin_registry.get_tool_plugin_registration(deps.pool, principal.tenant_id, name)
     if registration is None:
         raise tool_plugin_not_found(name)
     await _authorize_tool_plugin(principal, "write", name=name)
-    return await tool_plugin_registry.set_tool_plugin_status(deps.pool, name, "active")
+    return await tool_plugin_registry.set_tool_plugin_status(deps.pool, principal.tenant_id, name, "active")
 
 

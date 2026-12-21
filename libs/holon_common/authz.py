@@ -224,7 +224,12 @@ class PermissionClient:
         response.raise_for_status()
 
     async def read_relationships(
-        self, *, resource_type: str, resource_urn: str, relation: Optional[str] = None
+        self,
+        *,
+        resource_type: str,
+        resource_urn: Optional[str] = None,
+        relation: Optional[str] = None,
+        subject_urn: Optional[str] = None,
     ) -> list[dict]:
         """Enumerates existing relationships for a resource — used by
         project re-scoping (`_link_object_type_to_project`) to find and
@@ -240,11 +245,17 @@ class PermissionClient:
         "is the revocation effective?" view, and `check_rebac` already
         pays the same fully-consistent cost for every decision.
         """
-        relationship_filter: dict[str, Any] = {
-            "resourceType": resource_type, "optionalResourceId": _object_id(resource_urn)
-        }
+        relationship_filter: dict[str, Any] = {"resourceType": resource_type}
+        if resource_urn is not None:
+            relationship_filter["optionalResourceId"] = _object_id(resource_urn)
         if relation is not None:
             relationship_filter["optionalRelation"] = relation
+        if subject_urn is not None:
+            # Only this principal's tuples: SpiceDB uses the subject index
+            # instead of scanning every subject of the resource.
+            relationship_filter["optionalSubjectFilter"] = {
+                "subjectType": "principal", "optionalSubjectId": spicedb_object_id(subject_urn)
+            }
         response = await self._client.post(
             f"{self._spicedb_url}/v1/relationships/read",
             headers=self._spicedb_headers,
