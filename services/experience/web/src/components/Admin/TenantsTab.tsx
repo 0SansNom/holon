@@ -1,19 +1,22 @@
 import { useMemo, useState } from "react";
-import { Button, Card, Dialog, DialogBody, DialogFooter, FormGroup, InputGroup, Tag } from "@blueprintjs/core";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import {
-  useCreateTenant,
-  useCreateWorkspace,
-  useTenants,
-  useWorkspaces,
-} from "../../api/hooks";
+import { Button, Callout, Card, Dialog, DialogBody, DialogFooter, FormGroup, InputGroup, Tag } from "@blueprintjs/core";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import { useCreateTenant, useCreateWorkspace, useWorkspaces } from "../../api/hooks";
+import { queryKeys } from "../../api/queryKeys";
 import { identityApi } from "../../api/identity";
-import { ApiError } from "../../api/client";
+import { ApiError, getErrorMessage } from "../../api/client";
 import { CardGrid, ErrorCallout } from "../common/ListPrimitives";
+import { RegistryTabSkeleton } from "../common/Skeleton";
 import { OntologyTabHeader } from "../Ontology/OntologyTabLayout";
 
 export function TenantsTab() {
-  const { data } = useTenants();
+  // Not suspense: GET /tenants is bootstrap-admin only, and a 403 is an expected answer here.
+  const { data, error: loadError, isPending } = useQuery({
+    queryKey: queryKeys.tenants(),
+    queryFn: identityApi.listTenants,
+    retry: (count, err) => !(err instanceof ApiError && err.status === 403) && count < 3,
+  });
+  const forbidden = loadError instanceof ApiError && loadError.status === 403;
   const create = useCreateTenant();
   const [open, setOpen] = useState(false);
   const [tenantId, setTenantId] = useState("");
@@ -42,9 +45,18 @@ export function TenantsTab() {
           </>
         }
       />
-      <Button intent="primary" icon="plus" className="hl-mb-sm" onClick={() => setOpen(true)}>
-        Create tenant
-      </Button>
+      {forbidden && (
+        <Callout intent="primary" icon="lock">
+          Only the bootstrap workspace administrator can list and create tenants.
+        </Callout>
+      )}
+      {loadError && !forbidden && <ErrorCallout>{getErrorMessage(loadError)}</ErrorCallout>}
+      {isPending && <RegistryTabSkeleton />}
+      {data && (
+        <Button intent="primary" icon="plus" className="hl-mb-sm" onClick={() => setOpen(true)}>
+          Create tenant
+        </Button>
+      )}
       <CardGrid minWidth={280}>
         {(data ?? []).map((t) => (
           <Card key={t.tenant_id}>
