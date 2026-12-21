@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import logging
 import os
 from typing import Any, Optional
@@ -49,8 +50,22 @@ def _require_joblib_allowed() -> None:
         )
 
 
-def _artifact_key(name: str, version: str) -> str:
-    return f"models/{name}/{version}/model.joblib"
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_model_segment(value: str, *, field: str) -> str:
+    if not isinstance(value, str) or not _SAFE_SEGMENT_RE.fullmatch(value) or ".." in value:
+        raise ValueError(
+            f"invalid {field} {value!r} — must match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}} without '..'"
+        )
+    return value
+
+
+def _artifact_key(tenant_id: str, name: str, version: str) -> str:
+    safe_tenant = validate_model_segment(tenant_id, field="tenant_id")
+    safe_name = validate_model_segment(name, field="name")
+    safe_version = validate_model_segment(version, field="version")
+    return f"models/{safe_tenant}/{safe_name}/{safe_version}/model.joblib"
 
 
 def _parse_row(row: asyncpg.Record) -> dict:
@@ -93,24 +108,29 @@ async def register_model(
     except Exception as exc:
         raise ModelArtifactInvalid(f"artifact does not deserialize as a valid {framework} model: {exc}") from exc
 
-    key = _artifact_key(name, version)
+    safe_tenant = validate_model_segment(tenant_id, field="tenant_id")
+    safe_name = validate_model_segment(name, field="name")
+    safe_version = validate_model_segment(version, field="version")
+    key = _artifact_key(safe_tenant, safe_name, safe_version)
     await asyncio.to_thread(_put_artifact_sync, s3_client, bucket, key, artifact_bytes)
 
     await pool.execute(
         """
         INSERT INTO model_registration (name, tenant_id, version, framework, artifact_key, input_schema, status)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active')
-        ON CONFLICT (name) DO UPDATE SET
-            tenant_id = EXCLUDED.tenant_id, version = EXCLUDED.version, framework = EXCLUDED.framework,
+        ON CONFLICT (tenant_id, name) DO UPDATE SET
+            version = EXCLUDED.version, framework = EXCLUDED.framework,
             artifact_key = EXCLUDED.artifact_key, input_schema = EXCLUDED.input_schema, status = 'active'
         """,
-        name, tenant_id, version, framework, key, json.dumps(input_schema),
+        safe_name, safe_tenant, safe_version, framework, key, json.dumps(input_schema),
     )
-    return await get_model(pool, name)
+    return await get_model(pool, safe_tenant, safe_name)
 
 
-async def get_model(pool: asyncpg.Pool, name: str) -> Optional[dict]:
-    row = await pool.fetchrow("SELECT * FROM model_registration WHERE name = $1", name)
+async def get_model(pool: asyncpg.Pool, tenant_id: str, name: str) -> Optional[dict]:
+    row = await pool.fetchrow(
+        "SELECT * FROM model_registration WHERE tenant_id = $1 AND name = $2", tenant_id, name
+    )
     return _parse_row(row) if row else None
 
 
@@ -119,9 +139,14 @@ async def list_models(pool: asyncpg.Pool, tenant_id: str) -> list[dict]:
     return [_parse_row(row) for row in rows]
 
 
-async def set_model_status(pool: asyncpg.Pool, name: str, status: str) -> Optional[dict]:
-    await pool.execute("UPDATE model_registration SET status = $1 WHERE name = $2", status, name)
-    return await get_model(pool, name)
+async def set_model_status(pool: asyncpg.Pool, tenant_id: str, name: str, status: str) -> Optional[dict]:
+    await pool.execute(
+        "UPDATE model_registration SET status = $1 WHERE tenant_id = $2 AND name = $3",
+        status,
+        tenant_id,
+        name,
+    )
+    return await get_model(pool, tenant_id, name)
 
 
 def _predict_sync(s3_client, bucket: str, artifact_key: str, properties: list[str], features: dict) -> Any:
@@ -133,9 +158,11 @@ def _predict_sync(s3_client, bucket: str, artifact_key: str, properties: list[st
     return prediction.item() if hasattr(prediction, "item") else prediction
 
 
-async def predict(pool: asyncpg.Pool, s3_client, bucket: str, *, name: str, features: dict) -> Any:
+async def predict(
+    pool: asyncpg.Pool, s3_client, bucket: str, *, tenant_id: str, name: str, features: dict
+) -> Any:
     _require_joblib_allowed()
-    registration = await get_model(pool, name)
+    registration = await get_model(pool, tenant_id, name)
     if registration is None:
         raise ValueError(f"no model registered as {name!r}")
     if registration["status"] == "disabled":

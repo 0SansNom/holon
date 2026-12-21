@@ -106,10 +106,15 @@ def test_aborted_turn_reports_the_tokens_it_spent(monkeypatch) -> None:
     llm = SimpleNamespace(complete=AsyncMock(return_value=SimpleNamespace(
         input_tokens=90_000, output_tokens=10, content_blocks=[], text="",
     )))
+    pool = SimpleNamespace(
+        fetchrow=AsyncMock(return_value={"consumed": {"iterations": 0, "tool_calls": 0, "tokens": 400},
+                                         "turn_started_at": datetime.now(timezone.utc)}),
+        execute=AsyncMock(),
+    )
     usage: dict = {}
     with pytest.raises(ValueError, match="max_tokens"):
         asyncio.run(agent_runtime.run_turn(
-            MagicMock(), session_urn="s1", user_message="x", knowledge_url="http://k",
+            pool, session_urn="s1", user_message="x", knowledge_url="http://k",
             authorization="Bearer t", llm=llm, usage=usage,
         ))
     assert usage["tokens"] == 90_010

@@ -304,7 +304,13 @@ function BranchesDialogBody({
         <div className="hl-branches-main">
           {selectedBranch ? (
             <Suspense fallback={<BranchesDialogSkeleton />}>
-              <BranchDetail kind={kind} resourceName={resourceName} branch={selectedBranch} currentDefinition={currentDefinition} />
+              <BranchDetail
+                key={selectedBranch.id}
+                kind={kind}
+                resourceName={resourceName}
+                branch={selectedBranch}
+                currentDefinition={currentDefinition}
+              />
             </Suspense>
           ) : (
             <EmptyState>Select a branch, or create one.</EmptyState>

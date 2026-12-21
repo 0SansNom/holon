@@ -9,7 +9,9 @@ drops the others and refuses a write with nothing left.
 from __future__ import annotations
 
 import os
+import re
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -30,6 +32,19 @@ def _edited_properties(edits: list[dict]) -> set[str]:
     }
 
 
+_DATASET_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+
+
+def validate_writeback_dataset(name: Optional[str]) -> Optional[str]:
+    if name is None or name == "":
+        return name
+    if not _DATASET_NAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(
+            f"invalid writeback_dataset {name!r} — must match [A-Za-z][A-Za-z0-9_.-]{{0,127}} without '..'"
+        )
+    return name
+
+
 async def check_writeback_target(
     writeback_dataset: Optional[str],
     edits: list[dict],
@@ -39,12 +54,14 @@ async def check_writeback_target(
 ) -> None:
     if not writeback_dataset:
         return
+    validate_writeback_dataset(writeback_dataset)
     if not token:
         raise ValueError("writeback_dataset needs the caller's bearer token to be checked against Connectivity")
+    safe_name = quote(writeback_dataset, safe="")
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(
-                f"{base_url}/write-targets/{writeback_dataset}",
+                f"{base_url}/write-targets/{safe_name}",
                 headers={"Authorization": f"Bearer {token}"},
             )
     except httpx.HTTPError as exc:

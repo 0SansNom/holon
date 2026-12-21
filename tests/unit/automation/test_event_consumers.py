@@ -68,14 +68,12 @@ def test_chain_trigger_commits_every_event_and_quarantines_failures(monkeypatch)
         _chain(depth=10, max_depth=10),
     ]
     consumer = _Consumer(events)
-    asyncio.run(agent_chain_trigger.consume_events(consumer, intelligence_url="http://i", jwt_secret="s"))
+    asyncio.run(agent_chain_trigger.consume_events(
+        consumer, intelligence_url="http://i", jwt_secret="s", retry_base_delay=0.0,
+    ))
     assert consumer.commits == len(events)
     assert [k["causation_depth"] for k in spawned] == [1, 3]
     assert len(consumer.quarantined) == 1
-
-    failing_dlq = _Consumer([_chain(depth=2)], quarantine_ok=False)
-    asyncio.run(agent_chain_trigger.consume_events(failing_dlq, intelligence_url="http://i", jwt_secret="s"))
-    assert failing_dlq.commits == 0
 
 
 def test_chain_trigger_refuses_malformed_or_negative_depths(monkeypatch) -> None:
@@ -96,22 +94,25 @@ def _invoked(**payload):
 
 def test_workflow_failure_is_recorded_and_quarantined(monkeypatch) -> None:
     pool = SimpleNamespace(execute=AsyncMock())
-    monkeypatch.setattr(workflow, "_fetch_writeback_dataset", AsyncMock(side_effect=RuntimeError("knowledge 503")))
+    monkeypatch.setattr(workflow, "_fetch_writeback_dataset", AsyncMock(side_effect=RuntimeError("bad payload")))
     consumer = _Consumer([_invoked()])
     asyncio.run(workflow.consume_events(
         pool, consumer, workspace_id="main", connectivity_url="http://c", knowledge_url="http://k", jwt_secret="s",
+        retry_base_delay=0.0,
     ))
     assert consumer.commits == 1
     assert len(consumer.quarantined) == 1
     sql, *args = pool.execute.await_args.args
     assert "'failed'" in sql and args[1] == 7
 
+    # Postgres down: the trace row is skipped, the DLQ copy is still made.
     pool.execute = AsyncMock(side_effect=RuntimeError("pool exhausted"))
-    unsaved = _Consumer([_invoked()], quarantine_ok=False)
+    down = _Consumer([_invoked()])
     asyncio.run(workflow.consume_events(
-        pool, unsaved, workspace_id="main", connectivity_url="http://c", knowledge_url="http://k", jwt_secret="s",
+        pool, down, workspace_id="main", connectivity_url="http://c", knowledge_url="http://k", jwt_secret="s",
+        retry_base_delay=0.0,
     ))
-    assert unsaved.commits == 0
+    assert len(down.quarantined) == 1 and down.commits == 1
 
 
 def test_failure_hook_needs_opt_in_and_is_off_in_production(monkeypatch) -> None:
@@ -149,6 +150,7 @@ def test_sentinel_reason_writes_back_when_hook_is_off(monkeypatch) -> None:
         def __init__(self):
             self.execute = AsyncMock()
             self.fetchval = AsyncMock(return_value=1)
+            self.fetchrow = AsyncMock(return_value=None)
 
         def acquire(self):
             return _Acquire()

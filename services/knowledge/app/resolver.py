@@ -10,7 +10,11 @@ from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.expressions import EqualTo
 
-from holon_common.iceberg_ident import iceberg_read_identifiers
+from holon_common.iceberg_ident import (
+    iceberg_read_identifiers,
+    iceberg_table_identifier,
+    legacy_iceberg_enabled_for,
+)
 from holon_common.sql_ident import quote_identifier
 
 _LOAD_TABLE_RETRIES = 4
@@ -32,7 +36,12 @@ def _load_table(table_name: str, *, tenant_id: str, catalog_uri: str, warehouse:
         },
     )
     last_missing = None
-    for identifier in iceberg_read_identifiers(tenant_id, table_name):
+    identifiers = (
+        iceberg_read_identifiers(tenant_id, table_name)
+        if legacy_iceberg_enabled_for(tenant_id)
+        else (iceberg_table_identifier(tenant_id, table_name),)
+    )
+    for identifier in identifiers:
         for attempt in range(1, _LOAD_TABLE_RETRIES + 1):
             try:
                 return catalog.load_table(identifier)

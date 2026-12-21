@@ -49,7 +49,7 @@ data:
   HOLON_OIDC_TENANT_GROUP_PREFIX: {{ .Values.oidc.tenantGroupPrefix | default "tenant:" | quote }}
   HOLON_OIDC_WORKSPACE_GROUP_PREFIX: {{ .Values.oidc.workspaceGroupPrefix | default "workspace:" | quote }}
   {{- end }}
-  HOLON_INTELLIGENCE_ENABLED: {{ .Values.intelligenceEnabled | default true | quote }}
+  HOLON_INTELLIGENCE_ENABLED: {{ if kindIs "invalid" .Values.intelligenceEnabled }}"true"{{ else }}{{ .Values.intelligenceEnabled | quote }}{{ end }}
   {{- if .Values.intelligenceEnabled }}
   {{- if .Values.intelligenceBetaOptIn }}
   HOLON_INTELLIGENCE_BETA_OPT_IN: "true"

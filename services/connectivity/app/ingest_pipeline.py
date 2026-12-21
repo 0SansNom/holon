@@ -12,37 +12,35 @@ from holon_common import EventActor, HolonError, Principal, build_urn, issue_tok
 
 from . import deps, iceberg_reader, iceberg_writer, pipeline
 from .deps import (
-    CONNECTOR_URN_PIPELINE,
     ICEBERG_CONFIG,
     JWT_ACTIVE_KID,
     JWT_SECRET,
     JWT_SECRETS,
     KNOWLEDGE_URL,
-    PIPELINE_FUNCTION_CALLER_URN,
-    TENANT_ID,
-    WORKSPACE_ID,
+    resource_workspace,
 )
 from .ingest_sync import _finalize_sync
 
 logger = logging.getLogger("connectivity.scheduler")
 
 
-def _function_invocation_token() -> str:
+def _function_invocation_token(*, tenant_id: str) -> str:
     """Mint short-lived service token for internal function invocations."""
+    caller_urn = build_urn(tenant_id, "global", "service-account", "connectivity-pipeline-runner")
     principal = Principal(
-        urn=PIPELINE_FUNCTION_CALLER_URN, type="service_account", tenant_id=TENANT_ID,
+        urn=caller_urn, type="service_account", tenant_id=tenant_id,
         display_name="Connectivity Pipeline Runner",
     )
     return issue_token(
         principal, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS
     )
 
-async def _latest_dataset_version_urn(dataset_name: str) -> Optional[str]:
+async def _latest_dataset_version_urn(dataset_name: str, *, tenant_id: str, workspace_id: str) -> Optional[str]:
     """Fetch latest dataset_version_urn from sync_run history."""
-    dataset_urn = build_urn(TENANT_ID, WORKSPACE_ID, "dataset", dataset_name)
+    dataset_urn = build_urn(tenant_id, workspace_id, "dataset", dataset_name)
     row = await deps.pool.fetchrow(
         "SELECT dataset_version_urn FROM sync_run WHERE tenant_id = $1 AND dataset_urn = $2 ORDER BY id DESC LIMIT 1",
-        TENANT_ID, dataset_urn,
+        tenant_id, dataset_urn,
     )
     return row["dataset_version_urn"] if row else None
 
@@ -52,13 +50,17 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
     if definition is None:
         raise HolonError.not_found('PipelineNotFound', f"unknown pipeline: {name}", name=name)
 
+    workspace_id = resource_workspace(definition)
+    connector_urn = build_urn(tenant_id, "global", "connector", "pipeline-transform")
     run_started_at = datetime.now(timezone.utc)
     step_results: list[dict] = []
 
     try:
         for step in definition["steps"]:
             step_started_at = datetime.now(timezone.utc)
-            source_dataset_version_urn = await _latest_dataset_version_urn(step["input_dataset"])
+            source_dataset_version_urn = await _latest_dataset_version_urn(
+                step["input_dataset"], tenant_id=tenant_id, workspace_id=workspace_id
+            )
 
             input_rows = await asyncio.to_thread(
                 iceberg_reader.read_table, step["input_dataset"], tenant_id=tenant_id, **ICEBERG_CONFIG
@@ -68,7 +70,7 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
                 response = await client.post(
                     f"{KNOWLEDGE_URL}/api/holon/functions/{step['function_name']}/invoke",
                     json={"rows": input_rows},
-                    headers={"Authorization": f"Bearer {_function_invocation_token()}"},
+                    headers={"Authorization": f"Bearer {_function_invocation_token(tenant_id=tenant_id)}"},
                 )
             response.raise_for_status()
             output_rows = response.json()["rows"]
@@ -79,7 +81,7 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
                     cast_response = await client.post(
                         f"{KNOWLEDGE_URL}/value-types/validate-casts",
                         json={"casts": casts, "rows": output_rows},
-                        headers={"Authorization": f"Bearer {_function_invocation_token()}"},
+                        headers={"Authorization": f"Bearer {_function_invocation_token(tenant_id=tenant_id)}"},
                     )
                 cast_response.raise_for_status()
                 cast_result = cast_response.json()
@@ -96,7 +98,7 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
             step_finished_at = datetime.now(timezone.utc)
 
             sync_result = await _finalize_sync(
-                connector_urn=CONNECTOR_URN_PIPELINE,
+                connector_urn=connector_urn,
                 dataset_name=step["output_dataset"],
                 result=write_result,
                 started_at=step_started_at,
@@ -109,6 +111,8 @@ async def _run_pipeline(name: str, *, actor: EventActor, tenant_id: str) -> dict
                     "step_name": step["step_name"],
                     "function_name": step["function_name"],
                 },
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
             )
             step_results.append({"step_name": step["step_name"], **sync_result.model_dump()})
     except Exception as exc:
