@@ -23,6 +23,7 @@ from app.source_registry_base import (
     SourceConfigError,
     SourceFetchError as SourceFetchError,
     assert_dataset_available,
+    cursor_reset_assignments,
 )
 
 from holon_common.connector_safety import (
@@ -268,7 +269,7 @@ async def register_source(
     )
 
     await pool.execute(
-        """
+        f"""
         INSERT INTO object_source
             (tenant_id, name, workspace_id, connection_name, bucket, object_key, key_prefix, format,
              incremental, schedule_interval_minutes, status, created_by_urn)
@@ -282,8 +283,8 @@ async def register_source(
             format = EXCLUDED.format,
             incremental = EXCLUDED.incremental,
             schedule_interval_minutes = EXCLUDED.schedule_interval_minutes,
-            -- last_synced_key deliberately absent: resume state computed
-            -- by fetch_for_dataset, not a form field.
+            -- Resume state survives an edit unless what the source reads changed.
+            {cursor_reset_assignments("object_source")},
             status = 'active'
         """,
         tenant_id, name, workspace_id, connection_name, bucket, object_key, key_prefix, format,

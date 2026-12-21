@@ -122,3 +122,36 @@ def test_row_get_matches_snowflake_uppercase_keys() -> None:
     # Other dialects stay case-sensitive.
     assert _row_get(row, "updated_at", dialect="postgres") is None
     assert _row_get({"updated_at": 1}, "updated_at", dialect="postgres") == 1
+
+
+def test_snowflake_uses_the_configured_name_not_the_pinned_address() -> None:
+    async def _run() -> None:
+        cursor = MagicMock()
+        cursor.fetchmany.side_effect = [[{"ID": 1}], []]
+        conn = MagicMock()
+        conn.cursor.return_value = cursor
+        fake_sf = MagicMock()
+        fake_sf.connector.connect.return_value = conn
+        fake_sf.connector.DictCursor = object()
+
+        with patch.dict(sys.modules, {"snowflake": fake_sf, "snowflake.connector": fake_sf.connector}):
+            batches = [
+                batch
+                async for batch in sql_drivers.stream_dicts(
+                    dialect="snowflake",
+                    host="52.1.2.3",
+                    server_name="xy12345.eu-central-1.snowflakecomputing.com",
+                    port=443,
+                    database="DB",
+                    username="u",
+                    password="p",
+                    sql="SELECT 1",
+                    args=[],
+                    batch_size=10,
+                )
+            ]
+
+        assert batches == [[{"ID": 1}]]
+        assert fake_sf.connector.connect.call_args.kwargs["account"] == "xy12345.eu-central-1"
+
+    asyncio.run(_run())

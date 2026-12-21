@@ -79,28 +79,40 @@ def _soql_date_literal(value: str) -> Optional[str]:
     return parsed.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _outside_quotes(soql: str, keyword: str) -> int:
-    """Index of `keyword` outside single quotes, or -1."""
+_WHERE = re.compile(r"\swhere\s", re.IGNORECASE)
+# Clauses that follow WHERE in SOQL; the cursor condition goes before the first one.
+_AFTER_WHERE = re.compile(r"\s(?:group\s+by|order\s+by|limit|offset)\s", re.IGNORECASE)
+
+
+def _top_level_match(soql: str, pattern: re.Pattern) -> Optional[re.Match]:
+    """First match of `pattern` outside single quotes and parenthesized subqueries."""
     in_quote = False
+    depth = 0
     i = 0
-    lower = soql.lower()
     while i < len(soql):
         ch = soql[i]
-        if in_quote and ch == "\\":
-            i += 2
-            continue
-        if ch == "'":
-            in_quote = not in_quote
-            i += 1
-            continue
-        if not in_quote and lower.startswith(keyword, i):
-            return i
+        if in_quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                in_quote = False
+        elif ch == "'":
+            in_quote = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        elif depth == 0:
+            match = pattern.match(soql, i)
+            if match:
+                return match
         i += 1
-    return -1
+    return None
 
 
 def _apply_cursor(soql: str, cursor_property: str, last_cursor_value: str) -> str:
-    """Append an incremental filter without rewriting the user's SELECT list."""
+    """Add the incremental filter to the WHERE clause without rewriting the user's SELECT list."""
     date_literal = _soql_date_literal(last_cursor_value)
     if date_literal is not None:
         # Inclusive resume (`>=`) plus boundary de-dupe keeps rows that share
@@ -109,15 +121,13 @@ def _apply_cursor(soql: str, cursor_property: str, last_cursor_value: str) -> st
     else:
         literal = last_cursor_value.replace("\\", "\\\\").replace("'", "\\'")
         clause = f"{cursor_property} >= '{literal}'"
-    # Insert before ORDER BY / LIMIT / OFFSET when they sit outside quotes.
-    split_at = -1
-    for keyword in (" order by ", " limit ", " offset "):
-        idx = _outside_quotes(soql, keyword)
-        if idx != -1 and (split_at == -1 or idx < split_at):
-            split_at = idx
-    head, tail = (soql[:split_at], soql[split_at:]) if split_at != -1 else (soql, "")
-    joiner = " AND " if _outside_quotes(head, " where ") != -1 else " WHERE "
-    return f"{head}{joiner}{clause}{tail}"
+    after = _top_level_match(soql, _AFTER_WHERE)
+    head, tail = (soql[: after.start()], soql[after.start():]) if after else (soql.rstrip(), "")
+    where = _top_level_match(head, _WHERE)
+    if where is None:
+        return f"{head.rstrip()} WHERE {clause}{tail}"
+    # Parentheses keep an existing OR from swallowing the cursor condition.
+    return f"{head[: where.start()]} WHERE ({head[where.end():].strip()}) AND {clause}{tail}"
 
 
 def _strip_attributes(record: dict[str, Any]) -> dict[str, Any]:

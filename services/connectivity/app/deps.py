@@ -39,10 +39,11 @@ OPA_URL = os.environ["HOLON_OPA_URL"]
 pool = None
 authz = None
 kafka_stream_tasks: dict = {}
+# Set while this replica holds the scheduler lock; only the leader consumes streams.
+stream_leader = False
 
 ICEBERG_CONFIG = iceberg_catalog_config_from_env()
 
-CONNECTOR_URN_PIPELINE = build_urn(TENANT_ID, "global", "connector", "pipeline-transform")
 STREAM_INGEST_URN = build_urn(TENANT_ID, "global", "service-account", "connectivity-stream-ingest")
 SCHEDULER_ACTOR_URN = build_urn(TENANT_ID, "global", "service-account", "connectivity-scheduler")
 SCHEDULER_POLL_SECONDS = 60
@@ -50,7 +51,6 @@ SCHEDULER_MAX_CONCURRENCY = int(os.environ.get("HOLON_SCHEDULER_MAX_CONCURRENCY"
 SCHEDULER_TENANT_CONCURRENCY = int(os.environ.get("HOLON_SCHEDULER_TENANT_CONCURRENCY", "2"))
 INGEST_BATCH_ROWS = int(os.environ.get("HOLON_INGEST_BATCH_ROWS", "50000"))
 SCHEDULER_FETCH_TIMEOUT_SECONDS = float(os.environ.get("HOLON_SCHEDULER_FETCH_TIMEOUT_SECONDS", "1800"))
-PIPELINE_FUNCTION_CALLER_URN = build_urn(TENANT_ID, "global", "service-account", "connectivity-pipeline-runner")
 CLOSE_ACCOUNT_FAILURE_SENTINEL = "__simulate_failure__"
 WORKFLOW_ENGINE_LOCAL_NAME = "automation-workflow-engine"
 WORKFLOW_ENGINE_URN = build_urn(TENANT_ID, "global", "service-account", WORKFLOW_ENGINE_LOCAL_NAME)

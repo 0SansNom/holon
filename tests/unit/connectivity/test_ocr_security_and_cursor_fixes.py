@@ -90,16 +90,17 @@ def test_iceberg_reader_does_not_fallback_to_legacy_table_for_other_tenants(monk
     catalog.load_table.side_effect = iceberg_reader.NoSuchTableError("missing")
     with patch.object(iceberg_reader, "_load_catalog", return_value=catalog):
         with pytest.raises(iceberg_reader.NoSuchTableError):
-            iceberg_reader.read_table(
+            list(iceberg_reader.iter_table_batches(
                 "customers",
                 tenant_id="tenantb",
+                batch_rows=10,
                 catalog_uri="u",
                 warehouse="w",
                 s3_endpoint="e",
                 access_key="k",
                 secret_key="s",
                 region="r",
-            )
+            ))
     called_ids = [call.args[0] for call in catalog.load_table.call_args_list]
     assert called_ids == [("raw", "tenantb__customers")]
 
@@ -236,8 +237,8 @@ def test_run_pipeline_propagates_tenant_and_workspace(monkeypatch) -> None:
         patch.object(ingest_pipeline.pipeline, "get_pipeline", new_callable=AsyncMock, return_value=definition),
         patch.object(ingest_pipeline.pipeline, "record_run", new_callable=AsyncMock, return_value={"status": "succeeded"}),
         patch.object(ingest_pipeline, "_latest_dataset_version_urn", new_callable=AsyncMock, return_value="dv1") as latest_dv,
-        patch.object(ingest_pipeline.iceberg_reader, "read_table", return_value=[{"id": 1}]),
-        patch.object(ingest_pipeline.iceberg_writer, "write_snapshot", return_value=MagicMock()),
+        patch.object(ingest_pipeline.iceberg_reader, "iter_table_batches", side_effect=lambda *a, **k: (batch for batch in [[{"id": 1}]])),
+        patch.object(ingest_pipeline.iceberg_writer, "SnapshotWriter", return_value=MagicMock()),
         patch.object(ingest_pipeline, "_function_invocation_token", return_value="tok") as fn_tok,
         patch.object(ingest_pipeline, "_finalize_sync", new_callable=AsyncMock, return_value=sync_res) as finalize,
         patch.object(ingest_pipeline.httpx, "AsyncClient", return_value=client_cm),
@@ -251,7 +252,7 @@ def test_run_pipeline_propagates_tenant_and_workspace(monkeypatch) -> None:
         )
 
     fn_tok.assert_called_once_with(tenant_id="beta")
-    latest_dv.assert_awaited_once_with("in_ds", tenant_id="beta", workspace_id="ws-beta")
+    latest_dv.assert_awaited_once_with("in_ds", tenant_id="beta")
     assert finalize.await_args.kwargs["tenant_id"] == "beta"
     assert finalize.await_args.kwargs["workspace_id"] == "ws-beta"
     assert finalize.await_args.kwargs["connector_urn"] == "hl:beta:global:connector:pipeline-transform"
