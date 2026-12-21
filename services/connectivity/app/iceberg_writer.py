@@ -14,7 +14,12 @@ import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import CommitFailedException, NamespaceAlreadyExistsError, NoSuchTableError
 
-from holon_common.iceberg_ident import NAMESPACE, iceberg_legacy_alias, iceberg_table_identifier
+from holon_common.iceberg_ident import (
+    NAMESPACE,
+    iceberg_legacy_identifier,
+    iceberg_table_identifier,
+    legacy_iceberg_enabled_for,
+)
 
 _OVERWRITE_RETRIES = 4
 _OVERWRITE_RETRY_DELAY_SECONDS = 1.5
@@ -312,18 +317,19 @@ def _without_null_fields(schema: pa.Schema) -> pa.Schema:
 
 
 def _ensure_prefixed_identifier(catalog, tenant_id: str, table_name: str) -> tuple[str, str]:
-    """Rename `raw.<table>` → `raw.<tenant>__<table>` when the legacy
-    unprefixed table is the only one present (in-place upgrade).
+    """Return `raw.<tenant>__<table>`, only renaming a legacy unprefixed
+    `raw.<table>` when `tenant_id` matches the explicitly configured
+    `HOLON_ICEBERG_LEGACY_TENANT` owner.
     """
     new_id = iceberg_table_identifier(tenant_id, table_name)
+    if not legacy_iceberg_enabled_for(tenant_id):
+        return new_id
     try:
         catalog.load_table(new_id)
         return new_id
     except NoSuchTableError:
         pass
-    legacy_id = iceberg_legacy_alias(tenant_id, table_name)
-    if legacy_id is None:
-        return new_id
+    legacy_id = iceberg_legacy_identifier(table_name)
     try:
         catalog.rename_table(legacy_id, new_id)
     except NoSuchTableError:

@@ -57,14 +57,16 @@ async def _mask_group_by_aggregate(
     aggregate_property: Optional[str],
     aggregate_function: str,
     rows: list[dict],
+    *,
+    source_column_override: Optional[str] = None,
 ) -> list[dict]:
     """A `group_by` aggregate over a property the caller may not read
     (`sum`/`avg`/`min`/`max` — never `count`, which reads no value) still
     leaks it in aggregate form: masked the same way a raw field is.
     """
-    if aggregate_function == "count" or not aggregate_property:
+    if aggregate_function == "count" or (not aggregate_property and not source_column_override):
         return rows
-    source_column = property_mapping.get(aggregate_property)
+    source_column = source_column_override or property_mapping.get(aggregate_property)
     if source_column is None or not await _hidden_column(principal, object_type_urn, source_column):
         return rows
     return [{**row, "aggregate": None, "_maskedFields": ["aggregate"]} for row in rows]
@@ -281,6 +283,17 @@ async def replay_plan(plan_hash: str, principal: Principal = Depends(core.curren
         await core._authorize_object_type(principal, target_object_type_urn, "read")
     await _require_replay_visibility(principal, plan)
 
+    frozen_source_column = plan.get("source_column")
+    if frozen_source_column and (
+        operation in ("filter", "count", "group_by")
+        or (operation == "join" and (plan.get("storage_kind") or "foreign_key") == "foreign_key")
+    ):
+        if await _hidden_column(principal, object_type_urn, frozen_source_column):
+            raise HolonError.forbidden(
+                "PropertyNotReadable",
+                f"caller is not cleared to query property column {frozen_source_column!r} in this plan",
+            )
+
     try:
         result = await execution.replay(
             core.pool, core.ICEBERG_CONFIG, plan_hash=plan_hash, tenant_id=principal.tenant_id
@@ -300,11 +313,14 @@ async def replay_plan(plan_hash: str, principal: Principal = Depends(core.curren
         property_mapping = current_object_type["property_mapping"] if current_object_type else {}
         aggregate_property = plan.get("aggregate_property")
         aggregate_function = plan.get("aggregate_function") or "count"
+        agg_source_col = plan.get("aggregate_source_column")
         result["result"] = await _mask_group_by_aggregate(
-            object_type_urn, property_mapping, principal, aggregate_property, aggregate_function, result["result"]
+            object_type_urn, property_mapping, principal, aggregate_property, aggregate_function, result["result"],
+            source_column_override=agg_source_col,
         )
         result["originalResult"] = await _mask_group_by_aggregate(
-            object_type_urn, property_mapping, principal, aggregate_property, aggregate_function, result["originalResult"]
+            object_type_urn, property_mapping, principal, aggregate_property, aggregate_function, result["originalResult"],
+            source_column_override=agg_source_col,
         )
     return result
 

@@ -5,6 +5,7 @@ Handles event-triggered agent session chaining with depth-limit checks.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -116,7 +117,14 @@ async def _spawn_next_session(
     )
 
 
-async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_secret: str) -> None:
+async def consume_events(
+    consumer: EventConsumer,
+    *,
+    intelligence_url: str,
+    jwt_secret: str,
+    max_transient_retries: int = 5,
+    retry_base_delay: float = 1.0,
+) -> None:
     """Consume Intelligence session completion events to spawn chained agent sessions."""
     async with httpx.AsyncClient(
         timeout=_TIMEOUT_SECONDS, limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
@@ -125,40 +133,79 @@ async def consume_events(consumer: EventConsumer, *, intelligence_url: str, jwt_
 
         await consumer.start()
         async for event in consumer:
-            try:
-                if event.event_type != "intelligence.agent.session_completed":
-                    continue
-                if not event.payload.get("chain_trigger"):
-                    continue
-                depth = event.payload.get("causation_depth", 0)
-                max_chain_depth = event.payload.get("max_chain_depth", 10)
-                next_depth = depth + 1
-                if next_depth > max_chain_depth:
-                    logger.info(
-                        "agent chain cut off after depth %d (max_chain_depth=%d) for session %s — loop guard",
-                        depth, max_chain_depth, event.payload.get("session_urn"),
-                    )
-                    emit_audit(
-                        category="action",
-                        action="automation.agent_chain.cutoff",
-                        outcome="deny",
+            last_transient_exc: Optional[Exception] = None
+            for attempt in range(max_transient_retries + 1):
+                try:
+                    if event.event_type != "intelligence.agent.session_completed":
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    if not event.payload.get("chain_trigger"):
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    depth = event.payload.get("causation_depth", 0)
+                    max_chain_depth = event.payload.get("max_chain_depth", 10)
+                    next_depth = depth + 1
+                    if next_depth > max_chain_depth:
+                        logger.info(
+                            "agent chain cut off after depth %d (max_chain_depth=%d) for session %s — loop guard",
+                            depth, max_chain_depth, event.payload.get("session_urn"),
+                        )
+                        emit_audit(
+                            category="action",
+                            action="automation.agent_chain.cutoff",
+                            outcome="deny",
+                            tenant_id=event.tenant_id,
+                            resource_type="agent_session",
+                            resource_urn=event.payload.get("session_urn"),
+                            reason="max_chain_depth",
+                            extra={"depth": depth, "max_chain_depth": max_chain_depth},
+                        )
+                        await consumer.commit()
+                        last_transient_exc = None
+                        break
+                    await _spawn_next_session(
+                        client,
+                        breaker,
                         tenant_id=event.tenant_id,
-                        resource_type="agent_session",
-                        resource_urn=event.payload.get("session_urn"),
-                        reason="max_chain_depth",
-                        extra={"depth": depth, "max_chain_depth": max_chain_depth},
+                        causation_id=event.event_id,
+                        causation_depth=next_depth,
+                        max_chain_depth=max_chain_depth,
+                        on_behalf_of=event.payload.get("on_behalf_of"),
+                        intelligence_url=intelligence_url,
+                        jwt_secret=jwt_secret,
                     )
-                    continue
-                await _spawn_next_session(
-                    client,
-                    breaker,
-                    tenant_id=event.tenant_id,
-                    causation_id=event.event_id,
-                    causation_depth=next_depth,
-                    max_chain_depth=max_chain_depth,
-                    on_behalf_of=event.payload.get("on_behalf_of"),
-                    intelligence_url=intelligence_url,
-                    jwt_secret=jwt_secret,
-                )
-            except (httpx.HTTPError, CircuitBreakerOpenError):
-                logger.exception("agent chain trigger failed to spawn the next session for event %s", event.event_id)
+                    await consumer.commit()
+                    last_transient_exc = None
+                    break
+                except (httpx.HTTPError, CircuitBreakerOpenError, OSError, TimeoutError) as exc:
+                    last_transient_exc = exc
+                    if attempt < max_transient_retries:
+                        delay = min(30.0, retry_base_delay * (2 ** attempt))
+                        logger.warning(
+                            "agent chain trigger failed for event %s (attempt %d/%d) — retrying in %.2fs",
+                            event.event_id, attempt + 1, max_transient_retries + 1, delay,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    else:
+                        logger.exception(
+                            "agent chain trigger failed permanently after %d attempts for event %s — quarantining",
+                            max_transient_retries + 1, event.event_id,
+                        )
+                except Exception as exc:
+                    logger.exception(
+                        "permanent failure handling agent chain trigger event %s — quarantining",
+                        event.event_id,
+                    )
+                    last_transient_exc = exc
+                    break
+
+            if last_transient_exc is not None:
+                dlq_attempt = 0
+                while not await consumer.quarantine_envelope(event, last_transient_exc):
+                    delay = min(30.0, max(retry_base_delay, 0.1) * (2 ** min(dlq_attempt, 6)))
+                    await asyncio.sleep(delay)
+                    dlq_attempt += 1
+                await consumer.commit()

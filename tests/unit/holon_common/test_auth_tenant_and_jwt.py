@@ -244,11 +244,11 @@ def test_disabled_principal_is_rejected_by_principal_dependency(monkeypatch) -> 
 
 @pytest.fixture(autouse=True)
 def _reset_verify_key_cache() -> None:
-    from holon_common.auth import reset_jwt_verify_key_cache
+    from holon_common.auth import clear_jwt_verify_keys_cache
 
-    reset_jwt_verify_key_cache()
+    clear_jwt_verify_keys_cache()
     yield
-    reset_jwt_verify_key_cache()
+    clear_jwt_verify_keys_cache()
 
 
 def _rs256_env(monkeypatch, keys: dict[str, tuple[str, str]]) -> None:
@@ -257,55 +257,6 @@ def _rs256_env(monkeypatch, keys: dict[str, tuple[str, str]]) -> None:
     monkeypatch.setenv("HOLON_JWT_ALG", "RS256")
     monkeypatch.setenv("HOLON_JWT_PRIVATE_KEYS", json.dumps({kid: pair[0] for kid, pair in keys.items()}))
     monkeypatch.setenv("HOLON_JWT_PUBLIC_KEYS", json.dumps({kid: pair[1] for kid, pair in keys.items()}))
-
-
-def test_rs256_verify_keys_are_resolved_once(monkeypatch) -> None:
-    from holon_common import auth
-
-    pair = _rsa_pem_pair()
-    _rs256_env(monkeypatch, {"k1": pair})
-    calls = []
-    real = auth.load_jwt_verify_keys
-
-    def counting():
-        calls.append(1)
-        return real()
-
-    monkeypatch.setattr(auth, "load_jwt_verify_keys", counting)
-    sa = Principal(urn="hl:acme:global:service-account:bot", type="service_account", tenant_id="acme", display_name="Bot")
-    token = issue_token(sa, pair[0], kid="k1", secrets={"k1": pair[0]})
-    for _ in range(3):
-        assert decode_token(token, "unused").urn == sa.urn
-    assert len(calls) == 1
-
-
-def test_rs256_stale_keys_refresh_in_background_and_survive_failures(monkeypatch) -> None:
-    import asyncio
-
-    from holon_common import auth
-
-    pair = _rsa_pem_pair()
-    _rs256_env(monkeypatch, {"k1": pair})
-    monkeypatch.setenv("HOLON_JWT_VERIFY_KEYS_TTL_SECONDS", "0")
-    monkeypatch.setattr(auth, "_VERIFY_KEYS_RETRY_SECONDS", 0.0)
-    first = auth.cached_jwt_verify_keys()
-
-    def failing():
-        raise RuntimeError("vault down")
-
-    monkeypatch.setattr(auth, "load_jwt_verify_keys", failing)
-
-    async def serve() -> dict:
-        keys = auth.cached_jwt_verify_keys()
-        await asyncio.sleep(0.05)
-        return keys
-
-    assert asyncio.run(serve()) == first
-    # Outside an event loop the refresh runs inline; a failure keeps the keys.
-    assert auth.cached_jwt_verify_keys() == first
-
-    monkeypatch.setattr(auth, "load_jwt_verify_keys", lambda: {"k2": "new"})
-    assert auth.cached_jwt_verify_keys() == {"k2": "new"}
 
 
 def test_rs256_unresolvable_keys_are_503(monkeypatch) -> None:

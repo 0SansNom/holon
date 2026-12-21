@@ -49,8 +49,7 @@ data:
   HOLON_OIDC_TENANT_GROUP_PREFIX: {{ .Values.oidc.tenantGroupPrefix | default "tenant:" | quote }}
   HOLON_OIDC_WORKSPACE_GROUP_PREFIX: {{ .Values.oidc.workspaceGroupPrefix | default "workspace:" | quote }}
   {{- end }}
-  {{- /* `default` treats false as empty, so booleans are rendered as-is. */}}
-  HOLON_INTELLIGENCE_ENABLED: {{ ternary .Values.intelligenceEnabled true (hasKey .Values "intelligenceEnabled") | toString | quote }}
+  HOLON_INTELLIGENCE_ENABLED: {{ if kindIs "invalid" .Values.intelligenceEnabled }}"true"{{ else }}{{ .Values.intelligenceEnabled | quote }}{{ end }}
   {{- if .Values.intelligenceEnabled }}
   {{- if .Values.intelligenceBetaOptIn }}
   HOLON_INTELLIGENCE_BETA_OPT_IN: "true"
@@ -64,7 +63,7 @@ data:
   HOLON_TOOL_PLUGIN_TIMEOUT_SECONDS: {{ .Values.toolPluginTimeoutSeconds | default 15 | quote }}
   {{- end }}
   HOLON_LLM_PROVIDER: {{ .Values.llmProvider | default "anthropic" | quote }}
-  HOLON_SERVING_STORE_REQUIRE_MATERIALIZED: {{ ternary .Values.servingStoreRequireMaterialized true (hasKey .Values "servingStoreRequireMaterialized") | toString | quote }}
+  HOLON_SERVING_STORE_REQUIRE_MATERIALIZED: {{ if kindIs "invalid" .Values.servingStoreRequireMaterialized }}"true"{{ else }}{{ .Values.servingStoreRequireMaterialized | quote }}{{ end }}
   {{- if .Values.corsOrigins }}
   HOLON_CORS_ORIGINS: {{ .Values.corsOrigins | quote }}
   {{- end }}
