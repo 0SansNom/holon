@@ -161,9 +161,12 @@ async def refresh_join_links_for_relation(
     iceberg_config: dict,
     *,
     snapshot_id: int | None = None,
+    force: bool = False,
 ) -> None:
     """Materialize one join_dataset RelationType from Iceberg.
 
+    Skipped when the pairs already come from this snapshot, unless `force`
+    (the join columns or dataset changed, so the same snapshot gives other pairs).
     NoSuchTableError skips the replace so existing pairs stay put.
     """
     from pyiceberg.exceptions import NoSuchTableError
@@ -180,7 +183,7 @@ async def refresh_join_links_for_relation(
     synced = await relation_links.get_sync_snapshot(
         pool, tenant_id=tenant_id, relation_urn=relation["urn"]
     )
-    if synced == snapshot_id:
+    if synced == snapshot_id and not force:
         return
     try:
         rows = await _fetch_dataset_rows(
@@ -244,7 +247,7 @@ async def sync_join_links_after_relation_change(
         and previous.get("join_target_column") == relation.get("join_target_column")
     ):
         return
-    await refresh_join_links_for_relation(pool, relation, iceberg_config)
+    await refresh_join_links_for_relation(pool, relation, iceberg_config, force=True)
 
 async def backfill_join_links(pool: asyncpg.Pool, iceberg_config: dict) -> None:
     """Fill `relation_link` for every join_dataset RelationType (post-migrate cutover)."""

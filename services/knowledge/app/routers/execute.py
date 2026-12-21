@@ -129,7 +129,14 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
         raise HolonError.not_found('ObjectTypeNotFound', f"unknown ObjectType: {request.object_type}") from exc
     object_type = await _readable_definition(principal, object_type_urn)
     property_mapping = object_type["property_mapping"]
-    overlays = {"source": await execution.build_overlay(core.pool, principal, object_type)}
+    read_properties = None
+    if request.operation == "count":
+        read_properties = [request.filter_property]
+    elif request.operation == "group_by":
+        read_properties = [request.group_by_property, request.aggregate_property]
+    overlays = {
+        "source": await execution.build_overlay(core.pool, principal, object_type, properties=read_properties)
+    }
 
     if request.operation in ("filter", "count"):
         await _require_readable(principal, object_type_urn, property_mapping, request.filter_property, "filter")
@@ -245,7 +252,7 @@ async def _require_replay_visibility(principal: Principal, plan: dict) -> None:
         except KeyError as exc:
             raise HolonError.not_found("ObjectTypeNotFound", f"unknown ObjectType: {overlay['object_type']}") from exc
         definition = await _readable_definition(principal, urn)
-        current = await execution.build_overlay(core.pool, principal, definition)
+        current = await execution.build_overlay(core.pool, principal, definition, properties=())
         if not set(current["blocked"]) <= set(overlay["exclude"]):
             raise HolonError.forbidden(
                 "ReplayNotPermitted", "this plan's result includes instances you are not cleared to see"
