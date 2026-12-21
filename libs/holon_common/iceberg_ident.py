@@ -7,6 +7,7 @@ name so two orgs cannot overwrite or read each other's snapshots.
 
 from __future__ import annotations
 
+import os
 import re
 
 NAMESPACE = "raw"
@@ -58,6 +59,12 @@ def iceberg_legacy_identifier(table_name: str) -> tuple[str, str]:
             f"invalid table_name {table_name!r} — Iceberg names must match [A-Za-z][A-Za-z0-9_]*"
         )
     return (NAMESPACE, table_name)
+
+
+def legacy_iceberg_enabled_for(tenant_id: str) -> bool:
+    """True only when `tenant_id` matches the explicitly configured legacy owner."""
+    legacy = os.environ.get("HOLON_ICEBERG_LEGACY_TENANT", "").strip()
+    return bool(legacy) and tenant_id == legacy
 
 
 def iceberg_read_identifiers(tenant_id: str, table_name: str) -> tuple[tuple[str, str], ...]:

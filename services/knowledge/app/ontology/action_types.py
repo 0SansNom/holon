@@ -318,6 +318,13 @@ async def create_action_type(
         await assert_action_change_compatible(
             pool, tenant_id=tenant_id, action_name=name, new_action=new_action,
         )
+    if writeback_dataset:
+        from ..writeback_targets import validate_writeback_dataset
+
+        try:
+            validate_writeback_dataset(writeback_dataset)
+        except ValueError as exc:
+            raise InvalidDefinition(str(exc)) from exc
     await _write_action_type(
         pool, tenant_id, name, target_object_type, target_interface, required_permission, risk_level,
         description, parameters, edits, submission_criteria, function_side_effect, writeback_dataset,

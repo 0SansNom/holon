@@ -18,7 +18,16 @@ import { useAuthStore } from "../../store/auth";
 import { SkeletonBlock } from "../common/Skeleton";
 import { CLASSIFICATIONS, snakeToCamel, toPascalCase } from "./shared";
 
-export function CreateObjectTypeDialog({ datasetName, onClose }: { datasetName: string; onClose: () => void }) {
+export function CreateObjectTypeDialog({
+  datasetName,
+  workspaceId,
+  onClose,
+}: {
+  datasetName: string;
+  workspaceId?: string;
+  onClose: () => void;
+}) {
+  const resolvedWorkspaceId = workspaceId ?? WORKSPACE_ID;
   const { data: preview, isLoading: previewLoading, error: previewError } = useDatasetPreview(datasetName);
   const [name, setName] = useState(toPascalCase(datasetName));
   const [description, setDescription] = useState("");
@@ -99,7 +108,7 @@ export function CreateObjectTypeDialog({ datasetName, onClose }: { datasetName: 
     try {
       await createType.mutateAsync({
         name,
-        source_dataset_urn: `hl:${tenantId}:${WORKSPACE_ID}:dataset:${datasetName}`,
+        source_dataset_urn: `hl:${tenantId}:${resolvedWorkspaceId}:dataset:${datasetName}`,
         property_mapping: propertyMapping,
         description,
         column_classification: columnClassification,

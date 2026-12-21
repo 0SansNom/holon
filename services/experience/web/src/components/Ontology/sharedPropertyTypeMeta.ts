@@ -13,7 +13,7 @@ export type MetaState = {
   formatDatetimeStyle: Extract<PropertyFormatRule, { kind: "datetime" }>["style"];
   // The form only edits a format's kind (plus currency / datetime style);
   // the stored rule keeps the rest (units, badge colors, link target).
-  loadedFormat: PropertyFormatRule | null;
+  loadedFormat?: PropertyFormatRule | null;
 };
 
 export const DEFAULT_META: MetaState = {
@@ -41,15 +41,37 @@ export function metaFromSpt(spt: SharedPropertyType): MetaState {
   };
 }
 
-export function serializeFormat(meta: MetaState): PropertyFormatRule | null {
-  const loaded = meta.loadedFormat;
-  if (loaded && loaded.kind === meta.formatKind && !["currency", "datetime"].includes(loaded.kind)) return loaded;
-  if (meta.formatKind === "currency") return { kind: "currency", currency: meta.formatCurrency || "EUR" };
-  if (meta.formatKind === "numeric") return { kind: "numeric", style: "decimal" };
-  if (meta.formatKind === "datetime") return { kind: "datetime", style: meta.formatDatetimeStyle };
+export function serializeFormat(
+  meta: MetaState,
+  existingFormat?: PropertyFormatRule | null,
+): PropertyFormatRule | null {
+  const loaded = existingFormat ?? meta.loadedFormat ?? null;
+  if (meta.formatKind === "currency") {
+    const currency = meta.formatCurrency || "EUR";
+    if (loaded?.kind === "currency") {
+      return { ...loaded, kind: "currency", currency };
+    }
+    return { kind: "currency", currency };
+  }
+  if (meta.formatKind === "numeric") {
+    if (loaded?.kind === "numeric") return loaded;
+    return { kind: "numeric", style: "decimal" };
+  }
+  if (meta.formatKind === "datetime") {
+    if (loaded?.kind === "datetime") {
+      return { ...loaded, kind: "datetime", style: meta.formatDatetimeStyle };
+    }
+    return { kind: "datetime", style: meta.formatDatetimeStyle };
+  }
   if (meta.formatKind === "principal") return { kind: "principal" };
-  if (meta.formatKind === "resource-link") return { kind: "resource-link", resourceType: "object-type" };
-  if (meta.formatKind === "badge") return { kind: "badge", colors: {} };
+  if (meta.formatKind === "resource-link") {
+    if (loaded?.kind === "resource-link") return loaded;
+    return { kind: "resource-link", resourceType: "object-type" };
+  }
+  if (meta.formatKind === "badge") {
+    if (loaded?.kind === "badge") return loaded;
+    return { kind: "badge", colors: {} };
+  }
   return null;
 }
 

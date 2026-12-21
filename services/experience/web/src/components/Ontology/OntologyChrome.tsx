@@ -23,6 +23,7 @@ import {
   type BranchKind,
 } from "../../api/hooks";
 import { usePaletteIntentStore, type PaletteIntent } from "../../store/paletteIntent";
+import { buildActionTypeBranchDefinition } from "./actionTypeForm";
 import { BranchesDialog } from "./BranchesDialog";
 import type { OntologyTabId } from "./ontologyTabs";
 import { urnShortName } from "../ObjectExplorer/objectExplorerUtils";
@@ -434,25 +435,7 @@ function buildBranchDefinition(
   if (kind === "action_type") {
     const at = (data.actionTypes ?? []).find((x) => x.name === name);
     if (!at) return null;
-    return {
-      target_object_type: at.target_object_type,
-      target_interface: at.target_interface,
-      required_permission: at.required_permission,
-      risk_level: at.risk_level,
-      description: at.description,
-      parameters: at.parameters,
-      edits: at.edits,
-      submission_criteria: at.submission_criteria,
-      function_side_effect: at.function_side_effect,
-      writeback_dataset: at.writeback_dataset,
-      edit_function: at.edit_function,
-      sections: at.sections,
-      type_classes: at.type_classes ?? [],
-      lifecycle_status: at.lifecycle_status,
-      deprecation_reason: at.deprecation_reason,
-      deprecation_deadline: at.deprecation_deadline,
-      replacement_urn: at.replacement_urn,
-    };
+    return buildActionTypeBranchDefinition(at);
   }
   if (kind === "interface_type") {
     const iface = (data.interfaces ?? []).find((x) => x.name === name);

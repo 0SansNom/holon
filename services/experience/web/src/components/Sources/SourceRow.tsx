@@ -127,7 +127,13 @@ export function SourceRow({
           Iceberg is not affected, but you'd need to reconnect from scratch to sync it again.
         </p>
       </Alert>
-      {creatingType && <CreateObjectTypeDialog datasetName={source.name} onClose={() => setCreatingType(false)} />}
+      {creatingType && (
+        <CreateObjectTypeDialog
+          datasetName={source.name}
+          workspaceId={source.workspace_id}
+          onClose={() => setCreatingType(false)}
+        />
+      )}
     </Card>
   );
 }

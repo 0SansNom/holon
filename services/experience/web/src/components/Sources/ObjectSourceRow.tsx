@@ -132,7 +132,13 @@ export function ObjectSourceRow({
           is kept.
         </p>
       </Alert>
-      {creatingType && <CreateObjectTypeDialog datasetName={source.name} onClose={() => setCreatingType(false)} />}
+      {creatingType && (
+        <CreateObjectTypeDialog
+          datasetName={source.name}
+          workspaceId={source.workspace_id}
+          onClose={() => setCreatingType(false)}
+        />
+      )}
     </Card>
   );
 }

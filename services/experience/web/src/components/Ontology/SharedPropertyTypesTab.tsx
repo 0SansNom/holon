@@ -35,8 +35,8 @@ import {
   type MetaState,
   metaFromSpt,
   metaPayload,
-  serializeFormat,
 } from "./sharedPropertyTypeMeta";
+export { serializeFormat } from "./sharedPropertyTypeMeta";
 
 function VisibilityField({ meta, onChange }: { meta: MetaState; onChange: (next: MetaState) => void }) {
   return (
@@ -332,7 +332,9 @@ export function SharedPropertyTypesTab() {
     isPending: editPending,
   } = useAsyncAction(async () => {
     if (!editing) return;
-    const format = serializeFormat(editMeta);
+    const existingFormat = editing.property_format ?? null;
+    const format = serializeFormat(editMeta, existingFormat);
+    const formatChanged = JSON.stringify(format) !== JSON.stringify(existingFormat);
     const previousProject = editing.project_urn ?? "";
     await updateSharedPropertyType.mutateAsync({
       apiName: editing.api_name,
@@ -343,8 +345,12 @@ export function SharedPropertyTypesTab() {
         render_hints: editMeta.renderHints,
         type_classes: parseTypeClassesInput(editMeta.typeClasses),
         aliases: parseAliasesInput(editMeta.aliases),
-        property_format: format ?? undefined,
-        clear_property_format: format === null,
+        ...(formatChanged
+          ? {
+              property_format: format ?? undefined,
+              clear_property_format: format === null,
+            }
+          : {}),
         project_urn: editProjectUrn || undefined,
         clear_project_urn: !editProjectUrn && !!previousProject,
       },
