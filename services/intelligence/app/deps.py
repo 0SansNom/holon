@@ -116,11 +116,12 @@ async def enforce_spend(principal: Principal) -> None:
 
 
 async def record_response_tokens(principal: Principal, body: dict) -> None:
-    tokens = body.get("tokens") or {}
-    total = int(tokens.get("input") or 0) + int(tokens.get("output") or 0)
-    consumed = body.get("consumed") or {}
-    if "tokens" in consumed:
-        total = max(total, int(consumed.get("tokens") or 0))
+    tokens = body.get("tokens")
+    if isinstance(tokens, dict):
+        total = int(tokens.get("input") or 0) + int(tokens.get("output") or 0)
+    else:
+        consumed = body.get("consumed") or {}
+        total = int(consumed.get("tokens") or 0) if "tokens" in consumed else 0
     await spend_limits.record_tokens(pool, tenant_id=principal.tenant_id, tokens=total)
 
 

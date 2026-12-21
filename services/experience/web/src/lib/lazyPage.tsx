@@ -4,7 +4,7 @@ import { RegistryPageSkeleton } from "../components/common/Skeleton";
 import { clearStaleChunkReloadFlag, reloadOnceForStaleChunk } from "./staleChunk";
 
 export function lazyPage(
-  factory: () => Promise<Record<string, ComponentType<object>>>,
+  factory: () => Promise<Record<string, unknown>>,
   exportName: string,
   fallback: ReactNode = <RegistryPageSkeleton />,
 ): () => React.JSX.Element {
@@ -12,7 +12,7 @@ export function lazyPage(
     try {
       const mod = await factory();
       clearStaleChunkReloadFlag();
-      return { default: mod[exportName] };
+      return { default: mod[exportName] as ComponentType<object> };
     } catch (err) {
       if (reloadOnceForStaleChunk(err)) {
         return new Promise(() => {

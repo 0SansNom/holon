@@ -145,6 +145,7 @@ export function ApplicationPage() {
           title="Builder"
           panel={
             <ApplicationBuilder
+              key={application?.name ?? "new"}
               definition={draftDefinition}
               objectTypes={objectTypes}
               objectSets={objectSets}

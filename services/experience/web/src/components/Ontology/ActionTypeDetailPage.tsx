@@ -14,10 +14,10 @@ import { BranchesDialog } from "./BranchesDialog";
 import { ActionTypeFormFields } from "./ActionTypeFormFields";
 import {
   actionTypeFormFromRecord,
+  actionTypeBranchDefinition,
   parseActionTypeJsonFields,
   type ActionTypeFormState,
   DEFAULT_ACTION_TYPE_FORM,
-  actionTypeBranchDefinition,
 } from "./actionTypeForm";
 import { parseTypeClassesInput } from "./typeClassUtils";
 import { useAsyncAction } from "../../hooks/useAsyncAction";

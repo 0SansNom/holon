@@ -30,13 +30,23 @@ class RegisterModelRequest(BaseModel):
     input_schema: dict
 
 
+def _validate_segments(name: str, version: str | None = None) -> None:
+    try:
+        model_registry.validate_model_segment(name, field="name")
+        if version is not None:
+            model_registry.validate_model_segment(version, field="version")
+    except ValueError as exc:
+        raise HolonError.invalid_argument("InvalidModelIdentifier", str(exc)) from exc
+
+
 @router.post("/models/{name}")
 async def register_model(
     name: str, body: RegisterModelRequest, principal: Principal = Depends(current_principal)
 ) -> dict:
     """Register an already-trained model artifact."""
     require_intelligence_enabled()
-    existing = await model_registry.get_model(deps.pool, name)
+    _validate_segments(name, body.version)
+    existing = await model_registry.get_model(deps.pool, principal.tenant_id, name)
     if existing is None:
         await _authorize_workspace(principal, "write")
     else:
@@ -65,7 +75,11 @@ async def register_model(
     if existing is None:
 
         async def _compensate():
-            await deps.pool.execute("DELETE FROM model_registration WHERE name = $1", name)
+            await deps.pool.execute(
+                "DELETE FROM model_registration WHERE tenant_id = $1 AND name = $2",
+                principal.tenant_id,
+                name,
+            )
 
         await _seed_ml_model_authz(
             tenant_id=principal.tenant_id, name=name, compensate_delete=_compensate
@@ -88,7 +102,8 @@ async def list_models(principal: Principal = Depends(current_principal)) -> list
 
 @router.get("/models/{name}")
 async def get_model(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    registration = await model_registry.get_model(deps.pool, name)
+    _validate_segments(name)
+    registration = await model_registry.get_model(deps.pool, principal.tenant_id, name)
     if registration is None:
         raise model_not_found(name)
     await _authorize_ml_model(principal, "read", name=name)
@@ -97,18 +112,20 @@ async def get_model(name: str, principal: Principal = Depends(current_principal)
 
 @router.post("/models/{name}/disable")
 async def disable_model(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    if await model_registry.get_model(deps.pool, name) is None:
+    _validate_segments(name)
+    if await model_registry.get_model(deps.pool, principal.tenant_id, name) is None:
         raise model_not_found(name)
     await _authorize_ml_model(principal, "write", name=name)
-    return await model_registry.set_model_status(deps.pool, name, "disabled")
+    return await model_registry.set_model_status(deps.pool, principal.tenant_id, name, "disabled")
 
 
 @router.post("/models/{name}/enable")
 async def enable_model(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    if await model_registry.get_model(deps.pool, name) is None:
+    _validate_segments(name)
+    if await model_registry.get_model(deps.pool, principal.tenant_id, name) is None:
         raise model_not_found(name)
     await _authorize_ml_model(principal, "write", name=name)
-    return await model_registry.set_model_status(deps.pool, name, "active")
+    return await model_registry.set_model_status(deps.pool, principal.tenant_id, name, "active")
 
 
 class PredictRequest(BaseModel):
@@ -118,12 +135,13 @@ class PredictRequest(BaseModel):
 @router.post("/models/{name}/predict")
 async def predict(name: str, body: PredictRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Execute model prediction inference synchronously."""
-    if await model_registry.get_model(deps.pool, name) is None:
+    _validate_segments(name)
+    if await model_registry.get_model(deps.pool, principal.tenant_id, name) is None:
         raise model_not_found(name)
     await _authorize_ml_model(principal, "read", name=name)
     try:
         prediction = await model_registry.predict(
-            deps.pool, deps.s3, MODEL_BUCKET, name=name, features=body.features
+            deps.pool, deps.s3, MODEL_BUCKET, tenant_id=principal.tenant_id, name=name, features=body.features
         )
     except model_registry.ModelRegistryError as exc:
         raise HolonError.from_http(exc.http_status, str(exc), error_name="ModelRegistryError") from exc

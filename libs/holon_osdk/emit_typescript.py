@@ -96,6 +96,15 @@ def _ts_type_for(
     raise ValueError(f"unknown property_types kind: {prop.kind!r}")
 
 
+def _escape_jsdoc(text: str) -> str:
+    return (
+        text.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("*/", "*\\/")
+    )
+
+
 def _field_doc(prop: PropertyType, shared_property_types: dict[str, SharedPropertyType]) -> str:
     """Same reasoning as `emit_python.py`'s `_field_comment`: a Shared
     Property Type's `display_name`/`description` has to surface
@@ -105,7 +114,7 @@ def _field_doc(prop: PropertyType, shared_property_types: dict[str, SharedProper
         return ""
     spt = shared_property_types[prop.shared_property_type]
     text = spt.display_name + (f" — {spt.description}" if spt.description else "")
-    return f"  /** {text} */\n"
+    return f"  /** {_escape_jsdoc(text)} */\n"
 
 
 def _emit_object_type(
@@ -140,7 +149,7 @@ def _emit_object_type(
             )
 
     body = "\n".join(field_lines)
-    doc = f"/** {object_type.description} */\n" if object_type.description else ""
+    doc = f"/** {_escape_jsdoc(object_type.description)} */\n" if object_type.description else ""
     interface_def = f"{doc}export interface {_safe_interface_name(object_type.name)} {{\n{body}\n}}\n"
     return "\n".join(struct_interfaces) + interface_def
 
@@ -163,7 +172,7 @@ def _emit_action_function(action: ActionTypeSchema) -> str:
     body_params = f"{{ {params_object} }}" if params_object else "{}"
     body_literal = f"{{ reason, parameters: {body_params} }}"
     return (
-        f"/** {action.description} */\n"
+        f"/** {_escape_jsdoc(action.description)} */\n"
         f"export async function {function_name}(\n"
         f"  knowledgeUrl: string, token: string, instanceId: string, reason: string{signature_tail}\n"
         f"): Promise<Record<string, unknown>> {{\n"
@@ -299,9 +308,9 @@ def _emit_ontology_interface(
             f"{_field_doc(prop, shared_property_types)}  {prop_name}?: {_ts_type_for(prop, value_types, shared_property_types)};"
         )
     body = "\n".join(field_lines)
-    doc_bits = [iface.description] if iface.description else []
+    doc_bits = [_escape_jsdoc(iface.description)] if iface.description else []
     if iface.parent_interfaces:
-        doc_bits.append(f"extends {', '.join(iface.parent_interfaces)}")
+        doc_bits.append(f"extends {', '.join(_escape_jsdoc(p) for p in iface.parent_interfaces)}")
     doc = f"/** {' — '.join(doc_bits)} */\n" if doc_bits else ""
     type_block = f"{doc}export interface {type_name} {{\n{body}\n}}\n"
     fn = _safe_fn_token(f"list_interface_{iface.name}")

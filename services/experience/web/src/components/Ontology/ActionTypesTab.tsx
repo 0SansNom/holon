@@ -13,10 +13,10 @@ import { ActionTypeFormFields } from "./ActionTypeFormFields";
 import {
   DEFAULT_ACTION_TYPE_FORM,
   actionTypeFormFromRecord,
+  actionTypeBranchDefinition,
   isActionTypeCreateValid,
   parseActionTypeJsonFields,
   type ActionTypeFormState,
-  actionTypeBranchDefinition,
 } from "./actionTypeForm";
 import { isEphemeralTestName } from "./ephemeralResources";
 import { parseTypeClassesInput } from "./typeClassUtils";
