@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { principalScopedStorage, scopeToPrincipal } from "./principalScoped";
 
 type ObjectExplorerFavoritesState = {
   objectTypes: string[];
@@ -24,8 +25,11 @@ export const useObjectExplorerFavoritesStore = create<ObjectExplorerFavoritesSta
     }),
     {
       name: "hl-oe-favorites",
+      storage: principalScopedStorage,
       version: 1,
       partialize: (state) => ({ objectTypes: state.objectTypes }),
     },
   ),
 );
+
+scopeToPrincipal(useObjectExplorerFavoritesStore);
