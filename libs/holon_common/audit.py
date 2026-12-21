@@ -48,6 +48,50 @@ def clear_durable_audit_hooks() -> None:
     _durable_hooks.clear()
 
 
+# One bounded queue and one writer per event loop: durable writes never
+# outnumber one pool connection, and a slow database drops records (still
+# on stdout) instead of growing memory.
+_QUEUE_MAX = 10_000
+_queue: Optional["asyncio.Queue[dict[str, Any]]"] = None
+_queue_loop: Optional[asyncio.AbstractEventLoop] = None
+_writer: Optional["asyncio.Task[None]"] = None
+_dropped = 0
+
+
+def _ensure_writer(loop: asyncio.AbstractEventLoop) -> "asyncio.Queue[dict[str, Any]]":
+    global _queue, _queue_loop, _writer
+    if _queue is None or _queue_loop is not loop or _writer is None or _writer.done():
+        if _queue is None or _queue_loop is not loop:
+            _queue = asyncio.Queue(maxsize=_QUEUE_MAX)
+            _queue_loop = loop
+        _writer = loop.create_task(_write_durable(_queue))
+    return _queue
+
+
+async def _write_durable(queue: "asyncio.Queue[dict[str, Any]]") -> None:
+    while True:
+        record = await queue.get()
+        try:
+            for hook in list(_durable_hooks):
+                await _safe_durable(hook, record)
+        finally:
+            queue.task_done()
+
+
+async def flush_durable_audit(timeout: float = 10.0) -> None:
+    """Writes the queued records, then stops the writer. Call before closing the pool."""
+    global _writer
+    queue, writer = _queue, _writer
+    if queue is None or writer is None or _queue_loop is not asyncio.get_running_loop():
+        return
+    try:
+        await asyncio.wait_for(queue.join(), timeout)
+    except asyncio.TimeoutError:
+        _audit_logger.warning("durable audit flush timed out with %d records pending", queue.qsize())
+    writer.cancel()
+    _writer = None
+
+
 def build_audit_record(
     *,
     category: str,
@@ -129,8 +173,13 @@ def emit_audit(
         except RuntimeError:
             loop = None
         if loop is not None:
-            for hook in _durable_hooks:
-                loop.create_task(_safe_durable(hook, record))
+            try:
+                _ensure_writer(loop).put_nowait(record)
+            except asyncio.QueueFull:
+                global _dropped
+                _dropped += 1
+                if _dropped == 1 or _dropped % 1000 == 0:
+                    _audit_logger.warning("durable audit queue full; %d records kept on stdout only", _dropped)
     return record
 
 

@@ -46,7 +46,8 @@ least:
 | Key | Used by |
 |---|---|
 | `HOLON_JWT_SECRET` | every service (HS256 — `values.yaml` default) |
-| `HOLON_JWT_PRIVATE_KEYS` / `HOLON_JWT_PUBLIC_KEYS` | every service when `jwt.algorithm=RS256` (`values-production.yaml` requires this) |
+| `HOLON_JWT_PUBLIC_KEYS` | every service when `jwt.algorithm=RS256` (`values-production.yaml` requires this): every kid's public key |
+| `HOLON_JWT_PRIVATE_KEYS_<SERVICE>` | that service only, when `jwt.algorithm=RS256`: JSON kid→PEM of its own kids (mounted as `HOLON_JWT_PRIVATE_KEYS`; override the key with `services.<name>.jwtPrivateKeysSecretKey`) |
 | `HOLON_SPICEDB_PRESHARED_KEY` | every service |
 | `POSTGRES_PASSWORD` | every service |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | connectivity, knowledge, intelligence (S3/MinIO) |
@@ -54,11 +55,23 @@ least:
 | `ANTHROPIC_API_KEY` | intelligence |
 | `HOLON_OIDC_CLIENT_SECRET` | identity, only if `oidc.enabled` |
 | `VOYAGE_API_KEY` | intelligence, only if `HOLON_EMBEDDING_PROVIDER=voyage` |
-| `HOLON_BOOTSTRAP_ADMIN_SECRET` | identity — required on first boot of an empty instance (or break-glass repair with `HOLON_BOOTSTRAP_ADMIN_RESET_SECRET=true`, also here); `envFrom: secretRef` exposes every key you put in this Secret, so no chart template change is needed to add it |
+| `HOLON_BOOTSTRAP_ADMIN_SECRET` | identity — required on first boot of an empty instance (or break-glass repair with `HOLON_BOOTSTRAP_ADMIN_RESET_SECRET=true`, also here); |
+
+Pods receive only the keys listed in `secretEnv.common` and their own
+`services.<name>.secretEnv` (each optional), never the whole Secret. To
+expose another key, add it to one of those lists.
+
+Under RS256 each non-Identity service signs with its own kids (default: the
+service name, `services.<name>.jwtKids`). The ConfigMap publishes them with
+`services.<name>.mintablePrincipals` as `HOLON_JWT_SERVICE_KIDS`; every
+service then refuses a user token, or a principal outside that list,
+signed with a service kid. Only Identity's kids (any kid not listed there)
+sign user sessions. Production boot refuses a service that holds a kid
+outside `HOLON_JWT_SERVICE_KIDS`.
 
 `secretBackend` (default `kubernetes`) is read by `libs/holon_common`'s
 pluggable secret provider — `env` (this chart's actual mechanism, despite
-the name: the Secret's keys land as env vars via `envFrom`) or `vault` if
+the name: the Secret's keys land as env vars) or `vault` if
 you've wired the app side to fetch from Vault directly instead.
 
 ## Known chart limitations
@@ -94,6 +107,16 @@ you've wired the app side to fetch from Vault directly instead.
 - **JWT** — ConfigMap sets `HOLON_JWT_ALG` from `jwt.algorithm` (default
   HS256 in `values.yaml`). The production overlay sets RS256 and
   `jwt.requireAsymmetric: true`; keys live in `existingSecret`.
+- **Pod security** — services run as UID 10001 with `runAsNonRoot`, no
+  privilege escalation, all capabilities dropped, `RuntimeDefault` seccomp
+  and no ServiceAccount token (Pod Security `restricted`). Intelligence also
+  has a read-only root filesystem (`services.<name>.readOnlyRootFilesystem`)
+  with writable `/tmp` and `~/.cache`. The Knowledge plugin host runs as
+  root by design, keeping only `pluginHost.capabilities`.
+- **Probes and resources** — a `startupProbe` on `/live` allows
+  `probes.startupFailureThreshold` × 10 s (default 10 min) for migrations
+  and dependency waits before liveness applies. Requests/limits come from
+  `resources`, overridable per service.
 - **Observability** — `observability.serviceMonitor` /
   `observability.prometheusRule` are off by default (need Prometheus
   Operator CRDs). Standalone YAML: `deploy/observability/`.

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 
 import asyncpg
 from pydantic import ValidationError
@@ -55,6 +56,31 @@ async def enqueue(conn: asyncpg.Connection, envelope: EventEnvelope) -> None:
     )
 
 
+_PURGE_INTERVAL_SECONDS = 600.0
+_PURGE_BATCH = 1000
+
+
+def _retention_hours() -> float:
+    return float(os.environ.get("HOLON_OUTBOX_RETENTION_HOURS") or 168)
+
+
+async def purge_published(conn: asyncpg.Connection, *, retention_hours: float, batch: int = _PURGE_BATCH) -> int:
+    """Deletes published rows older than the retention, in bounded batches."""
+    total = 0
+    while True:
+        status = await conn.execute(
+            "DELETE FROM event_outbox WHERE id IN ("
+            "SELECT id FROM event_outbox WHERE published_at < now() - make_interval(secs => $1) "
+            "ORDER BY published_at LIMIT $2)",
+            retention_hours * 3600.0,
+            batch,
+        )
+        deleted = int(str(status or "DELETE 0").rsplit(" ", 1)[-1])
+        total += deleted
+        if deleted < batch:
+            return total
+
+
 async def relay_forever(
     pool: asyncpg.Pool,
     producer: EventProducer,
@@ -74,7 +100,12 @@ async def relay_forever(
     so much as hiccups, which this host has done more than once this
     session. Validated explicitly here, before the send, specifically so
     the two failure classes can be told apart.
+
+    Published rows older than `HOLON_OUTBOX_RETENTION_HOURS` (default 168)
+    are purged every ten minutes.
     """
+    loop = asyncio.get_running_loop()
+    next_purge = loop.time()
     while True:
         try:
             while True:
@@ -135,6 +166,10 @@ async def relay_forever(
                     await conn.execute(
                         "UPDATE event_outbox SET published_at = now() WHERE id = $1", row["id"]
                     )
+            if loop.time() >= next_purge:
+                next_purge = loop.time() + _PURGE_INTERVAL_SECONDS
+                async with pool.acquire() as conn:
+                    await purge_published(conn, retention_hours=_retention_hours())
         except Exception:  # noqa: BLE001 — the relay must never die silently
             logger.exception("outbox relay error, retrying in %ss", poll_interval)
         await asyncio.sleep(poll_interval)

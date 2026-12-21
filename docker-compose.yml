@@ -170,7 +170,7 @@ services:
       CATALOG_JDBC_USER: holon
       CATALOG_JDBC_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "8181:8181"
+      - "127.0.0.1:8181:8181"
 
   # One-shot migration initializer for SpiceDB
   spicedb-migrate:
@@ -210,14 +210,14 @@ services:
     volumes:
       - ./tests/fixtures/opa/holon.rego:/policies/holon.rego:ro
     ports:
-      - "8281:8181"
+      - "127.0.0.1:8281:8181"
 
   mongodb:
     image: mongo:7
     volumes:
       - mongo-data:/data/db
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
 
   # Test-only MySQL fixture for the SQL multi-driver connector (dialect=mysql).
   mysql:
@@ -278,8 +278,8 @@ services:
       - --kafka-addr=INTERNAL://0.0.0.0:9092,OUTSIDE://0.0.0.0:19092
       - --advertise-kafka-addr=INTERNAL://redpanda:9092,OUTSIDE://localhost:19092
     ports:
-      - "9092:9092"
-      - "19092:19092"
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:19092:19092"
     healthcheck:
       test: [ "CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'" ]
       interval: 5s
@@ -313,7 +313,7 @@ services:
       # compose file. Production chart enables OpenSearch security.
       - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD}
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     volumes:
       - opensearch-data:/usr/share/opensearch/data
     healthcheck:
@@ -330,7 +330,7 @@ services:
     image: qdrant/qdrant:latest
     restart: unless-stopped
     ports:
-      - "6333:6333"
+      - "127.0.0.1:6333:6333"
     volumes:
       - qdrant-data:/qdrant/storage
 

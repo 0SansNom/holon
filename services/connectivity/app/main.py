@@ -31,6 +31,7 @@ from holon_common.readiness import (
 )
 from holon_common.service_runtime import (
     boot_postgres,
+    flush_durable_audit,
     reset_durable_audit,
     start_outbox_relay,
     start_principal_status,
@@ -100,6 +101,7 @@ async def lifespan(app: FastAPI):
         task.cancel()
     await stop_outbox(outbox_handle)
     await app.state.authz.aclose()
+    await flush_durable_audit()
     await app.state.pool.close()
 
 

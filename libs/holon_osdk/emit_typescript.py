@@ -22,7 +22,13 @@ from .schema import (
     RelationTypeSchema,
     SharedPropertyType,
     ValueType,
+    code_text,
+    validate_identifiers,
 )
+
+
+def _doc(text: object) -> str:
+    return code_text(text).replace("*/", "*\\/")
 
 _BASE_TYPE_TO_TS = {
     "string": "string",
@@ -96,15 +102,6 @@ def _ts_type_for(
     raise ValueError(f"unknown property_types kind: {prop.kind!r}")
 
 
-def _escape_jsdoc(text: str) -> str:
-    return (
-        text.replace("\r\n", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("*/", "*\\/")
-    )
-
-
 def _field_doc(prop: PropertyType, shared_property_types: dict[str, SharedPropertyType]) -> str:
     """Same reasoning as `emit_python.py`'s `_field_comment`: a Shared
     Property Type's `display_name`/`description` has to surface
@@ -114,7 +111,7 @@ def _field_doc(prop: PropertyType, shared_property_types: dict[str, SharedProper
         return ""
     spt = shared_property_types[prop.shared_property_type]
     text = spt.display_name + (f" — {spt.description}" if spt.description else "")
-    return f"  /** {_escape_jsdoc(text)} */\n"
+    return f"  /** {_doc(text)} */\n"
 
 
 def _emit_object_type(
@@ -149,7 +146,7 @@ def _emit_object_type(
             )
 
     body = "\n".join(field_lines)
-    doc = f"/** {_escape_jsdoc(object_type.description)} */\n" if object_type.description else ""
+    doc = f"/** {_doc(object_type.description)} */\n" if object_type.description else ""
     interface_def = f"{doc}export interface {_safe_interface_name(object_type.name)} {{\n{body}\n}}\n"
     return "\n".join(struct_interfaces) + interface_def
 
@@ -172,7 +169,7 @@ def _emit_action_function(action: ActionTypeSchema) -> str:
     body_params = f"{{ {params_object} }}" if params_object else "{}"
     body_literal = f"{{ reason, parameters: {body_params} }}"
     return (
-        f"/** {_escape_jsdoc(action.description)} */\n"
+        f"/** {_doc(action.description)} */\n"
         f"export async function {function_name}(\n"
         f"  knowledgeUrl: string, token: string, instanceId: string, reason: string{signature_tail}\n"
         f"): Promise<Record<string, unknown>> {{\n"
@@ -204,7 +201,7 @@ def _emit_link_accessors(relation: RelationTypeSchema, emitted: set[str]) -> str
     if fwd not in emitted:
         emitted.add(fwd)
         blocks.append(
-            f"/** Traverse `{relation.name}` forward ({relation.source_api_name}). */\n"
+            f"/** Traverse `{_doc(relation.name)}` forward ({relation.source_api_name}). */\n"
             f"export async function get_{fwd}(\n"
             f"  knowledgeUrl: string, token: string, instanceId: string\n"
             f"): Promise<Record<string, unknown>> {{\n"
@@ -222,7 +219,7 @@ def _emit_link_accessors(relation: RelationTypeSchema, emitted: set[str]) -> str
     if rev not in emitted:
         emitted.add(rev)
         blocks.append(
-            f"/** Traverse `{relation.name}` reverse ({relation.target_api_name}). */\n"
+            f"/** Traverse `{_doc(relation.name)}` reverse ({relation.target_api_name}). */\n"
             f"export async function get_{rev}(\n"
             f"  knowledgeUrl: string, token: string, instanceId: string\n"
             f"): Promise<Record<string, unknown>> {{\n"
@@ -242,7 +239,7 @@ def _emit_link_accessors(relation: RelationTypeSchema, emitted: set[str]) -> str
         if link_name not in emitted:
             emitted.add(link_name)
             blocks.append(
-                f"/** Link write for `{relation.name}` (sets FK `{relation.source_property}`). */\n"
+                f"/** Link write for `{_doc(relation.name)}` (sets FK `{_doc(relation.source_property)}`). */\n"
                 f"export async function {link_name}(\n"
                 f"  knowledgeUrl: string, token: string, instanceId: string, targetId: unknown\n"
                 f"): Promise<Record<string, unknown>> {{\n"
@@ -263,7 +260,7 @@ def _emit_link_accessors(relation: RelationTypeSchema, emitted: set[str]) -> str
         if unlink_name not in emitted:
             emitted.add(unlink_name)
             blocks.append(
-                f"/** Unlink for `{relation.name}` (clears FK `{relation.source_property}`). */\n"
+                f"/** Unlink for `{_doc(relation.name)}` (clears FK `{_doc(relation.source_property)}`). */\n"
                 f"export async function {unlink_name}(\n"
                 f"  knowledgeUrl: string, token: string, instanceId: string\n"
                 f"): Promise<Record<string, unknown>> {{\n"
@@ -308,10 +305,10 @@ def _emit_ontology_interface(
             f"{_field_doc(prop, shared_property_types)}  {prop_name}?: {_ts_type_for(prop, value_types, shared_property_types)};"
         )
     body = "\n".join(field_lines)
-    doc_bits = [_escape_jsdoc(iface.description)] if iface.description else []
+    doc_bits = [iface.description] if iface.description else []
     if iface.parent_interfaces:
-        doc_bits.append(f"extends {', '.join(_escape_jsdoc(p) for p in iface.parent_interfaces)}")
-    doc = f"/** {' — '.join(doc_bits)} */\n" if doc_bits else ""
+        doc_bits.append(f"extends {', '.join(iface.parent_interfaces)}")
+    doc = f"/** {_doc(' — '.join(doc_bits))} */\n" if doc_bits else ""
     type_block = f"{doc}export interface {type_name} {{\n{body}\n}}\n"
     fn = _safe_fn_token(f"list_interface_{iface.name}")
     list_block = (
@@ -333,6 +330,7 @@ def _emit_ontology_interface(
 
 
 def emit_typescript(schema: OntologySchema) -> str:
+    validate_identifiers(schema)
     header = (
         "/**\n"
         " * Generated by `holon codegen typescript` — do not hand-edit.\n"

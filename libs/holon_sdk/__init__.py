@@ -23,6 +23,14 @@ from typing import Any, Optional
 __all__ = ["HolonClient"]
 
 
+def _json_or_text(raw: bytes) -> Any:
+    """A proxy error page (502 HTML) is returned as `{"detail": text}`."""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"detail": raw.decode(errors="replace")}
+
+
 class HolonClient:
     def __init__(self, *, identity_url: str, timeout: float = 30.0):
         self.identity_url = identity_url
@@ -44,9 +52,9 @@ class HolonClient:
             req.add_header("Authorization", f"Bearer {token}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                return response.status, json.loads(response.read())
+                return response.status, _json_or_text(response.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read())
+            return exc.code, _json_or_text(exc.read())
 
     def token_for(self, principal_urn: str, *, client_secret: Optional[str] = None, timeout: float = 60.0) -> str:
         """Polls, not a single attempt: Identity may not be up yet (a
@@ -61,11 +69,15 @@ class HolonClient:
         deadline = time.monotonic() + timeout
         last_status, last_body = None, None
         while time.monotonic() < deadline:
-            last_status, last_body = self.request(
-                "POST", f"{self.identity_url}/token", body={"principal_urn": principal_urn, "client_secret": secret}
-            )
-            if last_status == 200:
-                return last_body["access_token"]
+            try:
+                last_status, last_body = self.request(
+                    "POST", f"{self.identity_url}/token", body={"principal_urn": principal_urn, "client_secret": secret}
+                )
+            except (urllib.error.URLError, OSError) as exc:  # not listening yet
+                last_status, last_body = None, str(getattr(exc, "reason", exc))
+            else:
+                if last_status == 200:
+                    return last_body["access_token"]
             time.sleep(1.5)
         raise TimeoutError(
             f"could not mint a token for {principal_urn} within {timeout}s "

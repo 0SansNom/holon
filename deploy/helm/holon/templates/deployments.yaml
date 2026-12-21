@@ -1,4 +1,7 @@
+{{- $rs256 := eq (.Values.jwt.algorithm | default "HS256") "RS256" }}
 {{- range $name, $svc := .Values.services }}
+{{- if or (ne $name "intelligence") $.Values.intelligenceEnabled }}
+{{- $readOnlyRoot := $svc.readOnlyRootFilesystem | default false }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -21,23 +24,54 @@ spec:
       {{- if and (eq $name "intelligence") $svc.runtimeClassName }}
       runtimeClassName: {{ $svc.runtimeClassName | quote }}
       {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: {{ $name }}
           image: "{{ $.Values.image.registry }}/{{ $.Values.image.repository }}/{{ $name }}:{{ $.Values.image.tag }}"
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: {{ $readOnlyRoot }}
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8000
               name: http
           envFrom:
             - configMapRef:
                 name: holon-config
-            - secretRef:
-                name: {{ $.Values.existingSecret }}
           env:
+            # Only the keys this service needs come from existingSecret
+            # (secretEnv.common + services.<name>.secretEnv); absent ones are skipped.
+            {{- range (concat ($.Values.secretEnv.common | default list) ($svc.secretEnv | default list)) | uniq }}
+            {{- if not (and $rs256 (has . (list "HOLON_JWT_SECRET" "HOLON_JWT_SECRETS"))) }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret }}
+                  key: {{ . }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- if $rs256 }}
+            # Each service signs with its own key; see jwt.serviceKids in the README.
+            - name: HOLON_JWT_PRIVATE_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret }}
+                  key: {{ $svc.jwtPrivateKeysSecretKey | default (printf "HOLON_JWT_PRIVATE_KEYS_%s" (upper $name)) }}
+            {{- if $svc.jwtActiveKid }}
+            - name: HOLON_JWT_ACTIVE_KID
+              value: {{ $svc.jwtActiveKid | quote }}
+            {{- end }}
+            {{- end }}
             # K8s expands $(VAR) from env vars defined on this container.
-            # existingSecret must provide POSTGRES_PASSWORD (and optionally
-            # POSTGRES_USER). Prefer putting a full HOLON_DB_URL_* per
-            # service in the secret instead if passwords contain special chars.
+            # existingSecret must provide POSTGRES_PASSWORD.
             - name: POSTGRES_USER
               value: {{ $.Values.external.postgresUser | default "holon" | quote }}
             - name: POSTGRES_PASSWORD
@@ -51,34 +85,31 @@ spec:
             - name: HOLON_ENV
               value: {{ $.Values.holonEnv | quote }}
             {{- end }}
+            - name: HOLON_MINTABLE_PRINCIPAL_URNS
+              value: {{ join "," ($svc.mintablePrincipals | default list) | quote }}
             {{- if eq $name "identity" }}
             - name: HOLON_SPICEDB_SCHEMA_PATH
               value: {{ $.Values.external.spicedbSchemaPath | default "/app/spicedb-schema.zed" | quote }}
             - name: HOLON_ALLOW_USER_JWT_MINT
               value: "true"
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: ""
-            {{- else if eq $name "connectivity" }}
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: "connectivity-pipeline-runner"
-            {{- else if eq $name "knowledge" }}
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: "knowledge-project-validator,knowledge-model-caller"
-            {{- else if eq $name "automation" }}
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: "automation-workflow-engine,ingest-bot"
-            {{- else if eq $name "intelligence" }}
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: "intelligence-indexer,ingest-bot"
-            {{- else if eq $name "experience" }}
-            - name: HOLON_MINTABLE_PRINCIPAL_URNS
-              value: "ingest-bot"
             {{- end }}
+          {{- with $svc.resources | default $.Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # Boot runs migrations and waits for Kafka/Identity before the socket
+          # opens; liveness only starts once this has passed.
+          startupProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: {{ $.Values.probes.startupFailureThreshold | default 60 }}
           readinessProbe:
             httpGet:
               path: /ready
               port: http
-            initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
@@ -86,20 +117,37 @@ spec:
             httpGet:
               path: /live
               port: http
-            initialDelaySeconds: 15
             periodSeconds: 20
             timeoutSeconds: 2
-          {{- if eq $name "identity" }}
+          {{- if or (eq $name "identity") $readOnlyRoot }}
           volumeMounts:
+            {{- if eq $name "identity" }}
             - name: spicedb-schema
               mountPath: /app/spicedb-schema.zed
               subPath: schema.zed
               readOnly: true
+            {{- end }}
+            {{- if $readOnlyRoot }}
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /home/holon/.cache
+            {{- end }}
+          {{- end }}
+      {{- if or (eq $name "identity") $readOnlyRoot }}
       volumes:
+        {{- if eq $name "identity" }}
         - name: spicedb-schema
           configMap:
             name: holon-spicedb-schema
-          {{- end }}
+        {{- end }}
+        {{- if $readOnlyRoot }}
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+        {{- end }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -115,4 +163,5 @@ spec:
     - port: {{ $svc.port }}
       targetPort: http
       name: http
+{{- end }}
 {{- end }}
