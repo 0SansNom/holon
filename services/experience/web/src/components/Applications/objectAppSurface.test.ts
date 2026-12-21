@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { declaredRelatedLinks, defaultApplicationDefinition } from "./objectAppSurface";
+import { declaredRelatedLinks, defaultApplicationDefinition, objectAppActionNames } from "./objectAppSurface";
 
 describe("declaredRelatedLinks", () => {
   it("exposes only explicitly declared links for the active object type", () => {
@@ -42,5 +42,21 @@ describe("defaultApplicationDefinition", () => {
     expect(definition.surfaces).toEqual([{ type: "objectApp", objectType: "Shipment", route: "/apps/Shipment" }]);
     expect(definition.actionRefs).toEqual([{ action: "Shipment.release", riskClass: "low" }]);
     expect(definition.bindings?.map((binding) => binding.objectType)).toEqual(["Shipment", "Shipment"]);
+  });
+});
+
+describe("objectAppActionNames", () => {
+  it("offers only declared actions that target the object app's own type", () => {
+    const names = objectAppActionNames(
+      "Customer",
+      [{ action: "Customer.archive" }, { action: "Contactable.notify" }],
+      [
+        { name: "Customer.archive", target_object_type: "Customer" },
+        { name: "Customer.merge", target_object_type: "Customer" },
+        { name: "Contactable.notify", target_object_type: "" },
+      ],
+    );
+
+    expect(names).toEqual(["archive"]);
   });
 });
