@@ -2187,7 +2187,7 @@ body,
 }
 
 .hl-struct-compact-field .hl-struct-field-value {
-  font-family: var(--hl-font-mono, ui-monospace, monospace);
+  font-family: var(--hl-mono);
 }
 
 .hl-struct-array,
@@ -2521,10 +2521,6 @@ body,
   margin-bottom: var(--hl-space-4);
 }
 
-.hl-lineage-toolbar .bp5-input-group {
-  min-width: 240px;
-}
-
 .hl-lineage-layout {
   display: flex;
   gap: var(--hl-space-4);
@@ -2626,41 +2622,6 @@ body,
   font-weight: 600;
 }
 
-.hl-mx-xs {
-  margin-left: var(--hl-space-1);
-  margin-right: var(--hl-space-1);
-}
-
-.hl-pipeline-steps {
-  display: flex;
-  flex-direction: column;
-  gap: var(--hl-space-3);
-}
-
-.hl-pipeline-step {
-  display: flex;
-  gap: var(--hl-space-3);
-  align-items: flex-start;
-  padding: var(--hl-space-3);
-  background: var(--hl-bg-panel);
-  border: 1px solid var(--hl-border);
-  border-radius: var(--hl-radius-md);
-}
-
-.hl-pipeline-step-index {
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: var(--hl-accent-soft);
-  color: var(--hl-accent);
-  font-size: var(--hl-text-sm);
-  font-weight: 600;
-}
-
 
 .hl-object-media-thumb {
   max-width: 160px;
@@ -2682,7 +2643,7 @@ body,
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
-  font-family: var(--hl-font-mono, ui-monospace, monospace);
+  font-family: var(--hl-mono);
   font-size: var(--hl-text-sm);
   line-height: 1.45;
   max-width: 48rem;

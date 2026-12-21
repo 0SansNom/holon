@@ -80,7 +80,12 @@ export function ObjectAppView({ application }: { application: Application }) {
       links: declaredRelatedLinks(surfaceObjectType, surfaceLinks, relationTypes),
     };
   }, [surfaceObjectType, application.definition.actionRefs, allActions, surfaceLinks, relationTypes]);
-  const { data: rows } = useObjectAppData(surface ? application.name : undefined);
+  const {
+    data: rows,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+  } = useObjectAppData(surface ? application.name : undefined);
   const invokeAction = useInvokeObjectAppAction(application.name);
   const browseSetPath =
     surfaceObjectType && surfaceObjectSet
@@ -198,6 +203,11 @@ export function ObjectAppView({ application }: { application: Application }) {
             )}
           </tbody>
         </table>
+        {hasNextPage && (
+          <Button minimal small icon="more" loading={isFetchingNextPage} onClick={() => void fetchNextPage()}>
+            Load more
+          </Button>
+        )}
       </div>
 
       <div className="hl-panel hl-object-app-detail">
