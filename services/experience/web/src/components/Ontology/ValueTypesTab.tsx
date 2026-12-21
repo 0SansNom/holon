@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Callout, Checkbox, FormGroup, HTMLSelect, InputGroup, Tag } from "@blueprintjs/core";
+import { Button, Callout, Checkbox, FormGroup, HTMLSelect, InputGroup, Tag } from "@blueprintjs/core";
 import Editor from "@monaco-editor/react";
 import {
   useValueTypes,
@@ -184,6 +184,12 @@ export function ValueTypesTab() {
     closeCreate();
   }, { successMessage: `Value type "${name}" created` });
 
+  // Create and edit share these fields; clear them so "New" starts blank.
+  function closeEdit() {
+    setEditing(null);
+    resetCreate();
+  }
+
   function openEdit(vt: ValueType) {
     setEditing(vt);
     setApiName(vt.api_name || vt.name);
@@ -227,7 +233,7 @@ export function ValueTypesTab() {
         clear_project_urn: !projectUrn && !!previousProject,
       },
     });
-    setEditing(null);
+    closeEdit();
   }, { successMessage: `"${editing?.name ?? "Value type"}" saved` });
 
   const {
@@ -247,7 +253,7 @@ export function ValueTypesTab() {
         replacement_urn: replacementUrn.trim() || undefined,
       },
     });
-    setEditing(null);
+    closeEdit();
   }, { successMessage: `"${editing?.name ?? "Value type"}" deprecated` });
 
   return (
@@ -417,16 +423,16 @@ export function ValueTypesTab() {
       <RegistryDialog
         isOpen={editing !== null}
         title={`Edit ${editing?.name ?? ""}`}
-        onClose={() => setEditing(null)}
+        onClose={closeEdit}
         error={editError || deprecateError}
         isPending={editPending || deprecatePending}
         submitLabel="Save"
         onSubmit={() => submitEdit(undefined)}
         footerStart={
           editing && editing.lifecycle_status !== "deprecated" ? (
-            <button type="button" className="bp5-button" disabled={deprecatePending} onClick={() => submitDeprecate(undefined)}>
+            <Button loading={deprecatePending} onClick={() => submitDeprecate(undefined)}>
               Deprecate
-            </button>
+            </Button>
           ) : undefined
         }
       >

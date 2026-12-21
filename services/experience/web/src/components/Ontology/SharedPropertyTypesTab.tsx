@@ -11,7 +11,7 @@ import {
   useValueTypes,
   useProjects,
 } from "../../api/hooks";
-import type { PropertyFormatRule, PropertyRenderHint, SharedPropertyType } from "../../api/knowledge";
+import type { SharedPropertyType } from "../../api/knowledge";
 import { CardGrid, EmptyState } from "../common/ListPrimitives";
 import { RegistryDialog } from "../common/RegistryDialog";
 import { usePaletteCreateIntent } from "../../hooks/usePaletteCreateIntent";
@@ -29,91 +29,15 @@ import {
   parseAliasesInput,
   parseTypeClassesInput,
 } from "./propertyEditorUtils";
-
-const FORMAT_KINDS = ["", "currency", "numeric", "datetime", "principal", "resource-link", "badge"] as const;
-
-type MetaState = {
-  visibility: "prominent" | "normal" | "hidden";
-  renderHints: PropertyRenderHint[];
-  typeClasses: string;
-  aliases: string;
-  formatKind: (typeof FORMAT_KINDS)[number];
-  formatCurrency: string;
-  formatDatetimeStyle: Extract<PropertyFormatRule, { kind: "datetime" }>["style"];
-};
-
-const DEFAULT_META: MetaState = {
-  visibility: "normal",
-  renderHints: ["searchable"],
-  typeClasses: "",
-  aliases: "",
-  formatKind: "",
-  formatCurrency: "EUR",
-  formatDatetimeStyle: "datetime-short",
-};
-
-function metaFromSpt(spt: SharedPropertyType): MetaState {
-  const format = spt.property_format;
-  return {
-    visibility: spt.visibility ?? "normal",
-    renderHints: spt.render_hints ? [...spt.render_hints] : ["searchable"],
-    typeClasses: (spt.type_classes ?? []).join(", "),
-    aliases: (spt.aliases ?? []).join(", "),
-    formatKind: format?.kind ?? "",
-    formatCurrency: format?.kind === "currency" ? format.currency : "EUR",
-    formatDatetimeStyle: format?.kind === "datetime" ? format.style : "datetime-short",
-  };
-}
-
-export function serializeFormat(
-  meta: MetaState,
-  existingFormat?: PropertyFormatRule | null,
-): PropertyFormatRule | null {
-  if (meta.formatKind === "currency") {
-    const currency = meta.formatCurrency || "EUR";
-    if (existingFormat?.kind === "currency") {
-      return { ...existingFormat, kind: "currency", currency };
-    }
-    return { kind: "currency", currency };
-  }
-  if (meta.formatKind === "numeric") {
-    if (existingFormat?.kind === "numeric") {
-      return { ...existingFormat, kind: "numeric" };
-    }
-    return { kind: "numeric", style: "decimal" };
-  }
-  if (meta.formatKind === "datetime") {
-    if (existingFormat?.kind === "datetime") {
-      return { ...existingFormat, kind: "datetime", style: meta.formatDatetimeStyle };
-    }
-    return { kind: "datetime", style: meta.formatDatetimeStyle };
-  }
-  if (meta.formatKind === "principal") return { kind: "principal" };
-  if (meta.formatKind === "resource-link") {
-    if (existingFormat?.kind === "resource-link") {
-      return { ...existingFormat, kind: "resource-link" };
-    }
-    return { kind: "resource-link", resourceType: "object-type" };
-  }
-  if (meta.formatKind === "badge") {
-    if (existingFormat?.kind === "badge") {
-      return { ...existingFormat, kind: "badge" };
-    }
-    return { kind: "badge", colors: {} };
-  }
-  return null;
-}
-
-function metaPayload(meta: MetaState) {
-  const format = serializeFormat(meta);
-  return {
-    visibility: meta.visibility,
-    render_hints: meta.renderHints,
-    type_classes: parseTypeClassesInput(meta.typeClasses),
-    aliases: parseAliasesInput(meta.aliases),
-    property_format: format ?? undefined,
-  };
-}
+import {
+  DEFAULT_META,
+  FORMAT_KINDS,
+  type MetaState,
+  metaFromSpt,
+  metaPayload,
+  serializeFormat,
+} from "./sharedPropertyTypeMeta";
+export { serializeFormat };
 
 function VisibilityField({ meta, onChange }: { meta: MetaState; onChange: (next: MetaState) => void }) {
   return (

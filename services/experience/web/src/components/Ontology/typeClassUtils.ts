@@ -5,7 +5,7 @@ const TYPE_CLASS_RE =
 
 export function parseTypeClassesInput(raw: string): string[] {
   return raw
-    .split(",")
+    .split(/[,\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }

@@ -13,7 +13,7 @@ import {
 } from "@blueprintjs/core";
 import { useDatasetPreview, useCreateObjectType, useSyncDataset } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import { TENANT_ID, WORKSPACE_ID } from "../../api/config";
+import { WORKSPACE_ID } from "../../api/config";
 import { useAuthStore } from "../../store/auth";
 import { SkeletonBlock } from "../common/Skeleton";
 import { CLASSIFICATIONS, snakeToCamel, toPascalCase } from "./shared";
@@ -27,7 +27,6 @@ export function CreateObjectTypeDialog({
   workspaceId?: string;
   onClose: () => void;
 }) {
-  const tenantId = useAuthStore((s) => s.session?.principal.tenant_id) ?? TENANT_ID;
   const resolvedWorkspaceId = workspaceId ?? WORKSPACE_ID;
   const { data: preview, isLoading: previewLoading, error: previewError } = useDatasetPreview(datasetName);
   const [name, setName] = useState(toPascalCase(datasetName));
@@ -39,6 +38,8 @@ export function CreateObjectTypeDialog({
   const [classifications, setClassifications] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const tenantId = useAuthStore((s) => s.session?.principal.tenant_id);
 
   const createType = useCreateObjectType();
   const sync = useSyncDataset();
@@ -84,14 +85,27 @@ export function CreateObjectTypeDialog({
     }
   }, [propertyKeys, primaryKey, titleKey]);
 
+  async function runSync() {
+    setSyncError(null);
+    try {
+      await sync.mutateAsync(datasetName);
+    } catch (err) {
+      setSyncError(err instanceof ApiError ? err.message : "Couldn't sync the source");
+    }
+  }
+
   async function create() {
     setError(null);
+    if (!tenantId) {
+      setError("Your session has expired. Sign in again.");
+      return;
+    }
+    const columnClassification: Record<string, string> = {};
+    Object.keys(propertyMapping).forEach((property) => {
+      const column = propertyMapping[property];
+      columnClassification[column] = classifications[column] ?? "internal";
+    });
     try {
-      const columnClassification: Record<string, string> = {};
-      Object.keys(propertyMapping).forEach((property) => {
-        const column = propertyMapping[property];
-        columnClassification[column] = classifications[column] ?? "internal";
-      });
       await createType.mutateAsync({
         name,
         source_dataset_urn: `hl:${tenantId}:${resolvedWorkspaceId}:dataset:${datasetName}`,
@@ -102,11 +116,12 @@ export function CreateObjectTypeDialog({
         title_key: titleKey || null,
         plural_display_name: pluralDisplayName || undefined,
       });
-      await sync.mutateAsync(datasetName);
-      setCreated(name);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Couldn't create the Object Type");
+      return;
     }
+    await runSync();
+    setCreated(name);
   }
 
   if (created) {
@@ -117,14 +132,33 @@ export function CreateObjectTypeDialog({
             <Icon icon="tick-circle" size={36} intent="success" />
             <p className="hl-dialog-success-title">Created</p>
             <p className="hl-dialog-success-text">
-              <span className="hl-mono">{created}</span> is browsable now, under Objects.
+              {syncError ? (
+                <>
+                  <span className="hl-mono">{created}</span> exists, but its first sync failed, so it has no objects
+                  yet.
+                </>
+              ) : (
+                <>
+                  <span className="hl-mono">{created}</span> is browsable now, under Objects.
+                </>
+              )}
             </p>
           </div>
+          {syncError && (
+            <Callout intent="warning" title="Sync failed">
+              {syncError}
+            </Callout>
+          )}
         </DialogBody>
         <DialogFooter
           actions={
             <>
               <Button onClick={onClose}>Close</Button>
+              {syncError && (
+                <Button loading={sync.isPending} onClick={() => void runSync()}>
+                  Sync now
+                </Button>
+              )}
               <Link to="/objects/$type" params={{ type: created }}>
                 <Button intent="primary" onClick={onClose}>
                   View {created}
