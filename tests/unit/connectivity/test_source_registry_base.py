@@ -146,7 +146,7 @@ def test_resolve_source_secret_passes_through(monkeypatch) -> None:
 
 def test_assert_dataset_available_skips_own_table() -> None:
     pool = MagicMock()
-    pool.fetchval = AsyncMock(side_effect=[None, None, None, None, None])
+    pool.fetchval = AsyncMock(return_value=None)
 
     asyncio.run(
         assert_dataset_available(
@@ -157,7 +157,7 @@ def test_assert_dataset_available_skips_own_table() -> None:
         )
     )
 
-    assert pool.fetchval.await_count == 5
+    assert pool.fetchval.await_count == 7
     peer_sql = [c.args[0] for c in pool.fetchval.await_args_list[1:]]
     assert all("FROM sql_source " not in q for q in peer_sql)
     assert any("generic_rest_source" in q for q in peer_sql)
@@ -290,3 +290,63 @@ def test_make_column_cursor_commit() -> None:
     assert value == "key/1"
     assert tenant_id == "t1"
     assert name == "files"
+
+
+def test_cursor_reset_clears_state_only_when_the_definition_changes() -> None:
+    from app.source_registry_base import cursor_reset_assignments
+
+    sql = cursor_reset_assignments("sql_source")
+    assert sql.count("CASE WHEN") == 2
+    assert "last_cursor_value = CASE WHEN" in sql and "cursor_boundary_keys = CASE WHEN" in sql
+    assert (
+        "(sql_source.connection_name, sql_source.table_name, sql_source.query, sql_source.cursor_property) "
+        "IS NOT DISTINCT FROM (EXCLUDED.connection_name, EXCLUDED.table_name, EXCLUDED.query, EXCLUDED.cursor_property)"
+    ) in sql
+    assert "ELSE NULL END" in sql
+    assert cursor_reset_assignments("object_source").startswith("last_synced_key = CASE WHEN")
+
+
+@pytest.mark.parametrize(
+    "registry, table",
+    [
+        ("generic_source_registry", "generic_rest_source"),
+        ("sql_source_registry", "sql_source"),
+        ("salesforce_source_registry", "salesforce_source"),
+        ("object_source_registry", "object_source"),
+        ("sftp_source_registry", "sftp_source"),
+    ],
+)
+def test_every_source_upsert_resets_its_cursor(registry: str, table: str) -> None:
+    import inspect
+    import importlib
+
+    from app.source_registry_base import CURSOR_DEFINITION
+
+    source = inspect.getsource(importlib.import_module(f"app.{registry}").register_source)
+    assert f'cursor_reset_assignments("{table}")' in source
+    assert table in CURSOR_DEFINITION
+
+
+def test_cursor_generation_changes_with_creation_or_definition() -> None:
+    import datetime
+
+    from app.source_registry_base import cursor_generation
+
+    base = {
+        "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        "connection_name": "c",
+        "table_name": "orders",
+        "query": None,
+        "cursor_property": "id",
+    }
+
+    def generation(row):
+        pool = MagicMock()
+        pool.fetchrow = AsyncMock(return_value=row)
+        return asyncio.run(cursor_generation(pool, table="sql_source", tenant_id="t1", name="orders"))
+
+    first = generation(base)
+    assert first == generation(dict(base))
+    assert first != generation({**base, "created_at": datetime.datetime(2026, 2, 1, tzinfo=datetime.timezone.utc)})
+    assert first != generation({**base, "cursor_property": "updated_at"})
+    assert generation(None) is None

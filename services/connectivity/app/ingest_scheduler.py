@@ -9,7 +9,7 @@ import asyncpg
 
 from holon_common import EventActor, build_urn
 
-from . import pipeline, plugin_registry, source_kinds
+from . import deps, pipeline, plugin_registry, source_kinds
 from .deps import (
     SCHEDULER_ACTOR_URN,
     SCHEDULER_FETCH_TIMEOUT_SECONDS,
@@ -20,6 +20,7 @@ from .deps import (
     _SCHEDULER_LOCK_KEY,
 )
 from .ingest_pipeline import _run_pipeline
+from .ingest_streams import reconcile_kafka_streams, stop_kafka_stream_tasks
 from .ingest_sync import _is_quiesced, _run_sync_for_dataset
 from .scheduler_jobs import ScheduledJobRunner
 
@@ -122,9 +123,14 @@ async def run_scheduler_forever(pool: asyncpg.Pool) -> None:
                 if not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _SCHEDULER_LOCK_KEY):
                     await asyncio.sleep(SCHEDULER_POLL_SECONDS)
                     continue
+                deps.stream_leader = True
                 try:
                     while True:
                         runner.reap()
+                        try:
+                            await reconcile_kafka_streams(pool)
+                        except Exception:
+                            logger.exception("stream reconcile failed — will retry")
                         try:
                             if not await _is_quiesced(pool):
                                 await _submit_due_jobs(pool, runner, actor)
@@ -133,6 +139,8 @@ async def run_scheduler_forever(pool: asyncpg.Pool) -> None:
                         await asyncio.sleep(SCHEDULER_POLL_SECONDS)
                         await conn.fetchval("SELECT 1")
                 finally:
+                    deps.stream_leader = False
+                    stop_kafka_stream_tasks()
                     await runner.cancel_all()
                     try:
                         await conn.fetchval("SELECT pg_advisory_unlock($1)", _SCHEDULER_LOCK_KEY)

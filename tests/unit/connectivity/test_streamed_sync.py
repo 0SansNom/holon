@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import importlib
 import os
 import sys
@@ -32,6 +33,15 @@ ROOT = Path(__file__).resolve().parents[3]
 _STUBBED_ELSEWHERE = ("app", "holon_common", "pyarrow", "pyiceberg", "asyncpg", "prometheus_client")
 
 pytestmark = pytest.mark.unit
+
+
+def _resolver(address: str):
+    def getaddrinfo(host, *args, **kwargs):
+        if host != "db.example.com":
+            raise socket.gaierror("not found")
+        return [(2, 1, 6, "", (address, 0))]
+
+    return getaddrinfo
 
 _CONFIG = dict(catalog_uri="x", warehouse="x", s3_endpoint="x", access_key="x", secret_key="x", region="x")
 iceberg_writer = ingest_sync = sql_drivers = sql_source_fetch = None
@@ -125,6 +135,53 @@ def test_committed_snapshot_keeps_the_cursor_the_database_write_might_lose(catal
     assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", **_CONFIG) == ("9", '["row-2"]')
 
 
+def test_a_cursor_from_another_source_generation_is_ignored(catalog) -> None:
+    writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
+    writer.add([{"id": 1}])
+    writer.note_resume("9", '["row-2"]', "gen-a")
+    writer.commit()
+
+    assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", generation="gen-a", **_CONFIG) == (
+        "9",
+        '["row-2"]',
+    )
+    assert iceberg_writer.read_snapshot_resume("orders", tenant_id="acme", generation="gen-b", **_CONFIG) == (
+        None,
+        None,
+    )
+
+
+def test_recreated_source_does_not_adopt_the_old_tables_cursor(catalog, monkeypatch) -> None:
+    writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
+    writer.add([{"id": 1}])
+    writer.note_resume("50000", "[]", "old-generation")
+    writer.commit()
+    commits: list = []
+
+    class _Pool:
+        async def fetchrow(self, sql, *args):
+            return {"last_cursor_value": None, "cursor_boundary_keys": None}
+
+    monkeypatch.setattr(ingest_sync, "ICEBERG_CONFIG", _CONFIG)
+    monkeypatch.setattr(
+        ingest_sync.source_registry_base,
+        "make_property_cursor_commit",
+        lambda *a, **k: commits.append(k) or (lambda: asyncio.sleep(0)),
+    )
+
+    def adopt(generation):
+        asyncio.run(
+            ingest_sync._adopt_committed_resume(
+                _Pool(), tenant_id="acme", dataset_name="orders", kind_name="sql", generation=generation
+            )
+        )
+
+    adopt("new-generation")
+    assert commits == []
+    adopt("old-generation")
+    assert commits[0]["cursor"] == "50000"
+
+
 def test_an_ambiguous_commit_that_landed_is_not_retried(catalog, monkeypatch) -> None:
     writer = iceberg_writer.SnapshotWriter("orders", tenant_id="acme", mode="append", **_CONFIG)
     writer.add([{"id": 1}])
@@ -167,6 +224,21 @@ def _sync_source(monkeypatch, fetch) -> None:
 
     async def finalize(**kwargs):
         return kwargs["result"]
+
+    class _Conn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+        async def fetchval(self, sql: str, *args):
+            return True
+
+        async def execute(self, sql: str, *args):
+            return None
+
+    monkeypatch.setattr(ingest_sync.deps, "pool", types.SimpleNamespace(acquire=_Conn, execute=_Conn().execute))
 
     monkeypatch.setattr(ingest_sync.plugin_registry, "load_active_plugin_for_dataset", no_plugin)
     monkeypatch.setattr(ingest_sync.source_kinds, "resolve_registered_source", resolve)
@@ -298,7 +370,9 @@ def _stream(monkeypatch, batches: list[list[dict]]) -> list[dict]:
         for batch in batches:
             yield batch
 
-    monkeypatch.setattr(sql_source_fetch, "pin_connector_host", lambda host: host)
+    monkeypatch.setattr(
+        "socket.getaddrinfo", _resolver("93.184.216.34")
+    )
     monkeypatch.setattr(sql_source_fetch, "resolve_source_secret", lambda ref, tenant_id: "s3cret")
     monkeypatch.setattr(sql_source_fetch, "connector_secret", lambda **kwargs: "s3cret")
     monkeypatch.setattr(sql_drivers, "stream_dicts", stream_dicts)
@@ -320,6 +394,7 @@ def test_incremental_table_cursor_spans_batches(monkeypatch) -> None:
 
     assert [row["id"] for row in rows] == [1, 2, 3]
     assert calls[0]["batch_size"] == 2
+    assert (calls[0]["host"], calls[0]["server_name"]) == ("93.184.216.34", "db.example.com")
     assert 'WHERE "ts" >= $1' in calls[0]["sql"]
     assert calls[0]["args"] == [4]
     ((sql, args),) = pool.updates

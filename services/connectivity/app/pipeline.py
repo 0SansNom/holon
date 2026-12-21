@@ -11,6 +11,8 @@ from typing import Optional
 
 import asyncpg
 
+from .source_registry_base import assert_dataset_available
+
 REQUIRED_STEP_FIELDS = ("step_name", "input_dataset", "function_name", "output_dataset")
 
 
@@ -106,8 +108,13 @@ def _attach_health(result: dict) -> dict:
 async def create_pipeline(
     pool: asyncpg.Pool, *, tenant_id: str, name: str, workspace_id: str, steps: list[dict]
 ) -> dict:
-    """Upsert; an existing pipeline keeps its workspace."""
+    """Upsert; an existing pipeline keeps its workspace.
+
+    Raises SourceConflictError when an output dataset already has another writer.
+    """
     _validate_steps(steps)
+    for output in dict.fromkeys(step["output_dataset"] for step in steps):
+        await assert_dataset_available(pool, tenant_id=tenant_id, name=output, exclude_pipeline=name)
     await pool.execute(
         """
         INSERT INTO pipeline_definition (tenant_id, name, workspace_id, steps)
@@ -117,6 +124,18 @@ async def create_pipeline(
         tenant_id, name, workspace_id, json.dumps(steps),
     )
     return await get_pipeline(pool, tenant_id, name)
+
+
+async def find_output_producer(
+    pool: asyncpg.Pool, tenant_id: str, dataset_name: str, *, exclude: Optional[str] = None
+) -> Optional[dict]:
+    """The pipeline (name, workspace_id) whose steps write `dataset_name`, if any."""
+    row = await pool.fetchrow(
+        "SELECT d.name, d.workspace_id FROM pipeline_definition d, jsonb_array_elements(d.steps) step "
+        "WHERE d.tenant_id = $1 AND step->>'output_dataset' = $2 AND d.name IS DISTINCT FROM $3 LIMIT 1",
+        tenant_id, dataset_name, exclude,
+    )
+    return dict(row) if row else None
 
 
 async def get_pipeline(pool: asyncpg.Pool, tenant_id: str, name: str) -> Optional[dict]:

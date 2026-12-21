@@ -26,6 +26,7 @@ _OVERWRITE_RETRY_DELAY_SECONDS = 1.5
 _SYNC_ID_PROPERTY = "holon.sync-id"
 _CURSOR_PROPERTY = "holon.cursor"
 _CURSOR_BOUNDARY_PROPERTY = "holon.cursor-boundary"
+_CURSOR_GENERATION_PROPERTY = "holon.cursor-generation"
 
 
 @dataclass
@@ -196,7 +197,7 @@ class SnapshotWriter:
         self._wrote_first = False
         self.rows_written = 0
 
-    def note_resume(self, cursor: str, boundary: str = "") -> None:
+    def note_resume(self, cursor: str, boundary: str = "", generation: Optional[str] = None) -> None:
         """Record the cursor on the snapshot that this commit will publish.
 
         The database copy is written after the commit. If that write is lost,
@@ -213,6 +214,8 @@ class SnapshotWriter:
             summary[_CURSOR_PROPERTY] = cursor
             if boundary:
                 summary[_CURSOR_BOUNDARY_PROPERTY] = boundary
+            if generation:
+                summary[_CURSOR_GENERATION_PROPERTY] = generation
             return
 
     def add(self, rows: list[dict]) -> None:
@@ -298,8 +301,9 @@ def read_snapshot_resume(
     access_key: str,
     secret_key: str,
     region: str,
+    generation: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Cursor stamped on the current snapshot, if the table exists."""
+    """Cursor stamped on the current snapshot, if the table exists and the stamp is of `generation`."""
     catalog = _load_catalog(catalog_uri, warehouse, s3_endpoint, access_key, secret_key, region)
     try:
         table = catalog.load_table(iceberg_table_identifier(tenant_id, table_name))
@@ -309,6 +313,8 @@ def read_snapshot_resume(
     if snapshot is None or snapshot.summary is None:
         return None, None
     summary = snapshot.summary
+    if summary.get(_CURSOR_GENERATION_PROPERTY) != generation:
+        return None, None
     return summary.get(_CURSOR_PROPERTY), summary.get(_CURSOR_BOUNDARY_PROPERTY)
 
 
