@@ -8,6 +8,7 @@ for SNI and the Host header.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 
 import httpcore
@@ -28,7 +29,7 @@ class _PinningBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options=None,
     ):
-        pinned = pin_connector_host(host)
+        pinned = await asyncio.to_thread(pin_connector_host, host)
         stream = await self._inner.connect_tcp(
             pinned,
             port,
