@@ -57,8 +57,15 @@ async def run_application_agent_session_turn(
     name: str, session_urn: str, http_request: Request, principal: Principal = Depends(current_principal)
 ) -> Response:
     """Execute turn for application agentApp session."""
-    await _get_runtime_application_or_404(name, principal)
-    owner_urn = await application_builder.get_agent_app_session_owner(deps.pool, session_urn)
+    application = await _get_runtime_application_or_404(name, principal)
+    if application_builder.resolve_agent_app_config(application) is None:
+        raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no agentApp surface")
+    owner_urn = await application_builder.get_agent_app_session_owner(
+        deps.pool,
+        session_urn,
+        tenant_id=principal.tenant_id,
+        application_name=name,
+    )
     if owner_urn is None or owner_urn != principal.urn:
         raise HolonError.not_found('AgentSessionNotFound', f"no agent session {session_urn!r} found for this application")
 

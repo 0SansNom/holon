@@ -11,7 +11,7 @@ from typing import Optional
 import asyncpg
 import httpx
 
-from holon_common import build_urn
+from holon_common import HolonError, build_urn
 
 from .application_validate import (  # noqa: F401
     InvalidApplicationDefinition,
@@ -67,8 +67,20 @@ async def record_agent_app_session(
         session_urn, tenant_id, application_name, created_by_urn,
     )
 
-async def get_agent_app_session_owner(pool: asyncpg.Pool, session_urn: str) -> Optional[str]:
-    return await pool.fetchval("SELECT created_by_urn FROM agent_app_session WHERE session_urn = $1", session_urn)
+async def get_agent_app_session_owner(
+    pool: asyncpg.Pool,
+    session_urn: str,
+    *,
+    tenant_id: str,
+    application_name: str,
+) -> Optional[str]:
+    return await pool.fetchval(
+        "SELECT created_by_urn FROM agent_app_session "
+        "WHERE session_urn = $1 AND tenant_id = $2 AND application_name = $3",
+        session_urn,
+        tenant_id,
+        application_name,
+    )
 
 class FormValidationError(ValueError):
     """A form submission at runtime, not a definition problem — kept
@@ -134,15 +146,6 @@ async def get_promoted_application(pool: asyncpg.Pool, *, tenant_id: str, name: 
     )
     return _decode_row(row)
 
-class ConcurrentApplicationEdit(Exception):
-    """Another writer changed the application between our read and our write."""
-
-_SAVE_ATTEMPTS = 3
-
-def _wrote_one_row(status: str) -> bool:
-    # asyncpg returns the command tag: "INSERT 0 1", "UPDATE 1", "UPDATE 0".
-    return status.rsplit(" ", 1)[-1] == "1"
-
 async def create_or_update_draft(
     pool: asyncpg.Pool,
     http: httpx.AsyncClient,
@@ -159,35 +162,45 @@ async def create_or_update_draft(
         pool, http, knowledge_url=knowledge_url, intelligence_url=intelligence_url,
         authorization=authorization, definition=definition,
     )
-    definition_json, dependencies_json = json.dumps(definition), json.dumps(dependencies)
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            existing = await conn.fetchrow(
+                "SELECT * FROM application WHERE tenant_id = $1 AND name = $2 "
+                "ORDER BY version DESC LIMIT 1 FOR UPDATE",
+                tenant_id, name,
+            )
+            if existing is None:
+                await conn.execute(
+                    "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn) "
+                    "VALUES ($1, $2, 1, $3::jsonb, $4::jsonb, 'draft', $5)",
+                    tenant_id, name, json.dumps(definition), json.dumps(dependencies),
+                    application_urn(tenant_id, workspace_id, name),
+                )
+            elif existing["status"] == "draft":
+                updated = await conn.execute(
+                    "UPDATE application SET definition = $1::jsonb, dependencies = $2::jsonb "
+                    "WHERE id = $3 AND status = 'draft'",
+                    json.dumps(definition), json.dumps(dependencies), existing["id"],
+                )
+                if updated != "UPDATE 1":
+                    raise HolonError.conflict(
+                        "ApplicationVersionConflict",
+                        f"application {name!r} draft was modified or promoted concurrently",
+                    )
+            else:
+                await conn.execute(
+                    "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn, project_urn) "
+                    "VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'draft', $6, $7)",
+                    tenant_id, name, existing["version"] + 1, json.dumps(definition), json.dumps(dependencies),
+                    existing["urn"], existing.get("project_urn"),
+                )
+    except asyncpg.UniqueViolationError as exc:
+        raise HolonError.conflict(
+            "ApplicationVersionConflict",
+            f"application {name!r} was created or updated concurrently — retry",
+        ) from exc
 
-    # Each write is conditional on what was read; a concurrent promote or
-    # first save makes it touch nothing, and the next pass re-reads.
-    for _ in range(_SAVE_ATTEMPTS):
-        existing = await get_application(pool, tenant_id=tenant_id, name=name)
-        if existing is None:
-            status = await pool.execute(
-                "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn) "
-                "VALUES ($1, $2, 1, $3::jsonb, $4::jsonb, 'draft', $5) ON CONFLICT DO NOTHING",
-                tenant_id, name, definition_json, dependencies_json,
-                application_urn(tenant_id, workspace_id, name),
-            )
-        elif existing["status"] == "draft":
-            status = await pool.execute(
-                "UPDATE application SET definition = $1::jsonb, dependencies = $2::jsonb "
-                "WHERE id = $3 AND status = 'draft'",
-                definition_json, dependencies_json, existing["id"],
-            )
-        else:
-            status = await pool.execute(
-                "INSERT INTO application (tenant_id, name, version, definition, dependencies, status, urn, project_urn) "
-                "VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'draft', $6, $7) ON CONFLICT DO NOTHING",
-                tenant_id, name, existing["version"] + 1, definition_json, dependencies_json,
-                existing["urn"], existing.get("project_urn"),
-            )
-        if _wrote_one_row(status):
-            return await get_application(pool, tenant_id=tenant_id, name=name)
-    raise ConcurrentApplicationEdit(f"application {name!r} is being edited concurrently; retry")
+    return await get_application(pool, tenant_id=tenant_id, name=name)
 
 async def promote(
     pool: asyncpg.Pool,
@@ -205,22 +218,44 @@ async def promote(
     if application["status"] != "draft":
         raise InvalidApplicationDefinition(f"application {name!r} version {application['version']} is already promoted")
 
+    validated_definition = application["definition"]
     # Re-validate at promotion time, not just at draft creation — the
     # ontology may have changed (an ObjectType/Action deprecated) since
     # the draft was written.
     await _validate_definition(
         pool, http, knowledge_url=knowledge_url, intelligence_url=intelligence_url,
-        authorization=authorization, definition=application["definition"],
+        authorization=authorization, definition=validated_definition,
     )
 
-    # Only the definition just validated may be promoted, and only once.
-    status = await pool.execute(
-        "UPDATE application SET status = 'promoted', promoted_at = $1 "
-        "WHERE id = $2 AND status = 'draft' AND definition = $3::jsonb",
-        datetime.now(timezone.utc), application["id"], json.dumps(application["definition"]),
-    )
-    if not _wrote_one_row(status):
-        raise ConcurrentApplicationEdit(f"application {name!r} changed during promotion; retry")
+    async with pool.acquire() as conn, conn.transaction():
+        locked = await conn.fetchrow(
+            "SELECT * FROM application WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+            application["id"], tenant_id,
+        )
+        if locked is None:
+            raise InvalidApplicationDefinition(f"no application named {name!r}")
+        if locked["status"] != "draft":
+            raise HolonError.conflict(
+                "ApplicationVersionConflict",
+                f"application {name!r} version {locked['version']} was already promoted concurrently",
+            )
+        current_def = locked["definition"]
+        if isinstance(current_def, str):
+            current_def = json.loads(current_def)
+        if current_def != validated_definition:
+            raise HolonError.conflict(
+                "ApplicationVersionConflict",
+                f"application {name!r} draft changed during promotion validation — retry",
+            )
+        updated = await conn.execute(
+            "UPDATE application SET status = 'promoted', promoted_at = $1 WHERE id = $2 AND status = 'draft'",
+            datetime.now(timezone.utc), locked["id"],
+        )
+        if updated != "UPDATE 1":
+            raise HolonError.conflict(
+                "ApplicationVersionConflict",
+                f"application {name!r} draft could not be promoted concurrently",
+            )
     return await get_application(pool, tenant_id=tenant_id, name=name)
 
 def resolve_object_app_object_type(application: dict) -> Optional[str]:

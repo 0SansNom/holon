@@ -64,8 +64,6 @@ async def create_or_update_application(
         )
     except application_builder.InvalidApplicationDefinition as exc:
         raise HolonError.invalid_argument('ExperienceValidationFailed', str(exc)) from exc
-    except application_builder.ConcurrentApplicationEdit as exc:
-        raise HolonError.conflict("ApplicationEditConflict", str(exc)) from exc
 
     if existing is None:
         await deps.authz.write_relationship(
@@ -158,8 +156,6 @@ async def promote_application(
         )
     except application_builder.InvalidApplicationDefinition as exc:
         raise HolonError.invalid_argument('ExperienceValidationFailed', str(exc)) from exc
-    except application_builder.ConcurrentApplicationEdit as exc:
-        raise HolonError.conflict("ApplicationEditConflict", str(exc)) from exc
     emit_audit(
         category="access",
         action="experience.application.promoted",

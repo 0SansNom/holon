@@ -6,6 +6,8 @@ import ipaddress
 import os
 import re
 import socket
+import threading
+import time
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -145,14 +147,38 @@ def _resolve_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addres
     return ips
 
 
+_PLATFORM_IPS_CACHE_LOCK = threading.Lock()
+_PLATFORM_IPS_CACHE: tuple[tuple[frozenset[str], object], float, set[str]] | None = None
+_PLATFORM_IPS_CACHE_TTL_SECONDS = 60.0
+
+
+def clear_platform_blocked_ips_cache() -> None:
+    global _PLATFORM_IPS_CACHE
+    with _PLATFORM_IPS_CACHE_LOCK:
+        _PLATFORM_IPS_CACHE = None
+
+
 def _platform_blocked_ips() -> set[str]:
+    global _PLATFORM_IPS_CACHE
+    hosts = frozenset(_blocked_hosts())
+    key = (hosts, socket.getaddrinfo)
+    now = time.monotonic()
+    with _PLATFORM_IPS_CACHE_LOCK:
+        if (
+            _PLATFORM_IPS_CACHE is not None
+            and _PLATFORM_IPS_CACHE[0] == key
+            and (now - _PLATFORM_IPS_CACHE[1]) < _PLATFORM_IPS_CACHE_TTL_SECONDS
+        ):
+            return set(_PLATFORM_IPS_CACHE[2])
     blocked: set[str] = set()
-    for host in _blocked_hosts():
+    for host in hosts:
         try:
             for ip in _resolve_ips(host):
                 blocked.add(str(ip))
         except ConnectorSafetyError:
             continue
+    with _PLATFORM_IPS_CACHE_LOCK:
+        _PLATFORM_IPS_CACHE = (key, time.monotonic(), set(blocked))
     return blocked
 
 
