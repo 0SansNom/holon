@@ -19,15 +19,24 @@ const BADGE_INTENT: Record<string, Intent | undefined> = {
 // properties already defined in theme.css — reused so a conditional
 // format's `color: "danger"` renders the exact same red as everywhere
 // else danger is signaled, not a second, drifting color choice.
-const CURRENCY_FORMATTERS = new Map<string, Intl.NumberFormat>();
-
-function currencyFormatter(currency: string): Intl.NumberFormat {
-  let formatter = CURRENCY_FORMATTERS.get(currency);
-  if (!formatter) {
-    formatter = new Intl.NumberFormat(undefined, { style: "currency", currency });
-    CURRENCY_FORMATTERS.set(currency, formatter);
+// Intl constructors throw on a bad currency/unit/timezone; a rule being
+// typed in the editor (or a bad stored one) must render raw, not crash.
+function cachedFormatter<T>(cache: Map<string, T | null>, key: string, make: () => T): T | null {
+  if (cache.has(key)) return cache.get(key) ?? null;
+  let formatter: T | null;
+  try {
+    formatter = make();
+  } catch {
+    formatter = null;
   }
+  cache.set(key, formatter);
   return formatter;
+}
+
+const CURRENCY_FORMATTERS = new Map<string, Intl.NumberFormat | null>();
+
+function currencyFormatter(currency: string): Intl.NumberFormat | null {
+  return cachedFormatter(CURRENCY_FORMATTERS, currency, () => new Intl.NumberFormat(undefined, { style: "currency", currency }));
 }
 
 // General-purpose numeric formatting — the rule's fields are named to
@@ -35,13 +44,11 @@ function currencyFormatter(currency: string): Intl.NumberFormat {
 // api/knowledge.ts's `PropertyFormatRule`), so this is a passthrough,
 // not a translation layer. Cached per distinct option-set the same way
 // `currencyFormatter` caches per currency code.
-const NUMERIC_FORMATTERS = new Map<string, Intl.NumberFormat>();
+const NUMERIC_FORMATTERS = new Map<string, Intl.NumberFormat | null>();
 
-function numericFormatter(rule: Extract<PropertyFormatRule, { kind: "numeric" }>): Intl.NumberFormat {
-  const key = JSON.stringify(rule);
-  let formatter = NUMERIC_FORMATTERS.get(key);
-  if (!formatter) {
-    formatter = new Intl.NumberFormat(undefined, {
+function numericFormatter(rule: Extract<PropertyFormatRule, { kind: "numeric" }>): Intl.NumberFormat | null {
+  return cachedFormatter(NUMERIC_FORMATTERS, JSON.stringify(rule), () =>
+    new Intl.NumberFormat(undefined, {
       style: rule.style ?? "decimal",
       currency: rule.currency,
       unit: rule.unit,
@@ -52,27 +59,21 @@ function numericFormatter(rule: Extract<PropertyFormatRule, { kind: "numeric" }>
       minimumSignificantDigits: rule.minimumSignificantDigits,
       maximumSignificantDigits: rule.maximumSignificantDigits,
       minimumIntegerDigits: rule.minimumIntegerDigits,
-    });
-    NUMERIC_FORMATTERS.set(key, formatter);
-  }
-  return formatter;
+    }),
+  );
 }
 
-const DATETIME_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+const DATETIME_FORMATTERS = new Map<string, Intl.DateTimeFormat | null>();
 
-function dateTimeFormatter(style: string, timezone?: string): Intl.DateTimeFormat {
-  const key = `${style}|${timezone ?? ""}`;
-  let formatter = DATETIME_FORMATTERS.get(key);
-  if (!formatter) {
+function dateTimeFormatter(style: string, timezone?: string): Intl.DateTimeFormat | null {
+  return cachedFormatter(DATETIME_FORMATTERS, `${style}|${timezone ?? ""}`, () => {
     const options: Intl.DateTimeFormatOptions = { timeZone: timezone };
     if (style === "date") Object.assign(options, { dateStyle: "medium" });
     else if (style === "datetime-long") Object.assign(options, { dateStyle: "full", timeStyle: "medium" });
     else if (style === "datetime-short") Object.assign(options, { dateStyle: "medium", timeStyle: "short" });
     else if (style === "time") Object.assign(options, { timeStyle: "short" });
-    formatter = new Intl.DateTimeFormat(undefined, options);
-    DATETIME_FORMATTERS.set(key, formatter);
-  }
-  return formatter;
+    return new Intl.DateTimeFormat(undefined, options);
+  });
 }
 
 const RELATIVE_FORMATTER = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
@@ -101,7 +102,8 @@ function formatDateTime(rule: Extract<PropertyFormatRule, { kind: "datetime" }>,
   if (Number.isNaN(date.getTime())) return String(value);
   if (rule.style === "iso8601") return date.toISOString();
   if (rule.style === "relative") return formatRelative(date);
-  return dateTimeFormatter(rule.style, rule.timezone).format(date);
+  const formatter = dateTimeFormatter(rule.style, rule.timezone);
+  return formatter ? formatter.format(date) : String(value);
 }
 
 // hl:{tenant}:{workspace}:{type}:{id} — the `id` segment is what every
@@ -252,15 +254,17 @@ export function FormattedValue({
     // comes back as "184500.00". Parse either representation; fall back
     // to the raw value only if it genuinely isn't numeric.
     const amount = typeof value === "number" ? value : Number(value);
-    if (!Number.isNaN(amount)) {
-      return <span className="hl-mono">{currencyFormatter(rule.currency).format(amount)}</span>;
+    const formatter = currencyFormatter(rule.currency);
+    if (!Number.isNaN(amount) && formatter) {
+      return <span className="hl-mono">{formatter.format(amount)}</span>;
     }
   }
 
   if (rule?.kind === "numeric") {
     const amount = typeof value === "number" ? value : Number(value);
-    if (!Number.isNaN(amount)) {
-      const formatted = numericFormatter(rule).format(amount);
+    const formatter = numericFormatter(rule);
+    if (!Number.isNaN(amount) && formatter) {
+      const formatted = formatter.format(amount);
       return (
         <span className="hl-mono">
           {rule.prefix}
