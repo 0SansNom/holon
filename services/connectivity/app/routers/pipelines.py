@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, Header, Query
 from holon_common import EventActor, HolonError, Principal
 from holon_common.audit import emit_audit
 
-from .. import deps, pipeline
+from .. import deps, pipeline, source_kinds
 from ..deps import (
     _authorize_pipeline,
+    _authorize_source,
     _authorize_workspace,
     _filter_readable,
     _resolve_workspace,
@@ -21,6 +22,7 @@ from ..deps import (
     resource_workspace,
 )
 from ..ingest import CreatePipelineRequest, SetPipelineScheduleRequest, _run_pipeline
+from ..source_registry_base import SourceConflictError
 
 
 router = APIRouter()
@@ -34,6 +36,29 @@ async def _get_authorized(principal: Principal, name: str, permission: str) -> d
         principal, permission, name=name, workspace_id=resource_workspace(definition)
     )
     return definition
+
+
+async def _authorize_input(principal: Principal, pipeline_name: str, dataset: str) -> None:
+    resolved = await source_kinds.resolve_registered_source(deps.pool, principal.tenant_id, dataset)
+    if resolved is not None:
+        await _authorize_source(principal, "read", name=dataset, workspace_id=resource_workspace(resolved[1]))
+        return
+    producer = await pipeline.find_output_producer(deps.pool, principal.tenant_id, dataset, exclude=pipeline_name)
+    if producer is not None:
+        await _authorize_pipeline(principal, "read", name=producer["name"], workspace_id=resource_workspace(producer))
+        return
+    # Streams, plugins and not-yet-registered datasets belong to the default workspace.
+    await _authorize_workspace(principal, "read")
+
+
+async def _authorize_inputs(principal: Principal, name: str, steps: list[dict]) -> None:
+    """Require `read` on whatever owns each dataset the pipeline reads (not its own outputs)."""
+    produced: set[str] = set()
+    for step in steps:
+        dataset = step["input_dataset"]
+        if dataset not in produced:
+            await _authorize_input(principal, name, dataset)
+        produced.add(step["output_dataset"])
 
 
 @router.post("/pipelines/{name}", status_code=201)
@@ -62,14 +87,18 @@ async def create_pipeline(
                 expected_workspace_id=stored,
                 got_workspace_id=target_workspace,
             )
+    steps = [step.model_dump() for step in request.steps]
+    await _authorize_inputs(principal, name, steps)
     try:
         created = await pipeline.create_pipeline(
             deps.pool,
             tenant_id=principal.tenant_id,
             name=name,
             workspace_id=target_workspace,
-            steps=[step.model_dump() for step in request.steps],
+            steps=steps,
         )
+    except SourceConflictError as exc:
+        raise HolonError.conflict('PipelineConflict', str(exc)) from exc
     except ValueError as exc:
         raise HolonError.invalid_argument('PipelineValidationFailed', str(exc)) from exc
     await _seed_pipeline_authz(
