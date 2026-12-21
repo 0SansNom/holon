@@ -14,6 +14,14 @@ describe("typeClassUtils", () => {
     ]);
   });
 
+  it("splits on whitespace too and keeps case", () => {
+    expect(parseTypeClassesInput("display:media_url,  geo:Point priority,")).toEqual([
+      "display:media_url",
+      "geo:Point",
+      "priority",
+    ]);
+  });
+
   it("validates bare tags and kind:name", () => {
     expect(isValidTypeClass("priority")).toBe(true);
     expect(isValidTypeClass("display:media_url")).toBe(true);

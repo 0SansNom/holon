@@ -186,6 +186,8 @@ export function RelationTypesTab() {
         joinSourceColumn: created.source_column,
         joinTargetColumn: created.target_column,
       }));
+    } catch {
+      // Shown inline from generateJoinDataset.error.
     } finally {
       setGeneratingJoin(false);
     }

@@ -36,6 +36,16 @@ export function ObjectSourceRow({
     }
   }
 
+  async function confirmDelete() {
+    setConfirmingDelete(false);
+    setResult(null);
+    try {
+      await del.mutateAsync(source.name);
+    } catch (err) {
+      setResult({ ok: false, message: err instanceof ApiError ? err.message : "Couldn't delete" });
+    }
+  }
+
   async function toggleActive() {
     setResult(null);
     try {
@@ -114,7 +124,7 @@ export function ObjectSourceRow({
         icon="trash"
         confirmButtonText="Delete"
         cancelButtonText="Cancel"
-        onConfirm={() => void del.mutateAsync(source.name)}
+        onConfirm={() => void confirmDelete()}
         onCancel={() => setConfirmingDelete(false)}
       >
         <p>

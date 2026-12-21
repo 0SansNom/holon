@@ -4,7 +4,7 @@ import { signIn } from "./helpers";
 test.describe("SPA happy path", () => {
   test("login lands on Object Explorer", async ({ page }) => {
     await signIn(page);
-    await expect(page.getByText("Object types")).toBeVisible();
+    await expect(page.getByText("Browse object types and saved sets.")).toBeVisible();
   });
 
   test("Object Explorer lists types after login", async ({ page }) => {

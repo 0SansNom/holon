@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -20,19 +19,12 @@ from holon_common.sql_ident import quote_identifier  # noqa: E402
 _DIALOG_TSX = REPO / "services/experience/web/src/components/Sources/SqlConnectionDialog.tsx"
 
 
-def _set_members(source: str, const_name: str) -> set[str]:
-    match = re.search(
-        rf"const {const_name} = new Set<SqlDialect>\(\[\n(.*?)\n\]\);",
-        source,
-        re.S,
-    )
-    assert match, f"{const_name} set not found"
-    return set(re.findall(r'"([^"]+)"', match.group(1)))
-
-
-def test_frontend_tls_defaults_match_python() -> None:
-    """Names, ports and labels are covered by test_sql_dialect_parity."""
-    assert _set_members(_DIALOG_TSX.read_text(), "TLS_BY_DEFAULT") == set(sql_drivers.TLS_BY_DEFAULT)
+def test_frontend_new_connections_default_to_tls() -> None:
+    """The dialog checks TLS for every new connection; the API default (TLS_BY_DEFAULT) stays per dialect."""
+    source = _DIALOG_TSX.read_text()
+    assert "editing.use_tls === true : true)" in source
+    assert "TLS_BY_DEFAULT" not in source
+    assert sql_drivers.resolve_use_tls("snowflake", True) is False
 
 
 def test_wire_dialects_are_quote_dialects() -> None:
