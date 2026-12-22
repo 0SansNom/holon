@@ -105,6 +105,13 @@ async def register_connection(
     except ConnectorSafetyError as exc:
         raise SourceConfigError(str(exc)) from exc
 
+    if existing is not None and destination_changed:
+        await pool.execute(
+            "UPDATE sql_source SET last_cursor_value = NULL, cursor_boundary_keys = NULL "
+            "WHERE tenant_id = $1 AND connection_name = $2",
+            tenant_id,
+            name,
+        )
     await pool.execute(
         """
         INSERT INTO sql_connection

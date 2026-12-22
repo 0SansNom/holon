@@ -133,3 +133,65 @@ def test_fetch_refuses_a_host_resolving_to_a_private_address(monkeypatch) -> Non
 
     with pytest.raises(sql_source_fetch.SourceFetchError, match="blocked"):
         asyncio.run(sql_source_fetch.fetch_for_dataset(_FetchPool(), "acme", "orders"))
+
+
+class _UpdatePool:
+    def __init__(self, existing: dict) -> None:
+        self.existing = existing
+        self.statements: list[tuple[str, tuple]] = []
+
+    async def fetchrow(self, sql: str, *args):
+        if sql.lstrip().startswith("SELECT host"):
+            return self.existing
+        return {"use_tls": True}
+
+    async def execute(self, sql: str, *args):
+        self.statements.append((" ".join(sql.split()), args))
+
+
+def _update(pool, **overrides):
+    kwargs = dict(
+        tenant_id="acme",
+        name="warehouse",
+        host="db.example.com",
+        database="sales",
+        username="reader",
+        created_by_urn="hl:acme:global:user:admin",
+        dialect="postgres",
+        secret_ref="env:HOLON_CONN_ACME__WAREHOUSE",
+        use_tls=True,
+    )
+    kwargs.update(overrides)
+    return asyncio.run(sql_source_registry.register_connection(pool, **kwargs))
+
+
+_EXISTING = {
+    "host": "db.example.com",
+    "port": 5432,
+    "dialect": "postgres",
+    "database": "sales",
+    "username": "reader",
+    "password": None,
+    "secret_ref": "env:HOLON_CONN_ACME__WAREHOUSE",
+    "use_tls": True,
+}
+
+
+def test_repointing_a_connection_clears_the_cursors_read_through_it(monkeypatch) -> None:
+    monkeypatch.setattr(sql_source_registry, "assert_connector_host", lambda host: None)
+    pool = _UpdatePool(dict(_EXISTING))
+
+    _update(pool, dialect="redshift", host="c.x.eu-west-1.redshift.amazonaws.com", port=5439)
+
+    reset = [s for s in pool.statements if s[0].startswith("UPDATE sql_source SET last_cursor_value = NULL")]
+    assert reset == [(reset[0][0], ("acme", "warehouse"))]
+    assert pool.statements.index(reset[0]) < len(pool.statements) - 1
+
+
+def test_updating_credentials_only_keeps_the_cursors(monkeypatch) -> None:
+    monkeypatch.setattr(sql_source_registry, "assert_connector_host", lambda host: None)
+    pool = _UpdatePool(dict(_EXISTING))
+
+    _update(pool, username="reader2")
+
+    assert not [s for s in pool.statements if s[0].startswith("UPDATE sql_source")]
