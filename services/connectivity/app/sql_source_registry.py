@@ -1,4 +1,4 @@
-"""No-code SQL source registry for Postgres, MySQL/MariaDB, SQL Server, and Snowflake."""
+"""No-code SQL source registry for Postgres, MySQL/MariaDB, SQL Server, Snowflake, and Redshift."""
 
 from __future__ import annotations
 
@@ -105,6 +105,13 @@ async def register_connection(
     except ConnectorSafetyError as exc:
         raise SourceConfigError(str(exc)) from exc
 
+    if existing is not None and destination_changed:
+        await pool.execute(
+            "UPDATE sql_source SET last_cursor_value = NULL, cursor_boundary_keys = NULL "
+            "WHERE tenant_id = $1 AND connection_name = $2",
+            tenant_id,
+            name,
+        )
     await pool.execute(
         """
         INSERT INTO sql_connection
@@ -178,6 +185,10 @@ async def register_source(
     if connection is None:
         raise SourceConfigError(f"unknown connection: {connection_name!r}")
     dialect = connection.get("dialect") or "postgres"
+    try:
+        dialect = sql_drivers.normalize_dialect(dialect)
+    except ValueError as exc:
+        raise SourceConfigError(str(exc)) from exc
     if query:
         _require_select_only(query, dialect)
     if schedule_interval_minutes is not None and schedule_interval_minutes <= 0:

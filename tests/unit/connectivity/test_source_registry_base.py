@@ -350,3 +350,38 @@ def test_cursor_generation_changes_with_creation_or_definition() -> None:
     assert first != generation({**base, "created_at": datetime.datetime(2026, 2, 1, tzinfo=datetime.timezone.utc)})
     assert first != generation({**base, "cursor_property": "updated_at"})
     assert generation(None) is None
+
+
+def test_sql_cursor_generation_changes_when_the_connection_is_repointed() -> None:
+    import datetime
+
+    from app.source_registry_base import cursor_generation
+
+    base = {
+        "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        "connection_name": "c",
+        "table_name": "orders",
+        "query": None,
+        "cursor_property": "id",
+        "upstream_dialect": "postgres",
+        "upstream_host": "db.example.com",
+        "upstream_port": 5432,
+        "upstream_database": "sales",
+    }
+    seen: list[str] = []
+
+    def generation(row):
+        pool = MagicMock()
+
+        async def fetchrow(sql, *args):
+            seen.append(sql)
+            return row
+
+        pool.fetchrow = fetchrow
+        return asyncio.run(cursor_generation(pool, table="sql_source", tenant_id="t1", name="orders"))
+
+    first = generation(base)
+    assert "LEFT JOIN sql_connection c" in seen[0]
+    assert first == generation(dict(base))
+    assert first != generation({**base, "upstream_dialect": "redshift", "upstream_host": "c.x.eu-west-1.redshift.amazonaws.com"})
+    assert first != generation({**base, "upstream_database": "other"})
