@@ -89,7 +89,10 @@ async def enable_kafka_stream(name: str, principal: Principal = Depends(current_
     source = await kafka_stream_registry.get_source(deps.pool, principal.tenant_id, name)
     if source is None:
         raise _kafka_stream_not_found(name)
-    result = await kafka_stream_registry.set_status(deps.pool, principal.tenant_id, name, "active")
+    try:
+        result = await kafka_stream_registry.set_status(deps.pool, principal.tenant_id, name, "active")
+    except kafka_stream_registry.KafkaStreamConflictError as exc:
+        raise HolonError.conflict('KafkaStreamConflict', str(exc)) from exc
     _spawn_kafka_stream_task(result)
     return result
 

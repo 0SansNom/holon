@@ -375,7 +375,8 @@ export function serializePropertyEditor(
     } else if (prop.formatKind === "badge") {
       property_formats[name] =
         prop.advancedFormat?.kind === "badge" ? prop.advancedFormat : { kind: "badge", colors: {} };
-    } else if (prop.advancedFormat) {
+    } else if (prop.advancedFormat && prop.advancedFormat.kind !== "badge") {
+      // A rule the editor cannot show; a loaded badge is only kept while "badge" is selected.
       property_formats[name] = prop.advancedFormat;
     }
   }
@@ -660,6 +661,14 @@ export function stripStructFieldColumns<T extends { column?: string }>(
 }
 
 /** Collect union of object keys from sample struct values (dicts, JSON strings, or arrays of those). */
+/** Struct-shaped properties are the only ones whose editor uses sample object data (Automap). */
+export function propertyWantsStructSample(
+  property: Pick<EditableProperty, "typeKind" | "arrayElementKind"> | null | undefined,
+): boolean {
+  if (!property) return false;
+  return property.typeKind === "struct" || (property.typeKind === "array" && property.arrayElementKind === "struct");
+}
+
 export function collectStructSampleKeys(samples: unknown[]): string[] {
   const keys = new Set<string>();
   const visit = (value: unknown) => {
@@ -708,12 +717,7 @@ export function suggestSharedApiName(propertyName: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
-export function parseTypeClassesInput(raw: string): string[] {
-  return raw
-    .split(/[,\s]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-}
+export { parseTypeClassesInput } from "./typeClassUtils";
 
 /** Aliases — preserve case; comma/newline separated. */
 export function parseAliasesInput(raw: string): string[] {

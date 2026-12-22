@@ -32,6 +32,7 @@ from holon_common.readiness import (
 )
 from holon_common.service_runtime import (
     boot_postgres,
+    flush_durable_audit,
     reset_durable_audit,
     start_outbox_relay,
     start_principal_status,
@@ -126,7 +127,7 @@ async def lifespan(app: FastAPI):
         dlq_producer=app.state.producer,
     )
     ingest_task = asyncio.create_task(
-        catalog.consume_events(
+        catalog.consume_events_forever(
             app.state.pool,
             consumer,
             WORKSPACE_ID,
@@ -167,6 +168,7 @@ async def lifespan(app: FastAPI):
     await consumer.stop()
     await stop_outbox(outbox_handle)
     await app.state.authz.aclose()
+    await flush_durable_audit()
     await app.state.pool.close()
 
 
@@ -208,6 +210,7 @@ async def ready() -> dict:
             check_iceberg_catalog(ICEBERG_CONFIG["catalog_uri"], ICEBERG_CONFIG["warehouse"]),
         ],
         extra={
+            "ingest": catalog.ingest_status,
             "join_link_backfill": catalog.join_link_backfill_status,
             "search_reindex": catalog.search_reindex_status,
             "search_skipped_invalid": catalog.search_skipped_invalid,

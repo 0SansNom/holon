@@ -15,6 +15,11 @@ remains supported as the single active key with kid `default`.
 Services boot via `active_jwt()` and pass `kid`+`secrets` into `issue_token`
 so the active kid is stamped; `decode_token` looks up the header kid then
 verifies — 401 if kid missing/unknown.
+
+**Signing confinement (RS256).** Each non-Identity service holds only its
+own private key; `HOLON_JWT_SERVICE_KIDS` maps those kids to the
+principals they may sign for, and `decode_token` refuses a user token or
+any other principal signed with them.
 """
 
 from __future__ import annotations
@@ -307,6 +312,38 @@ def load_jwt_verify_keys(*, force_refresh: bool = False) -> dict[str, str]:
     return secrets
 
 
+def jwt_service_kid_policy() -> dict[str, set[str]]:
+    """`HOLON_JWT_SERVICE_KIDS`: JSON `{"kid": ["urn or local name", ...]}`.
+
+    Kids listed here belong to non-Identity services. A token signed with
+    one of them is accepted only for a non-user principal on that kid's
+    list, so a service key cannot mint users or other identities. Kids not
+    listed are Identity's.
+    """
+    raw = (os.environ.get("HOLON_JWT_SERVICE_KIDS") or "").strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("HOLON_JWT_SERVICE_KIDS must be a JSON object of kid -> list of principals")
+    policy: dict[str, set[str]] = {}
+    for kid, principals in parsed.items():
+        if isinstance(principals, str):
+            principals = principals.split(",")
+        policy[str(kid)] = {str(p).strip() for p in principals or [] if str(p).strip()}
+    return policy
+
+
+def _enforce_service_kid_policy(kid: str, payload: Mapping[str, Any]) -> None:
+    policy = jwt_service_kid_policy()
+    if kid not in policy:
+        return
+    if payload.get("type") == "user":
+        raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign user tokens", kid=kid)
+    if not _principal_mint_allowed(str(payload.get("sub") or ""), policy[kid]):
+        raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign for this principal", kid=kid)
+
+
 def active_jwt() -> tuple[str, str, dict[str, str]]:
     """Returns `(active_sign_key, active_kid, sign_keys_map)` for service boot.
 
@@ -411,12 +448,16 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
     alg = jwt_algorithm()
     try:
         if alg == "RS256":
-            verify_map = load_jwt_verify_keys()
+            try:
+                verify_map = load_jwt_verify_keys()
+            except Exception as exc:  # noqa: BLE001 — secret stores raise httpx/boto/KeyError alike
+                raise HolonError.unavailable("JwtKeysUnavailable", "jwt verification keys unavailable") from exc
         elif secrets:
             verify_map = secrets
         else:
             verify_map = None
 
+        kid = None
         if verify_map is not None:
             header = jwt.get_unverified_header(token)
             kid = header.get("kid") or "default"
@@ -434,6 +475,8 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
         else:
             verify_key = secret
         payload = jwt.decode(token, verify_key, algorithms=[alg])
+        if kid is not None:
+            _enforce_service_kid_policy(kid, payload)
     except HolonError:
         raise
     except jwt.PyJWTError as exc:

@@ -59,3 +59,36 @@ def test_token_for_times_out() -> None:
     ):
         with pytest.raises(TimeoutError):
             client.token_for("hl:acme:global:user:jdoe", timeout=1.0)
+
+
+def test_request_returns_non_json_error_as_detail() -> None:
+    import io
+    import urllib.error
+
+    client = HolonClient(identity_url="http://identity")
+    error = urllib.error.HTTPError("http://x", 502, "Bad Gateway", {}, io.BytesIO(b"<html>bad gateway</html>"))
+    with patch("urllib.request.urlopen", side_effect=error):
+        status, body = client.request("GET", "http://x")
+    assert status == 502
+    assert body == {"detail": "<html>bad gateway</html>"}
+
+
+def test_token_for_retries_while_identity_refuses_connections() -> None:
+    import urllib.error
+
+    client = HolonClient(identity_url="http://identity")
+    outcomes = [
+        urllib.error.URLError(ConnectionRefusedError(111, "refused")),
+        ConnectionResetError("reset"),
+        (200, {"access_token": "abc"}),
+    ]
+
+    def fake_request(method, url, *, token=None, body=None):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    with patch.object(client, "request", side_effect=fake_request), patch("time.sleep"):
+        assert client.token_for("hl:acme:global:user:jdoe", timeout=5.0) == "abc"
+    assert outcomes == []

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from holon_common import HolonError, Principal
+from holon_common.auth import COOKIE_NAME
 
 from .. import deps, evaluation, vector_store
 from ..context_builder import ask as context_builder_ask
@@ -16,10 +17,11 @@ from ..deps import (
     _authorize_workspace,
     current_principal,
     enforce_spend,
+    eval_probes_enabled,
     indexer_token,
     record_response_tokens,
     require_intelligence_enabled,
-    security_probe_tokens,
+    security_probe_agent_token,
 )
 from ..knowledge_urls import holon_url
 
@@ -101,9 +103,16 @@ async def evaluate(http_request: Request, principal: Principal = Depends(current
         llm=deps.llm,
         tenant_id=principal.tenant_id,
     )
-    agent_token, editor_token = security_probe_tokens()
+    if not eval_probes_enabled(principal):
+        skipped = {"skipped": f"mutating probes are off ({deps.EVAL_PROBES_ENV})"}
+        return {"goldSet": gold_set_result, "security": skipped, "actionPaths": skipped}
+    editor_token = (
+        authorization.removeprefix("Bearer ").strip()
+        if authorization.startswith("Bearer ")
+        else http_request.cookies.get(COOKIE_NAME, "")
+    )
     security_result = await evaluation.run_security_suite(
-        knowledge_url=KNOWLEDGE_URL, agent_token=agent_token, editor_token=editor_token
+        knowledge_url=KNOWLEDGE_URL, agent_token=security_probe_agent_token(principal), editor_token=editor_token
     )
     path_result = await evaluation.run_action_path_suite(
         knowledge_url=KNOWLEDGE_URL, editor_token=editor_token

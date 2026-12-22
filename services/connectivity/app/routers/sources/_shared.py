@@ -14,6 +14,7 @@ from ...deps import (
     source_urn,
 )
 from ...ingest import _source_not_found
+from ...source_registry_base import SourceConflictError
 
 
 async def _authorize_source_update(
@@ -42,7 +43,10 @@ async def _set_source_status(registry, principal: Principal, name: str, status: 
     if source is None:
         raise _source_not_found(name)
     await _authorize_source(principal, "write", name=name, workspace_id=resource_workspace(source))
-    return await registry.set_source_status(deps.pool, principal.tenant_id, name, status)
+    try:
+        return await registry.set_source_status(deps.pool, principal.tenant_id, name, status)
+    except SourceConflictError as exc:
+        raise HolonError.conflict("SourceConflict", str(exc)) from exc
 
 
 async def _delete_registered_source(

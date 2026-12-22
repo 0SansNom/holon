@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any, Optional
 
@@ -26,6 +27,7 @@ from .search_documents import (  # noqa: F401
     _sortable_prop_values,
     _struct_field_text_fragments,
     build_search_document,
+    bulk_failures,
     confidential_property_names,
 )
 from .search_query import (  # noqa: F401
@@ -38,6 +40,12 @@ from .search_query import (  # noqa: F401
     present_search_hit,
     selectable_property_names,
 )
+
+logger = logging.getLogger("knowledge.search")
+
+
+class SearchIndexError(RuntimeError):
+    """OpenSearch refused some documents of a bulk write."""
 
 
 async def delete_instance_documents(
@@ -186,7 +194,11 @@ async def index_rows(
     instance_marking_groups: dict[str, list[dict]] | None = None,
     index_generation: int | None = None,
     indexed_at: float | None = None,
+    raise_on_rejected: bool = True,
 ) -> None:
+    """Bulk-index `rows`. Documents OpenSearch refuses are counted and, with
+    `raise_on_rejected`, raised as `SearchIndexError`: a rebuild must not
+    then purge the previous generation."""
     if not rows:
         return
     generation = time.time_ns() if index_generation is None else index_generation
@@ -216,6 +228,19 @@ async def index_rows(
             f"{base_url}/_bulk", content=body, headers={"Content-Type": "application/x-ndjson"}
         )
         response.raise_for_status()
+    failures = bulk_failures(response.json())
+    if not failures:
+        return
+    from .search_metrics import SEARCH_DOCUMENTS_REJECTED
+
+    SEARCH_DOCUMENTS_REJECTED.labels(tenant=tenant_id, object_type=object_type_name).inc(len(failures))
+    message = (
+        f"{len(failures)} {object_type_name} search document(s) rejected; "
+        f"first {failures[0].get('_id')}: {failures[0]['error']}"
+    )
+    if raise_on_rejected:
+        raise SearchIndexError(message)
+    logger.error("%s", message)
 
 async def search(
     base_url: str,

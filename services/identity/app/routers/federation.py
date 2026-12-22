@@ -21,21 +21,32 @@ router = APIRouter()
 
 
 @router.get("/oidc/login")
-async def oidc_login() -> dict:
+async def oidc_login(response: Response) -> dict:
     """Start OIDC authorization-code + PKCE. 404 when HOLON_OIDC_ISSUER unset."""
     if not oidc_client.oidc_enabled():
         raise HolonError.not_found('OidcNotConfigured', "OIDC is not configured")
     redirect_uri = os.environ.get(
         "HOLON_OIDC_REDIRECT_URI", "http://localhost:8001/oidc/callback"
     )
-    return await oidc_client.build_authorize_url(deps.pool, redirect_uri=redirect_uri)
+    started = await oidc_client.build_authorize_url(deps.pool, redirect_uri=redirect_uri)
+    oidc_client.set_state_cookie(response, started["state"])
+    return started
 
 
 
 @router.get("/oidc/callback")
-async def oidc_callback(code: str, state: str):
+async def oidc_callback(code: str, state: str, request: Request):
     if not oidc_client.oidc_enabled():
         raise HolonError.not_found('OidcNotConfigured', "OIDC is not configured")
+    if not oidc_client.state_cookie_matches(request.cookies.get(oidc_client.STATE_COOKIE), state):
+        emit_audit(
+            category="identity",
+            action="identity.oidc.login",
+            outcome="failure",
+            tenant_id=TENANT_ID,
+            reason="OIDC state does not match this browser's login",
+        )
+        raise HolonError.unauthorized('OidcError', "OIDC state does not match this browser's login")
     try:
         claims = await oidc_client.exchange_code(deps.pool, code=code, state=state)
     except Exception as exc:
@@ -61,7 +72,7 @@ async def oidc_callback(code: str, state: str):
 
     tenant_id = federation.tenant_from_claims(claims, default_tenant=TENANT_ID)
     frontend = os.environ.get("HOLON_OIDC_POST_LOGIN_REDIRECT", "http://localhost:5173/objects")
-    return await _complete_federated_login(
+    redirect = await _complete_federated_login(
         protocol="oidc",
         external_id=sub,
         tenant_id=tenant_id,
@@ -70,6 +81,8 @@ async def oidc_callback(code: str, state: str):
         workspace_roles=federation.workspace_roles_from_claims(claims),
         frontend_redirect=frontend,
     )
+    oidc_client.clear_state_cookie(redirect)
+    return redirect
 
 
 

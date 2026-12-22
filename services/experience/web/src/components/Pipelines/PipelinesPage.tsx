@@ -4,7 +4,8 @@ import { Alert, Button, Tag } from "@blueprintjs/core";
 import { useDeletePipeline, usePipelines } from "../../api/hooks";
 import { EmptyState } from "../common/ListPrimitives";
 import { RegistryPage } from "../common/PageLayout";
-import { showSuccess } from "../../lib/toast";
+import { getErrorMessage } from "../../api/client";
+import { showError, showSuccess } from "../../lib/toast";
 import { usePaletteIntentStore } from "../../store/paletteIntent";
 import { PipelineEditorDialog } from "./PipelineEditorDialog";
 
@@ -133,9 +134,10 @@ export function PipelinesPage() {
           const name = deletingName;
           setDeletingName(null);
           if (!name) return;
-          void deletePipeline.mutateAsync(name).then(() => {
-            showSuccess(`Pipeline "${name}" deleted`);
-          });
+          deletePipeline.mutateAsync(name).then(
+            () => showSuccess(`Pipeline "${name}" deleted`),
+            (err: unknown) => showError(getErrorMessage(err)),
+          );
         }}
         onCancel={() => setDeletingName(null)}
       >

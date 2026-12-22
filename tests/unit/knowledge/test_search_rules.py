@@ -121,3 +121,20 @@ def test_property_facets_merge_the_visible_levels() -> None:
     }
     merged = query._merge_property_facets(aggregations, ["tier", "none"], visible_levels=("confidential",))
     assert merged == {"tier": {"gold": 3, "silver": 4}}
+
+
+def test_wildcard_text_cannot_address_another_field() -> None:
+    clause = query._text_query_clause(
+        "confidential_props.salary:[100000 TO *] OR (a && b) <x> *bot? \\", fields=["text"], allow_leading_wildcards=True
+    )["query_string"]
+    assert clause["fields"] == ["text"]
+    assert clause["query"] == "confidential_props.salary\\:\\[100000 TO *\\] OR \\(a \\&\\& b\\) x *bot? \\\\"
+    assert query._escape_query_string('a/b"c~d^e!f+g-h=i{j}k|l') == 'a\\/b\\"c\\~d\\^e\\!f\\+g\\-h\\=i\\{j\\}k\\|l'
+
+
+def test_bulk_failures_are_the_refused_items() -> None:
+    assert documents.bulk_failures({"errors": False, "items": [{"index": {"status": 201}}]}) == []
+    assert documents.bulk_failures({"errors": True}) == []
+    refused = {"_id": "Customer:acme:1", "status": 400, "error": {"type": "mapper_parsing_exception"}}
+    response = {"errors": True, "items": [{"index": {"status": 201}}, {"index": refused}, {"index": "odd"}]}
+    assert documents.bulk_failures(response) == [refused]

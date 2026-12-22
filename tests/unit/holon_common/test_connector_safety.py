@@ -86,6 +86,19 @@ def test_rfc1918_blocked(monkeypatch) -> None:
         assert_connector_host("internal-app")
 
 
+@pytest.mark.parametrize("addr", ["100.100.100.200", "100.64.0.1", "198.18.0.1"])
+def test_non_global_ranges_blocked(monkeypatch, addr) -> None:
+    monkeypatch.delenv("HOLON_CONNECTOR_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setattr(
+        "holon_common.connector_safety.socket.getaddrinfo",
+        _gai_named({"cgnat.example": addr}, default=socket.gaierror("x")),
+    )
+    with pytest.raises(ConnectorSafetyError, match="blocked address"):
+        assert_connector_host("cgnat.example")
+    with pytest.raises(ConnectorSafetyError):
+        assert_connector_host(addr)
+
+
 def test_literal_loopback_ip_blocked() -> None:
     with pytest.raises(ConnectorSafetyError):
         assert_connector_host("127.0.0.1")

@@ -5,7 +5,7 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from holon_common import HolonError, Principal
 from holon_common.audit import emit_audit
@@ -19,14 +19,18 @@ from ..deps import (
     current_principal,
     enforce_spend,
     record_response_tokens,
+    record_turn_tokens,
     require_intelligence_enabled,
     require_own_session,
 )
 
 router = APIRouter()
 
+MAX_TURN_MESSAGE_CHARS = 32_000
+
+
 class TurnRequest(BaseModel):
-    message: str
+    message: str = Field(max_length=MAX_TURN_MESSAGE_CHARS)
 
 
 
@@ -34,7 +38,7 @@ class CreateSessionRequest(BaseModel):
     """Agent session creation request payload."""
 
     causation_id: Optional[str] = None
-    causation_depth: int = 0
+    causation_depth: int = Field(0, ge=0, le=10)
     chain_trigger: bool = False
     max_chain_depth: int = 10
     allowed_tools: Optional[list[str]] = None
@@ -111,7 +115,9 @@ async def list_available_tools(http_request: Request, principal: Principal = Dep
     await _authorize_workspace(principal, "read")
     authorization = http_request.headers.get("authorization", "")
     async with httpx.AsyncClient(timeout=15.0) as http:
-        return await agent_runtime.list_tools(deps.pool, http, KNOWLEDGE_URL, {"Authorization": authorization})
+        return await agent_runtime.list_tools(
+            deps.pool, http, KNOWLEDGE_URL, {"Authorization": authorization}, tenant_id=principal.tenant_id
+        )
 
 
 @router.get("/sessions/{session_urn:path}")
@@ -132,19 +138,21 @@ async def run_agent_turn(
     await _authorize_agent_session(principal, "read", session_urn=session_urn)
     await enforce_spend(principal)
     authorization = http_request.headers.get("authorization", "")
+    usage: dict = {}
     try:
-        body = await agent_runtime.run_turn(
+        return await agent_runtime.run_turn(
             deps.pool,
             session_urn=session_urn,
             user_message=request.message,
             knowledge_url=KNOWLEDGE_URL,
             authorization=authorization,
             llm=deps.llm,
+            usage=usage,
         )
     except ValueError as exc:
         raise HolonError.invalid_argument('AgentRequestInvalid', str(exc)) from exc
-    await record_response_tokens(principal, body)
-    return body
+    finally:
+        await record_turn_tokens(principal, usage.get("tokens", 0))
 
 
 @router.post("/sessions/{session_urn:path}/replay")

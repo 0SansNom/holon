@@ -9,6 +9,8 @@ import asyncpg
 
 from holon_common.connector_safety import ConnectorSafetyError, assert_kafka_topic
 
+from .source_registry_base import SourceConflictError, assert_dataset_available
+
 
 class KafkaStreamConflictError(ValueError):
     pass
@@ -33,17 +35,7 @@ async def register_source(
         await assert_topic_available(pool, tenant_id=tenant_id, topic=topic)
     except ConnectorSafetyError as exc:
         raise KafkaStreamConflictError(str(exc)) from exc
-    conflicting = await pool.fetchrow(
-        """
-        SELECT name FROM kafka_stream_source
-        WHERE tenant_id = $1 AND dataset_name = $2 AND status = 'active' AND name != $3
-        """,
-        tenant_id, dataset_name, name,
-    )
-    if conflicting is not None:
-        raise KafkaStreamConflictError(
-            f"dataset {dataset_name!r} is already claimed by active stream {conflicting['name']!r}"
-        )
+    await _assert_dataset_free(pool, tenant_id=tenant_id, name=name, dataset_name=dataset_name)
     await pool.execute(
         """
         INSERT INTO kafka_stream_source (tenant_id, name, topic, key_field, dataset_name, batch_interval_seconds, created_by_urn)
@@ -58,6 +50,13 @@ async def register_source(
         tenant_id, name, topic, key_field, dataset_name, batch_interval_seconds, created_by_urn,
     )
     return await get_source(pool, tenant_id, name)
+
+
+async def _assert_dataset_free(pool: asyncpg.Pool, *, tenant_id: str, name: str, dataset_name: str) -> None:
+    try:
+        await assert_dataset_available(pool, tenant_id=tenant_id, name=dataset_name, exclude_stream=name)
+    except SourceConflictError as exc:
+        raise KafkaStreamConflictError(str(exc)) from exc
 
 
 async def assert_topic_available(pool: asyncpg.Pool, *, tenant_id: str, topic: str) -> None:
@@ -101,6 +100,10 @@ async def list_all_active(pool: asyncpg.Pool) -> list[dict]:
 
 
 async def set_status(pool: asyncpg.Pool, tenant_id: str, name: str, status: str) -> Optional[dict]:
+    if status == "active":
+        current = await get_source(pool, tenant_id, name)
+        if current is not None:
+            await _assert_dataset_free(pool, tenant_id=tenant_id, name=name, dataset_name=current["dataset_name"])
     await pool.execute(
         "UPDATE kafka_stream_source SET status = $1 WHERE tenant_id = $2 AND name = $3",
         status, tenant_id, name,

@@ -15,6 +15,7 @@ from typing import Any, Optional
 from fastapi import FastAPI
 
 from .audit import clear_durable_audit_hooks
+from .audit import flush_durable_audit as flush_durable_audit
 from .audit_store import install_durable_audit, list_events_page
 from .authz import PermissionClient
 from .db import create_pool

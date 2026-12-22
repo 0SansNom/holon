@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { principalScopedStorage, scopeToPrincipal } from "./principalScoped";
 import {
   defaultObjectViewDefinition,
   normalizeObjectViewDefinition,
@@ -63,6 +64,7 @@ export const useObjectViewDefinitionsStore = create<ObjectViewDefinitionsState>(
     }),
     {
       name: "hl-ov-definitions",
+      storage: principalScopedStorage,
       version: 1,
       partialize: (state) => ({
         byType: state.byType,
@@ -87,3 +89,5 @@ export const useObjectViewDefinitionsStore = create<ObjectViewDefinitionsState>(
     },
   ),
 );
+
+scopeToPrincipal(useObjectViewDefinitionsStore);

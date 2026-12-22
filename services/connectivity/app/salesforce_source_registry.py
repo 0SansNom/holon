@@ -19,6 +19,7 @@ from app.source_registry_base import (
     SourceConfigError,
     SourceFetchError as SourceFetchError,
     assert_dataset_available,
+    cursor_reset_assignments,
 )
 from holon_common.connector_safety import (
     ConnectorSafetyError,
@@ -206,7 +207,7 @@ async def register_source(
     )
 
     await pool.execute(
-        """
+        f"""
         INSERT INTO salesforce_source
             (tenant_id, name, workspace_id, connection_name, soql, api_version,
              cursor_property, schedule_interval_minutes, status, created_by_urn)
@@ -218,6 +219,8 @@ async def register_source(
             api_version = EXCLUDED.api_version,
             cursor_property = EXCLUDED.cursor_property,
             schedule_interval_minutes = EXCLUDED.schedule_interval_minutes,
+            -- Resume state survives an edit unless what the source reads changed.
+            {cursor_reset_assignments("salesforce_source")},
             status = 'active'
         """,
         tenant_id, name, workspace_id, connection_name, soql, api_version,

@@ -9,3 +9,17 @@ export function coerce(raw: string, baseType: string | undefined): unknown {
   }
   return raw;
 }
+
+export function isNumericBaseType(baseType: string | undefined): boolean {
+  return !!baseType && (INT_LIKE.has(baseType) || FLOAT_LIKE.has(baseType));
+}
+
+// Blank means "no value"; a fractional integer stays raw so the server
+// rejects it instead of it being truncated here.
+export function parseParameterInput(raw: string, baseType: string | undefined): unknown {
+  if (!isNumericBaseType(baseType)) return raw;
+  if (raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (Number.isNaN(n) || (INT_LIKE.has(baseType!) && !Number.isInteger(n))) return raw;
+  return n;
+}

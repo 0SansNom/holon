@@ -33,6 +33,7 @@ from holon_common.readiness import (
 )
 from holon_common.service_runtime import (
     boot_postgres,
+    flush_durable_audit,
     reset_durable_audit,
     start_outbox_relay,
     start_principal_status,
@@ -41,7 +42,7 @@ from holon_common.service_runtime import (
     wire_authz,
 )
 
-from . import agent_runtime, deps, vector_store
+from . import agent_runtime, deps, tool_plugin_registry, vector_store
 from .authz_seed import ensure_authz_seeded
 from .deps import (
     AWS_ACCESS_KEY_ID,
@@ -84,6 +85,7 @@ async def lifespan(app: FastAPI):
     )
     async with app.state.pool.acquire() as conn:
         await seed_starter_gold_set(conn)
+    await tool_plugin_registry.claim_legacy_tool_plugins(app.state.pool, TENANT_ID)
 
     reset_durable_audit(app.state.pool)
     wire_authz(
@@ -170,6 +172,7 @@ async def lifespan(app: FastAPI):
     await stop_outbox(outbox_handle)
     await app.state.authz.aclose()
     await app.state.qdrant.close()
+    await flush_durable_audit()
     await app.state.pool.close()
 
 

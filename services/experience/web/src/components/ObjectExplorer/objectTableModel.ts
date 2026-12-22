@@ -31,6 +31,21 @@ export function shouldUseServerPaging(opts: {
   return !opts.setName && !opts.listId && opts.predicateCount === 0;
 }
 
+/** Mirrors the cap of `knowledgeApi.listObjects` (Knowledge MAX_WALK_ITEMS). */
+export const OBJECT_WALK_LIMIT = 10_000;
+
+/** True when the table's rows come from the capped full-type walk and that walk hit the cap. */
+export function isObjectWalkTruncated(opts: {
+  useServerPaging: boolean;
+  setName?: string;
+  listId?: string;
+  allRowCount: number;
+}): boolean {
+  if (opts.useServerPaging) return false;
+  if (opts.setName && !opts.listId) return false;
+  return opts.allRowCount >= OBJECT_WALK_LIMIT;
+}
+
 export function visibleObjectSetsForType<T extends { name: string; object_type_urn: string; visibility?: string }>(
   objectSets: T[],
   type: string,

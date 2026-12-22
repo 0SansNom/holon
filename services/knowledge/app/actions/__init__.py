@@ -56,7 +56,7 @@ from .declarative import (
     revert_declarative_action,
     validate_generic_action,
 )
-from .declarative_edits import _bind_invocation_id
+from .declarative_edits import _bind_invocation_id, _lock_instance
 from .effects import enqueue_effects
 from .effects import run_forever as run_effects_forever
 from .hardcoded import (
@@ -135,10 +135,7 @@ async def _lock_and_recheck(
     re-checked."""
     if object_type is None or instance_id is None:
         return
-    await conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        f"action-instance:{tenant_id}:{object_type}:{instance_id}",
-    )
+    await _lock_instance(conn, tenant_id, object_type, instance_id)
     criteria = definition["_declarative"].get("submission_criteria") or []
     if not criteria:
         return

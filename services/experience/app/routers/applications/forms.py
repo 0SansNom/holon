@@ -10,8 +10,10 @@ from ... import application_builder
 from ...deps import (
     KNOWLEDGE_URL,
     WORKSPACE_ID,
-    _get_application_or_404,
+    _get_runtime_application_or_404,
+    _json_object,
     _proxy,
+    _seg,
     _upstream_authorization,
     current_principal,
 )
@@ -22,7 +24,7 @@ router = APIRouter()
 async def get_application_form(name: str, principal: Principal = Depends(current_principal)) -> dict:
     """The **form** surface — returns the declared field schema.
     """
-    application = await _get_application_or_404(name, principal)
+    application = await _get_runtime_application_or_404(name, principal)
     form = application_builder.get_form_surface(application)
     if form is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no form surface")
@@ -35,12 +37,12 @@ async def submit_application_form(
 ) -> Response:
     """Validates the submission against the form's declared schema (required/type).
     """
-    application = await _get_application_or_404(name, principal)
+    application = await _get_runtime_application_or_404(name, principal)
     form = application_builder.get_form_surface(application)
     if form is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no form surface")
 
-    submitted = await http_request.json()
+    submitted = await _json_object(http_request)
     try:
         application_builder.validate_form_submission(form, submitted)
     except application_builder.FormValidationError as exc:
@@ -49,7 +51,8 @@ async def submit_application_form(
     object_type, local_action_name = form["action"].split(".", 1)
     return await _proxy(
         "POST",
-        f"{KNOWLEDGE_URL}/api/ontologies/{WORKSPACE_ID}/objects/{object_type}/{instance_id}/actions/{local_action_name}",
+        f"{KNOWLEDGE_URL}/api/ontologies/{WORKSPACE_ID}/objects/{_seg(object_type)}/{_seg(instance_id)}"
+        f"/actions/{_seg(local_action_name)}",
         authorization=_upstream_authorization(http_request),
-        json=submitted,
+        json=application_builder.form_action_request(name, submitted),
     )

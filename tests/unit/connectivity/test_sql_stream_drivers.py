@@ -251,7 +251,7 @@ def test_redshift_iam_provisioned_endpoint_preserves_host_and_pins_ip() -> None:
             "redshift",
             host="54.12.34.56",
             port=5439,
-            server_hostname=endpoint,
+            server_name=endpoint,
             password='{"access_key_id":"AKIA","secret_access_key":"secret"}',
             use_tls=True,
         )
@@ -296,7 +296,7 @@ def test_redshift_iam_serverless_endpoint_infers_workgroup_and_account() -> None
             "redshift",
             host="54.12.34.56",
             port=5439,
-            server_hostname=endpoint,
+            server_name=endpoint,
             password='{"access_key_id":"AKIA","secret_access_key":"secret"}',
             use_tls=True,
         )

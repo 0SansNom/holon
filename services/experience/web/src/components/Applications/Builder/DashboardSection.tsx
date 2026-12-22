@@ -4,13 +4,16 @@ import { CSS } from "@dnd-kit/utilities";
 import { Button, Card, Checkbox, HTMLSelect, InputGroup, Icon } from "@blueprintjs/core";
 import type { ObjectSet, ObjectType } from "../../../api/knowledge";
 import { urnShortName } from "../../ObjectExplorer/objectExplorerUtils";
+import { isBuiltInWidget } from "./builderDefinition";
 
 export interface DashboardWidgetConfig {
   id: string;
-  component: "kpi" | "table";
+  component: string;
   objectType: string;
   objectSet: string;
   label: string;
+  /** The widget as loaded from the definition, so fields the Builder doesn't edit survive a save. */
+  original?: object;
 }
 
 export interface DashboardValue {
@@ -46,7 +49,8 @@ function SortableWidgetRow({
         <span {...listeners} {...attributes} className="hl-drag-handle">
           <Icon icon="drag-handle-vertical" />
         </span>
-        <Icon icon={widget.component === "kpi" ? "numerical" : "th"} />
+        <Icon icon={widget.component === "kpi" ? "numerical" : widget.component === "table" ? "th" : "widget"} />
+        {!isBuiltInWidget(widget.component) && <span className="hl-text-muted">{widget.component}</span>}
         <HTMLSelect
           value={widget.objectType}
           onChange={(e) =>
@@ -87,7 +91,7 @@ function SortableWidgetRow({
         />
         <Button icon="cross" minimal small onClick={onRemove} title="Remove widget" />
       </Card>
-      {!widget.objectType && (
+      {!widget.objectType && isBuiltInWidget(widget.component) && (
         <p className="hl-builder-widget-warning">
           Select an ObjectType above, or this widget will be dropped when you save.
         </p>

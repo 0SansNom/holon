@@ -37,14 +37,6 @@ export const DIALECT_LABELS: Record<SqlDialect, string> = {
   redshift: "Amazon Redshift",
 };
 
-const TLS_BY_DEFAULT = new Set<SqlDialect>([
-  "alloydb",
-  "cockroachdb",
-  "azure_synapse",
-  "azure_synapse_serverless",
-  "redshift",
-]);
-
 const DIALECT_HELP: Partial<Record<SqlDialect, string>> = {
   singlestore: "MySQL protocol, port 3306. SingleStore has no Postgres listener.",
   azure_synapse: "Dedicated pools reject OPENROWSET. Host looks like workspace.sql.azuresynapse.net.",
@@ -71,7 +63,8 @@ export function SqlConnectionDialog({ editing, onClose }: { editing: SqlConnecti
   const [username, setUsername] = useState(editing?.username ?? "");
   const [password, setPassword] = useState("");
   const [secretRef, setSecretRef] = useState("");
-  const [useTls, setUseTls] = useState(editing != null ? editing.use_tls === true : TLS_BY_DEFAULT.has("postgres"));
+  // New connections require TLS whatever the dialect; plaintext is an explicit opt-out.
+  const [useTls, setUseTls] = useState(editing != null ? editing.use_tls === true : true);
   const [error, setError] = useState<string | null>(null);
   const register = useRegisterSqlConnection();
 
@@ -79,9 +72,6 @@ export function SqlConnectionDialog({ editing, onClose }: { editing: SqlConnecti
     setDialect(next);
     if (isDefaultPort(port, dialect)) {
       setPort(String(DEFAULT_PORTS[next]));
-    }
-    if (!isEditing) {
-      setUseTls(TLS_BY_DEFAULT.has(next));
     }
   }
 
