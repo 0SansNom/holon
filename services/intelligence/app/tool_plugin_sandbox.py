@@ -48,8 +48,20 @@ def protect_service_process() -> bool:
     return libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
 
 
+_SERVICE_SECRET_PREFIXES = ("HOLON_JWT", "HOLON_DB", "POSTGRES", "AWS_", "VAULT_", "ANTHROPIC", "VOYAGE")
+
+
+def _passthrough_keys() -> list[str]:
+    """Extra variables a tool plugin needs (a feed URL, an API key of its own),
+    named in HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH. The service's own credentials
+    are never passed, even when listed."""
+    raw = os.environ.get("HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH") or ""
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    return [k for k in keys if not k.upper().startswith(_SERVICE_SECRET_PREFIXES)]
+
+
 def _child_env(scratch_dir: str) -> dict[str, str]:
-    env = {key: os.environ[key] for key in _PASSED_ENV if key in os.environ}
+    env = {key: os.environ[key] for key in (*_PASSED_ENV, *_passthrough_keys()) if key in os.environ}
     env["HOME"] = scratch_dir
     env["TMPDIR"] = scratch_dir
     return env

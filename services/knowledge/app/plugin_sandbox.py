@@ -21,11 +21,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,7 @@ def _environment(tenant_id: str, *, scratch_dir: str | None = None) -> dict[str,
     if scratch_dir:
         env["HOME"] = scratch_dir
         env["TMPDIR"] = scratch_dir
+        env["HOLON_PLUGIN_SCRATCH"] = scratch_dir
     elif sys.platform.startswith("linux") and os.geteuid() == 0:
         env["HOME"] = tempfile.gettempdir()
     env["HOLON_TENANT_ID"] = tenant_id
@@ -138,6 +141,27 @@ def _kill_session(process: subprocess.Popen) -> None:
         process.wait()
 
 
+def _remove_scratch(path: str, uid: int) -> None:
+    """Deletes a plugin's scratch directory as the plugin's own user: root
+    cannot enter its 0700 directories without CAP_DAC_OVERRIDE, and any
+    directory the plugin locked (chmod 0) is reopened before removal."""
+    identity = _identity(uid)
+    if os.path.lexists(path):
+        try:
+            subprocess.run(
+                ["/bin/sh", "-c", 'chmod -R u+rwx "$1" 2>/dev/null; rm -rf "$1"', "sh", path],
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                **identity,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 async def spawn(
     request: dict, *, tenant_id: str, token: str, timeout: float, database_url: str | None = None
 ) -> Any:
@@ -157,17 +181,14 @@ async def spawn(
         return TimeoutError(f"plugin {entry_point!r} did not finish within {timeout:g}s")
 
     def run() -> tuple[int, bytes, bytes]:
-        import shutil
-
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise overrun()
         uid = _allocate_plugin_uid()
-        scratch_dir = tempfile.mkdtemp(prefix="holon-plugin-")
+        # Created by the plugin itself (plugin_runner), already under its own
+        # user: the service needs no CAP_CHOWN to hand it over.
+        scratch_dir = os.path.join(tempfile.gettempdir(), f"holon-plugin-{uuid.uuid4().hex}")
         try:
-            os.chmod(scratch_dir, 0o700)
-            if sys.platform.startswith("linux") and os.geteuid() == 0:
-                os.chown(scratch_dir, uid, uid)
             process = subprocess.Popen(
                 [sys.executable, "-m", "app.plugin_runner"],
                 stdin=subprocess.PIPE,
@@ -186,7 +207,7 @@ async def spawn(
                 raise overrun() from exc
             return process.returncode, out, err
         finally:
-            shutil.rmtree(scratch_dir, ignore_errors=True)
+            _remove_scratch(scratch_dir, uid)
 
     returncode, out, err = await asyncio.to_thread(run)
     if returncode != 0 or not out:

@@ -105,7 +105,7 @@ def test_list_groups_can_skip_members(monkeypatch) -> None:
     authz.read_relationships.assert_not_awaited()
 
 
-def test_patch_group_supports_filtered_remove_and_replace_and_rejects_unknown_ops(monkeypatch) -> None:
+def test_patch_group_supports_filtered_remove_and_replace_and_ignores_other_attributes(monkeypatch) -> None:
     monkeypatch.setenv("HOLON_TENANT_ID", "acme")
     group = _user(urn="hl:acme:global:group:sales", type="group")
     alice = _user(urn="hl:acme:global:user:alice")
@@ -144,12 +144,22 @@ def test_patch_group_supports_filtered_remove_and_replace_and_rejects_unknown_op
     assert (False, alice["urn"]) in changes
     assert (True, bob["urn"]) in changes
 
+    changes.clear()
+    asyncio.run(
+        scim.patch_group(
+            _request(MagicMock(), MagicMock()),
+            group["urn"],
+            {"Operations": [{"op": "replace", "path": "displayName", "value": "x"}, {"op": "replace", "value": {"displayName": "y"}}]},
+        )
+    )
+    assert changes == []
+
     with pytest.raises(HolonError) as bad:
         asyncio.run(
             scim.patch_group(
                 _request(MagicMock(), MagicMock()),
                 group["urn"],
-                {"Operations": [{"op": "replace", "path": "displayName", "value": "x"}]},
+                {"Operations": [{"op": "move", "path": "members", "value": [{"value": bob["urn"]}]}]},
             )
         )
     assert bad.value.status_code == 400

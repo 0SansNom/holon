@@ -513,7 +513,9 @@ async def patch_group(request: Request, scim_id: str, body: dict) -> dict:
                 )
             continue
         if path != "members":
-            raise _scim_error(400, f"unsupported SCIM PATCH path: {raw_path!r}")
+            # IdPs send displayName/externalId updates alongside membership
+            # changes (Entra ID, Okta); groups keep no other attribute here.
+            continue
         values = op.get("value") or []
         if isinstance(values, dict):
             values = [values]

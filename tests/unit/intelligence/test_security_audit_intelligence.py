@@ -37,6 +37,19 @@ def test_tool_plugin_sandbox_env_allowlist_strips_secrets(monkeypatch) -> None:
     assert env["PATH"] == "/usr/bin"
 
 
+def test_tool_plugin_env_passthrough_never_forwards_service_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_WEATHER_FEED_URL", "http://feed/weather.json")
+    monkeypatch.setenv("HOLON_JWT_SECRET", "top-secret-jwt-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv(
+        "HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH", " HOLON_WEATHER_FEED_URL, HOLON_JWT_SECRET,aws_secret_access_key,,"
+    )
+    env = tool_plugin_sandbox._child_env("/tmp/scratch-xyz")
+    assert env["HOLON_WEATHER_FEED_URL"] == "http://feed/weather.json"
+    assert "HOLON_JWT_SECRET" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+
+
 def test_intelligence_flag_defaults_false_in_production(monkeypatch) -> None:
     monkeypatch.setenv("HOLON_TENANT_ID", "acme")
     monkeypatch.setenv("HOLON_WORKSPACE_ID", "main")

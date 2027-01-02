@@ -14,6 +14,23 @@ at them.
   (Iceberg REST JdbcCatalog store) and `holon_spicedb` (SpiceDB
   datastore). The compose/test stack creates them via
   `tests/fixtures/postgres-init/`; production provisioning is yours.
+- With `postgres.perServiceCredentials: true` (the production overlay's
+  default), one Postgres role per service, each owning its own database:
+  `holon_identity`, `holon_connectivity`, `holon_knowledge`,
+  `holon_automation`, `holon_intelligence`, `holon_experience`
+  (`CREATE ROLE holon_<service> LOGIN PASSWORD '…'`, then
+  `ALTER DATABASE holon_<service> OWNER TO holon_<service>`). The
+  Knowledge role also needs `CREATEROLE`: it creates one read-only role
+  per tenant for execution adapters. `existingSecret` must then hold
+  `POSTGRES_PASSWORD_IDENTITY`, `_CONNECTIVITY`, `_KNOWLEDGE`,
+  `_AUTOMATION`, `_INTELLIGENCE` and `_EXPERIENCE`; a missing key keeps
+  that service's pods from starting. Upgrading an existing release: create
+  the roles, transfer ownership of each database and its tables, and add
+  the keys before switching the flag on.
+- Optional: a gVisor `RuntimeClass` (for example GKE Sandbox) to run the
+  Knowledge plugin host under it with `pluginHost.runtimeClassName`. Left
+  unset, the plugin host runs under the cluster's default runtime; set to a
+  class the cluster lacks, its pod is never scheduled.
 - Kafka-compatible bus (Redpanda or real Kafka) at `external.kafkaBootstrap`.
 - S3-compatible object store at `external.s3Endpoint`, plus an Iceberg
   REST catalog (`external.icebergCatalogUri`) pointed at a warehouse path

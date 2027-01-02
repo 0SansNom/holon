@@ -108,8 +108,15 @@ def _protect_process() -> None:
     ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)
 
 
+def _make_scratch() -> None:
+    scratch = os.environ.get("HOLON_PLUGIN_SCRATCH")
+    if scratch:
+        os.mkdir(scratch, 0o700)
+
+
 def main() -> None:
     _protect_process()
+    _make_scratch()
     request = json.loads(sys.stdin.read())
     try:
         result = asyncio.run(_run(request))
