@@ -19,6 +19,7 @@ import {
   resolvePropertyTypeRule,
   sortPropertiesByVisibility,
 } from "../Ontology/propertyEditorUtils";
+import { safeExternalHttpUrl } from "../../lib/safeUrl";
 import { hasTypeClass } from "../Ontology/typeClassUtils";
 
 export function ObjectPropertiesTable({
@@ -93,11 +94,14 @@ export function ObjectPropertiesTable({
       );
     }
     if (hasTypeClass(typeRule?.type_classes, "display", "media_url") && typeof value === "string" && value) {
-      return (
-        <a href={value} target="_blank" rel="noreferrer" className="hl-media-url">
-          <img src={value} alt={key} className="hl-object-media-thumb" />
-        </a>
-      );
+      const safeHref = safeExternalHttpUrl(value);
+      if (safeHref) {
+        return (
+          <a href={safeHref} target="_blank" rel="noreferrer" className="hl-media-url">
+            <img src={safeHref} alt={key} referrerPolicy="no-referrer" className="hl-object-media-thumb" />
+          </a>
+        );
+      }
     }
     if (typeRule?.render_hints?.includes("long_text") && typeof value === "string") {
       return <pre className="hl-long-text">{value}</pre>;

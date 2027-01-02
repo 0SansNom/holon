@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from holon_common import Principal, parse_urn
+from holon_common import HolonError, InvalidURNError, Principal, parse_urn, require_urn_tenant_match
 
 from .. import deps, project_pins, resource_tags
 from ..deps import (
@@ -25,10 +25,19 @@ class SetTagsRequest(BaseModel):
     tags: list[str]
 
 
+def _check_urn_tenant(principal: Principal, urn: str) -> None:
+    try:
+        parsed = parse_urn(urn)
+    except InvalidURNError as exc:
+        raise HolonError.invalid_argument("InvalidUrn", str(exc)) from exc
+    require_urn_tenant_match(principal, parsed.tenant_id)
+
+
 @router.put("/api/resources/{urn}/tags")
 async def set_resource_tags(
     urn: str, body: SetTagsRequest, principal: Principal = Depends(current_principal)
 ) -> dict:
+    _check_urn_tenant(principal, urn)
     await _authorize_resource(principal, _resource_authz_type(urn), urn, "write")
     return await resource_tags.set_tags(
         deps.pool, tenant_id=principal.tenant_id, resource_urn=urn, tags=body.tags, updated_by_urn=principal.urn,
@@ -37,6 +46,7 @@ async def set_resource_tags(
 
 @router.post("/api/resources/{urn}/featured")
 async def feature_resource(urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    _check_urn_tenant(principal, urn)
     await _authorize_resource(principal, _resource_authz_type(urn), urn, "write")
     return await resource_tags.set_featured(
         deps.pool, tenant_id=principal.tenant_id, resource_urn=urn, featured=True, updated_by_urn=principal.urn,
@@ -45,6 +55,7 @@ async def feature_resource(urn: str, principal: Principal = Depends(current_prin
 
 @router.delete("/api/resources/{urn}/featured")
 async def unfeature_resource(urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    _check_urn_tenant(principal, urn)
     await _authorize_resource(principal, _resource_authz_type(urn), urn, "write")
     return await resource_tags.set_featured(
         deps.pool, tenant_id=principal.tenant_id, resource_urn=urn, featured=False, updated_by_urn=principal.urn,
@@ -76,11 +87,13 @@ async def list_resources(
 
 
 async def _authorize_project(principal: Principal, project_urn: str, permission: str) -> None:
+    _check_urn_tenant(principal, project_urn)
     await _authorize_resource(principal, "project", project_urn, permission)
 
 
 @router.post("/api/projects/{project_urn}/pins/{resource_urn}")
 async def pin_resource(project_urn: str, resource_urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    _check_urn_tenant(principal, resource_urn)
     await _authorize_project(principal, project_urn, "write")
     await project_pins.pin(
         deps.pool, tenant_id=principal.tenant_id, project_urn=project_urn, resource_urn=resource_urn,
@@ -91,6 +104,7 @@ async def pin_resource(project_urn: str, resource_urn: str, principal: Principal
 
 @router.delete("/api/projects/{project_urn}/pins/{resource_urn}")
 async def unpin_resource(project_urn: str, resource_urn: str, principal: Principal = Depends(current_principal)) -> dict:
+    _check_urn_tenant(principal, resource_urn)
     await _authorize_project(principal, project_urn, "write")
     await project_pins.unpin(
         deps.pool, tenant_id=principal.tenant_id, project_urn=project_urn, resource_urn=resource_urn,

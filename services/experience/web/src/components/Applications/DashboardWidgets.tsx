@@ -1,5 +1,6 @@
 import { ECharts } from "../common/ECharts";
 import { Card, Tag } from "@blueprintjs/core";
+import { safeExternalHttpUrl } from "../../lib/safeUrl";
 import type { DashboardWidget } from "../../api/experience";
 import { useThemeStore } from "../../store/theme";
 
@@ -87,12 +88,13 @@ function TableWidget({ rows }: { rows: Array<Record<string, unknown>> }) {
 }
 
 function PluginWidget({ widget }: { widget: DashboardWidget }) {
-  if (!widget.iframeUrl) {
-    return <p className="hl-text-muted">Plugin component "{widget.component}" — no iframe URL declared.</p>;
+  const safeSrc = safeExternalHttpUrl(widget.iframeUrl, { httpsOnly: true });
+  if (!safeSrc) {
+    return <p className="hl-text-muted">Plugin component "{widget.component}" — no valid HTTPS iframe URL declared.</p>;
   }
   return (
     <iframe
-      src={widget.iframeUrl}
+      src={safeSrc}
       title={widget.label}
       className="hl-plugin-iframe"
       sandbox=""

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import quote
 
 import asyncpg
 import httpx
@@ -9,6 +11,17 @@ import httpx
 from . import ui_component_registry
 
 _WORKSPACE_ID = os.environ.get("HOLON_WORKSPACE_ID", "main")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _seg(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def _require_identifier(value: str, *, what: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER_RE.match(value):
+        raise InvalidApplicationDefinition(f"invalid {what} identifier: {value!r}")
+    return value
 
 
 class InvalidApplicationDefinition(ValueError):
@@ -19,9 +32,10 @@ _VALID_FIELD_TYPES = {"string", "integer", "boolean"}
 _VALID_BUDGET_KEYS = {"max_iterations", "max_tool_calls", "max_tokens"}
 
 
-def _ontology_url(knowledge_url: str, path: str) -> str:
+def _ontology_url(knowledge_url: str, path: str, *, workspace_id: str | None = None) -> str:
     suffix = path if path.startswith("/") else f"/{path}"
-    return f"{knowledge_url.rstrip('/')}/api/ontologies/{_WORKSPACE_ID}{suffix}"
+    ws = _seg(workspace_id or _WORKSPACE_ID)
+    return f"{knowledge_url.rstrip('/')}/api/ontologies/{ws}{suffix}"
 
 def _holon_url(knowledge_url: str, path: str) -> str:
     suffix = path if path.startswith("/") else f"/{path}"
@@ -98,7 +112,8 @@ async def _validate_definition(
     relation_link_names = sorted(_referenced_relation_types(definition))
 
     for object_type in object_types:
-        response = await http.get(_ontology_url(knowledge_url, f"/objectTypes/{object_type}"), headers=headers)
+        _require_identifier(object_type, what="ObjectType")
+        response = await http.get(_ontology_url(knowledge_url, f"/objectTypes/{_seg(object_type)}"), headers=headers)
         if response.status_code == 404:
             raise InvalidApplicationDefinition(f"unknown ObjectType {object_type!r}")
         response.raise_for_status()
@@ -139,7 +154,8 @@ async def _validate_definition(
                     )
 
     for object_set in object_sets:
-        response = await http.get(_ontology_url(knowledge_url, f"/objectSets/{object_set}"), headers=headers)
+        _require_identifier(object_set, what="Object Set")
+        response = await http.get(_ontology_url(knowledge_url, f"/objectSets/{_seg(object_set)}"), headers=headers)
         if response.status_code == 404:
             raise InvalidApplicationDefinition(f"unknown Object Set {object_set!r}")
         response.raise_for_status()
@@ -162,7 +178,8 @@ async def _validate_definition(
                 )
 
     for action in actions:
-        response = await http.get(_holon_url(knowledge_url, f"/actions/{action}"), headers=headers)
+        _require_identifier(action, what="Action")
+        response = await http.get(_holon_url(knowledge_url, f"/actions/{_seg(action)}"), headers=headers)
         if response.status_code == 404:
             raise InvalidApplicationDefinition(f"unknown Action {action!r}")
         response.raise_for_status()

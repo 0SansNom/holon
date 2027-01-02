@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from holon_common import (
     assert_production_posture,
@@ -17,6 +19,7 @@ from holon_common import (
     instrument_tracing,
     retry_with_backoff,
 )
+from holon_common.auth import COOKIE_NAME
 from holon_common.correlation import instrument_correlation
 from holon_common.readiness import check_kafka_bootstrap, check_opa, check_postgres, check_spicedb, report_ready
 from holon_common.service_runtime import (
@@ -99,6 +102,43 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Holon — Experience Platform", lifespan=lifespan)
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+@app.middleware("http")
+async def csrf_and_security_headers(request: Request, call_next):
+    # CSRF defense-in-depth for cookie-authenticated state-changing requests.
+    if (
+        request.method not in _SAFE_METHODS
+        and request.cookies.get(COOKIE_NAME)
+        and not (request.headers.get("authorization") or "").lower().startswith("bearer ")
+    ):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
+            return JSONResponse(status_code=403, content={"detail": "cross-site request blocked"})
+        origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+        if origin:
+            allowed_origins = {
+                o.strip().rstrip("/").lower()
+                for o in os.environ.get("HOLON_CORS_ORIGINS", "").split(",")
+                if o.strip()
+            }
+            expected_origin = f"{request.url.scheme}://{request.url.netloc}".lower()
+            if origin != expected_origin and origin not in allowed_origins:
+                return JSONResponse(status_code=403, content={"detail": "origin mismatch"})
+
+    response = await call_next(request)
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; "
+        "frame-src https:; img-src 'self' https: data:; script-src 'self'; style-src 'self' 'unsafe-inline'",
+    )
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 instrument_cors(app)
 instrument_metrics(app, service_name=SERVICE_NAME)
 instrument_tracing(app, service_name=SERVICE_NAME, otlp_endpoint=OTLP_ENDPOINT)

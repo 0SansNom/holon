@@ -1,5 +1,7 @@
 /** Client-side Configured Object View definition (OV config parity, local). */
 
+import { safeExternalHttpUrl } from "../../lib/safeUrl";
+
 export type ObjectViewWidgetKind =
   | "overview"
   | "properties"
@@ -131,7 +133,10 @@ export function normalizeObjectViewDefinition(
 }
 
 export function resolveIframeUrl(template: string, objectType: string, objectId: string): string {
-  return template.replaceAll("{{objectType}}", objectType).replaceAll("{{objectId}}", objectId);
+  const interpolated = template
+    .replaceAll("{{objectType}}", encodeURIComponent(objectType))
+    .replaceAll("{{objectId}}", encodeURIComponent(objectId));
+  return safeExternalHttpUrl(interpolated, { httpsOnly: true }) ?? "";
 }
 
 export function widgetKindLabel(kind: ObjectViewWidgetKind): string {
