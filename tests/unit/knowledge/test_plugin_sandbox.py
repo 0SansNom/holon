@@ -133,8 +133,10 @@ def test_the_user_switch_is_handed_to_popen(monkeypatch) -> None:
 
     monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda *args: None)
     monkeypatch.setattr(subprocess, "Popen", _Done)
     monkeypatch.setattr(plugin_sandbox, "_environment", lambda *args, **kwargs: {})
+    monkeypatch.setenv("HOLON_PLUGIN_UID", "65534")
     request = {"entry_point": "x:Y"}
     assert asyncio.run(plugin_sandbox.spawn(request, tenant_id="acme", token="t", timeout=5)) == "ok"
     assert (seen["user"], seen["group"], seen["extra_groups"]) == (65534, 65534, [])

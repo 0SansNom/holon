@@ -83,7 +83,11 @@ def _intelligence_enabled() -> bool:
 
 
 def _agent_app_session_token(
-    on_behalf_of_urn: str, *, tenant_id: Optional[str] = None, country: Optional[str] = None
+    on_behalf_of_urn: str,
+    *,
+    tenant_id: Optional[str] = None,
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
 ) -> str:
     effective_tenant = tenant_id or TENANT_ID
     agent_urn = build_urn(effective_tenant, "global", "agent", "ingest-bot") if tenant_id else AGENT_URN
@@ -94,6 +98,7 @@ def _agent_app_session_token(
         display_name="Ingest Bot",
         on_behalf_of=on_behalf_of_urn,
         country=country,
+        on_behalf_of_country=on_behalf_of_country,
     )
     return issue_token(
         principal, JWT_SECRET, ttl_seconds=300, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS

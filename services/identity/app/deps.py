@@ -150,6 +150,8 @@ def _rate_limit_auth(key: str) -> None:
             break
         if len(_AUTH_ATTEMPTS[k]) < _AUTH_MAX_ATTEMPTS:
             _AUTH_ATTEMPTS.pop(k, None)
+    while len(_AUTH_ATTEMPTS) > _AUTH_ATTEMPTS_MAX_KEYS:
+        _AUTH_ATTEMPTS.popitem(last=False)
 
 def _issue(principal: Principal, *, ttl_seconds: int | None = None) -> str:
     kwargs: dict = {"kid": JWT_ACTIVE_KID, "secrets": JWT_SECRETS, "allow_user": True}
@@ -164,6 +166,15 @@ def _principal_from_row(row: asyncpg.Record) -> Principal:
         if k not in ("client_secret", "client_secret_hash", "status", "oidc_sub", "external_id")
     }
     return Principal(**fields)
+
+
+async def _principal_with_mandant(row: asyncpg.Record) -> Principal:
+    principal = _principal_from_row(row)
+    if principal.on_behalf_of:
+        mandant = await pool.fetchrow("SELECT country FROM principal WHERE urn = $1", principal.on_behalf_of)
+        if mandant is not None:
+            principal = principal.model_copy(update={"on_behalf_of_country": mandant["country"]})
+    return principal
 
 async def _fetch_principal(pool: asyncpg.Pool, urn: str) -> Principal | None:
     row = await pool.fetchrow("SELECT * FROM principal WHERE urn = $1", urn)

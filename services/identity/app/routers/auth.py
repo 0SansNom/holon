@@ -19,7 +19,7 @@ from ..deps import (
     WORKSPACE_ID,
     _base_principal,
     _issue,
-    _principal_from_row,
+    _principal_with_mandant,
     _rate_limit_auth,
     _reject_group_authentication,
     _require_active_principal_row,
@@ -64,7 +64,7 @@ async def mint_token(request: TokenRequest) -> dict:
     _reject_group_authentication(row)
     if not await verify_and_migrate_secret(deps.pool, row, request.client_secret):
         raise HolonError.unauthorized('InvalidCredentials', "invalid principal_urn or client_secret")
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     return {"access_token": _issue(principal), "token_type": "bearer"}
 
 
@@ -104,7 +104,7 @@ async def oauth2_token(
     _reject_group_authentication(row)
     if not await verify_and_migrate_secret(deps.pool, row, client_secret):
         raise HolonError.unauthorized("InvalidCredentials", "invalid client_id or client_secret")
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     _ = scope
     return {
         "access_token": _issue(principal),
@@ -137,7 +137,7 @@ async def login(request: TokenRequest, response: Response) -> dict:
             reason=exc.detail,
         )
         raise
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     set_session_cookie(response, _issue(principal))
     emit_audit(
         category="identity",

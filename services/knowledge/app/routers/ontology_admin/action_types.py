@@ -15,6 +15,7 @@ from ... import core, writeback_targets
 from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
+    _object_type_for_governance,
 )
 
 router = APIRouter()

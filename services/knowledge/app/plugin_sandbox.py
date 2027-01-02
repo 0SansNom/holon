@@ -111,13 +111,14 @@ def _limits(timeout: float):
     return apply if sys.platform.startswith("linux") else None
 
 
-def _identity(uid: int) -> dict:
+def _identity(uid: int | None = None) -> dict:
     """Popen arguments that start the plugin as an unprivileged user when
     the service runs as root (Linux). Applied by Popen itself just before
     exec: uvloop 0.24 resets the uid after a `preexec_fn`, so a setuid
     there fails the spawn."""
     if sys.platform.startswith("linux") and os.geteuid() == 0:
-        return {"user": uid, "group": uid, "extra_groups": []}
+        effective = _UNPRIVILEGED_ID if uid is None else uid
+        return {"user": effective, "group": effective, "extra_groups": []}
     return {}
 
 

@@ -181,3 +181,18 @@ def test_csrf_and_security_headers_middleware(monkeypatch) -> None:
     assert "frame-src https:" in resp3.headers["content-security-policy"]
     assert resp3.headers["x-content-type-options"] == "nosniff"
     assert resp3.headers["referrer-policy"] == "no-referrer"
+
+
+def test_agent_app_session_token_propagates_mandant_country() -> None:
+    from holon_common.auth import decode_token
+
+    token = deps._agent_app_session_token(
+        "hl:acme:global:user:alice",
+        tenant_id="acme",
+        country="FR",
+        on_behalf_of_country="DE",
+    )
+    principal = decode_token(token, deps.JWT_SECRET, secrets=deps.JWT_SECRETS)
+    assert principal.on_behalf_of == "hl:acme:global:user:alice"
+    assert principal.country == "FR"
+    assert principal.on_behalf_of_country == "DE"

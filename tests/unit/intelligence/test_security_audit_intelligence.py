@@ -122,3 +122,27 @@ def test_ask_omits_raw_answer_in_production(monkeypatch) -> None:
         )
     assert result["refused"] is True
     assert "raw_answer" not in result
+
+
+def test_evaluation_includes_shared_starter_questions_for_other_tenants() -> None:
+    from app import evaluation
+
+    pool = MagicMock()
+    pool.fetch = AsyncMock(return_value=[])
+    pool.execute = AsyncMock()
+    result = asyncio.run(
+        evaluation.run_gold_set(
+            pool,
+            authorization="Bearer tok",
+            knowledge_url="http://k",
+            qdrant=MagicMock(),
+            embedder=MagicMock(),
+            glossary_terms=[],
+            llm=MagicMock(),
+            tenant_id="other-tenant",
+        )
+    )
+    assert result["metrics"]["gold_set_size"] == 0
+    sql, *args = pool.fetch.call_args.args
+    assert "tenant_id = $1 OR tenant_id IS NULL" in sql
+    assert args == ["other-tenant"]

@@ -20,6 +20,7 @@ from holon_common.security_posture import (  # noqa: E402
 def _clear_posture_env(monkeypatch) -> None:
     for key in (
         "HOLON_ENV",
+        "HOLON_JWT_SECRET",
         "HOLON_METRICS_TOKEN",
         "HOLON_CORS_ORIGINS",
         "HOLON_MINTABLE_PRINCIPAL_URNS",

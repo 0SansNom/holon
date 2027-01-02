@@ -8,8 +8,6 @@ from fastapi import APIRouter, Depends, Header, Query
 
 from holon_common import EventActor, HolonError, Principal
 
-_MANUAL_SYNC_FETCH_TIMEOUT = float(os.environ.get("HOLON_MANUAL_SYNC_FETCH_TIMEOUT_SECONDS", "300"))
-
 from .. import (
     deps,
     generic_source_registry,
@@ -28,6 +26,7 @@ from ..deps import (
 )
 from ..ingest import _run_sync_for_dataset
 
+_MANUAL_SYNC_FETCH_TIMEOUT = float(os.environ.get("HOLON_MANUAL_SYNC_FETCH_TIMEOUT_SECONDS", "300"))
 
 router = APIRouter()
 
@@ -122,13 +121,25 @@ async def list_syncs(
 ) -> list[dict]:
     """Successful syncs, newest first. Pass the last `id` as `beforeId` for the next page."""
     await _authorize_workspace(principal, "read")
-    rows = await deps.pool.fetch(
-        "SELECT * FROM sync_run WHERE tenant_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3",
-        principal.tenant_id,
-        before_id,
-        limit,
-    )
-    return await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows])
+    visible: list[dict] = []
+    cursor = before_id
+    while len(visible) < limit:
+        rows = await deps.pool.fetch(
+            "SELECT * FROM sync_run WHERE tenant_id = $1 AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT $3",
+            principal.tenant_id,
+            cursor,
+            limit,
+        )
+        if not rows:
+            break
+        visible.extend(await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows]))
+        if len(rows) < limit:
+            break
+        last_id = rows[-1].get("id")
+        if last_id is None or (cursor is not None and last_id >= cursor):
+            break
+        cursor = last_id
+    return visible[:limit]
 
 
 @router.get("/sync-failures")
@@ -138,7 +149,29 @@ async def list_sync_failures(
 ) -> list[dict]:
     """Failed and timed-out syncs, newest first; `/syncs` lists only the successful ones."""
     await _authorize_workspace(principal, "read")
-    rows = await deps.pool.fetch(
-        "SELECT * FROM sync_failure WHERE tenant_id = $1 ORDER BY id DESC LIMIT $2", principal.tenant_id, limit
-    )
-    return await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows])
+    visible: list[dict] = []
+    cursor: Optional[int] = None
+    while len(visible) < limit:
+        if cursor is None:
+            rows = await deps.pool.fetch(
+                "SELECT * FROM sync_failure WHERE tenant_id = $1 ORDER BY id DESC LIMIT $2",
+                principal.tenant_id,
+                limit,
+            )
+        else:
+            rows = await deps.pool.fetch(
+                "SELECT * FROM sync_failure WHERE tenant_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+                principal.tenant_id,
+                cursor,
+                limit,
+            )
+        if not rows:
+            break
+        visible.extend(await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows]))
+        if len(rows) < limit:
+            break
+        last_id = rows[-1].get("id")
+        if last_id is None or (cursor is not None and last_id >= cursor):
+            break
+        cursor = last_id
+    return visible[:limit]

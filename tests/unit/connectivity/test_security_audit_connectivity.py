@@ -61,13 +61,17 @@ def test_sql_lexer_blocks_obfuscated_and_forbidden_queries() -> None:
     with pytest.raises(SourceConfigError):
         _require_select_only("SELECT /*!50000 1 */ FROM orders", "mysql")
 
-    # Benign queries with comments (including nested Postgres) and escaped strings stay allowed
+    # Benign queries with comments (including nested Postgres), quoted semicolons, and MySQL double-quoted strings
     _require_select_only("SELECT E'it\\'s ok' AS msg FROM orders", "postgres")
     _require_select_only("SELECT $$hello;world$$ AS msg FROM orders", "postgres")
     _require_select_only("SELECT /* outer /* inner */ still outer */ 1 FROM orders", "postgres")
+    _require_select_only('SELECT "a;b" FROM orders', "postgres")
     _require_select_only("SELECT id # trailing comment\nFROM orders", "mysql")
+    _require_select_only('SELECT "hello;world" FROM orders', "mysql")
     with pytest.raises(SourceConfigError):
         _require_select_only("SELECT /* outer /* inner */ 1", "postgres")
+    with pytest.raises(SourceConfigError):
+        _require_select_only('SELECT "unterminated', "mysql")
 
 
 def test_fetch_postgres_uses_readonly_transaction() -> None:
@@ -108,6 +112,22 @@ def test_mssql_tls_fails_closed_in_production_without_ca_bundle(monkeypatch) -> 
                     "1.2.3.4", 1433, "db", "u", "p", True, server_name="sql.example.com"
                 )
             )
+
+
+def test_mssql_tls_keeps_pinned_ip_in_dsn(monkeypatch) -> None:
+    monkeypatch.delenv("HOLON_ENV", raising=False)
+    fake_aioodbc = MagicMock()
+    fake_aioodbc.connect = AsyncMock(return_value=AsyncMock())
+    with patch.dict(sys.modules, {"aioodbc": fake_aioodbc}):
+        asyncio.run(
+            sql_drivers._connect_mssql(
+                "1.2.3.4", 1433, "db", "u", "p", True, server_name="sql.example.com"
+            )
+        )
+    dsn = fake_aioodbc.connect.await_args.kwargs["dsn"]
+    assert "SERVER={1.2.3.4};" in dsn
+    assert "sql.example.com" not in dsn
+    assert "Encryption=require;" in dsn
 
 
 def test_named_tls_context_overrides_wrap_socket() -> None:

@@ -417,13 +417,12 @@ async def _connect_mssql(host, port, database, username, password, use_tls, *, s
         )
     # FreeTDS is registered in the Connectivity image (see Dockerfile).
     # Braces keep `;` and `}` inside a password or host from becoming another setting.
-    # For TLS, pass the configured hostname in SERVER so FreeTDS sends SNI and
-    # verifies the certificate against it (Servername= targets freetds.conf).
+    # Always dial the SSRF-checked address `host` (PR #254) so FreeTDS never
+    # performs a second DNS lookup vulnerable to rebinding.
     encryption = "Encryption=require;" if use_tls else ""
-    target_host = (server_name or host) if use_tls else host
     dsn = (
         "DRIVER={FreeTDS};"
-        f"SERVER={_odbc_brace(target_host)};"
+        f"SERVER={_odbc_brace(host)};"
         f"PORT={port};"
         f"DATABASE={_odbc_brace(database)};"
         f"UID={_odbc_brace(username)};"

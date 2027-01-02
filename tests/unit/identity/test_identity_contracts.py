@@ -132,7 +132,10 @@ def test_saml_request_settings_and_response(monkeypatch) -> None:
         def login(self, return_to=None):
             return "https://idp/sso"
 
-        def process_response(self):
+        def get_last_request_id(self):
+            return "req-1"
+
+        def process_response(self, request_id=None):
             return None
 
         def get_errors(self):
@@ -707,11 +710,18 @@ def test_revocation_snapshot_and_status_event(monkeypatch) -> None:
                 self.db["jtis"].append(args[0])
 
         async def fetch(self, sql, *args):
+            if "FROM tenant" in sql:
+                return self.db["disabled_tenants"]
             if "principal" in sql:
                 return self.db["disabled"]
             return [{"jti": j} for j in self.db["jtis"]]
 
-    db = {"sql": [], "jtis": [], "disabled": [{"urn": "hl:acme:global:user:old"}]}
+    db = {
+        "sql": [],
+        "jtis": [],
+        "disabled": [{"urn": "hl:acme:global:user:old"}],
+        "disabled_tenants": [{"tenant_id": "disabled-co"}],
+    }
 
     class _Pool:
         def acquire(self):
@@ -752,6 +762,7 @@ def test_revocation_snapshot_and_status_event(monkeypatch) -> None:
     assert _run(token_revocation.is_jti_revoked_in_db(pool, "jti-1")) is True
     snapshot = _run(token_revocation.load_revocation_snapshot(pool))
     assert snapshot["disabled_principal_urns"] == ["hl:acme:global:user:old"]
+    assert snapshot["disabled_tenant_ids"] == ["disabled-co"]
     assert "jti-1" in snapshot["revoked_jtis"]
     _run(token_revocation.hydrate_local_denylist_from_db(pool))
 
@@ -786,6 +797,19 @@ def test_deps_rate_limit_issue_and_principal_checks(monkeypatch) -> None:
     deps._rate_limit_auth("fresh")
     assert len(deps._AUTH_ATTEMPTS) <= deps._AUTH_ATTEMPTS_MAX_KEYS
     deps._AUTH_ATTEMPTS.clear()
+    import time
+
+    now_mono = time.monotonic()
+    for index in range(deps._AUTH_ATTEMPTS_MAX_KEYS + 2):
+        deps._AUTH_ATTEMPTS[f"partial{index}"] = [now_mono]
+    deps._rate_limit_auth("fresh-partial")
+    assert len(deps._AUTH_ATTEMPTS) <= deps._AUTH_ATTEMPTS_MAX_KEYS
+    deps._AUTH_ATTEMPTS.clear()
+    for index in range(deps._AUTH_ATTEMPTS_MAX_KEYS + 2):
+        deps._AUTH_ATTEMPTS[f"locked{index}"] = [now_mono] * deps._AUTH_MAX_ATTEMPTS
+    deps._rate_limit_auth("fresh-locked")
+    assert len(deps._AUTH_ATTEMPTS) <= deps._AUTH_ATTEMPTS_MAX_KEYS
+    deps._AUTH_ATTEMPTS.clear()
     monkeypatch.delenv("HOLON_ENV", raising=False)
 
     principal = _principal()
@@ -803,6 +827,13 @@ def test_deps_rate_limit_issue_and_principal_checks(monkeypatch) -> None:
     assert built.country == "FR"
     pool = MagicMock()
     pool.fetchrow = AsyncMock(return_value=None)
+    deps.pool = pool
+    assert _run(deps._principal_with_mandant(row)).on_behalf_of_country is None
+    delegated_row = {**row, "type": "agent", "on_behalf_of": "hl:acme:global:user:boss"}
+    pool.fetchrow = AsyncMock(return_value={"country": "DE"})
+    assert _run(deps._principal_with_mandant(delegated_row)).on_behalf_of_country == "DE"
+    pool.fetchrow = AsyncMock(return_value=None)
+    assert _run(deps._principal_with_mandant(delegated_row)).on_behalf_of_country is None
     assert _run(deps._fetch_principal(pool, principal.urn)) is None
     pool.fetchrow = AsyncMock(return_value=row)
     assert _run(deps._fetch_principal(pool, principal.urn)).urn == principal.urn
@@ -853,6 +884,42 @@ def test_deps_rate_limit_issue_and_principal_checks(monkeypatch) -> None:
     with pytest.raises(HolonError) as tenant:
         _run(deps.current_principal(request))
     assert tenant.value.error_name == "TenantDisabled"
+
+    pool.fetchrow = AsyncMock(return_value={"status": "active", "tenant_id": "other"})
+    monkeypatch.setattr(deps, "get_tenant", AsyncMock(return_value={"status": "active"}))
+    with pytest.raises(HolonError) as mismatch:
+        _run(deps.current_principal(request))
+    assert mismatch.value.error_name == "TenantMismatch"
+
+    delegated = _principal().model_copy(update={"on_behalf_of": "hl:acme:global:user:boss"})
+    monkeypatch.setattr(deps, "_base_principal", AsyncMock(return_value=delegated))
+    pool.fetchrow = AsyncMock(side_effect=[
+        {"status": "active", "tenant_id": "acme"},
+        {"status": "disabled", "tenant_id": "acme"},
+    ])
+    with pytest.raises(HolonError) as mandant_disabled:
+        _run(deps.current_principal(request))
+    assert mandant_disabled.value.error_name == "PrincipalDisabled"
+
+    pool.fetchrow = AsyncMock(side_effect=[
+        {"status": "active", "tenant_id": "acme"},
+        {"status": "active", "tenant_id": "off"},
+    ])
+    monkeypatch.setattr(
+        deps,
+        "get_tenant",
+        AsyncMock(side_effect=lambda _pool, tid: {"status": "disabled" if tid == "off" else "active"}),
+    )
+    with pytest.raises(HolonError) as mandant_tenant_disabled:
+        _run(deps.current_principal(request))
+    assert mandant_tenant_disabled.value.error_name == "TenantDisabled"
+
+    pool.fetchrow = AsyncMock(side_effect=[
+        {"status": "active", "tenant_id": "acme"},
+        {"status": "active", "tenant_id": "acme"},
+    ])
+    monkeypatch.setattr(deps, "get_tenant", AsyncMock(return_value={"status": "active"}))
+    assert _run(deps.current_principal(request)).on_behalf_of == "hl:acme:global:user:boss"
 
     assert callable(governance._validate_relation)
     assert not hasattr(deps, "_validate_relation")
@@ -1021,6 +1088,12 @@ def test_federated_login_creates_links_and_rejects(monkeypatch) -> None:
     assert missing_tenant.value.error_name == "TenantDisabled"
     with pytest.raises(HolonError):
         _run(_login(protocol="saml", tenant_id="off"))
+
+    deps.pool = MagicMock()
+    deps.pool.fetchrow = AsyncMock(return_value={**row, "type": "service_account"})
+    with pytest.raises(HolonError) as non_user:
+        _run(_login())
+    assert non_user.value.error_name == "FederatedNonUser"
 
     async def fetch_created(sql, *_args):
         if "oidc_sub" in sql:

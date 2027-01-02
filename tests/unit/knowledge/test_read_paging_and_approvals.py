@@ -135,6 +135,7 @@ def test_path_ids_keep_their_leading_zeros(kn, monkeypatch) -> None:
     _stub_handle(kn, monkeypatch, resolved)
     monkeypatch.setattr(kn.object_reads.ontology, "list_relation_types", AsyncMock(return_value=[]))
     monkeypatch.setattr(kn.object_reads, "list_instance_timeline", AsyncMock(return_value=[]))
+    monkeypatch.setattr(kn.policy, "hidden_levels", AsyncMock(return_value=set()))
 
     graph = asyncio.run(kn.object_reads.get_object_graph("Material", "000000000000012345", principal=_principal()))
     asyncio.run(kn.object_reads.get_object_timeline("Material", "1_000", principal=_principal()))
@@ -199,6 +200,7 @@ def test_relation_neighbors_page_at_the_store(kn, monkeypatch) -> None:
     }
     monkeypatch.setattr(kn.reads.ontology, "get_object_type", AsyncMock(return_value={"property_mapping": {"customer": "cust_id"}}))
     monkeypatch.setattr(kn.core, "_type_handle", AsyncMock(return_value={"urn": "u", "fetch_fn": lambda **k: None, "id_kwarg": "id"}))
+    monkeypatch.setattr(kn.reads, "_is_property_masked", AsyncMock(return_value=False))
     many = AsyncMock(return_value=[])
     monkeypatch.setattr(kn.reads, "_resolve_many", many)
     asyncio.run(kn.reads._resolve_relation_neighbors(
@@ -308,6 +310,8 @@ def test_the_approval_list_is_paged_and_checked_once_per_type(kn, monkeypatch) -
     monkeypatch.setattr(router.actions, "_get_action_definition", definition)
     monkeypatch.setattr(router.core, "_object_type_urn_for", urn_for)
     monkeypatch.setattr(router.core, "_is_authorized_read", readable)
+    monkeypatch.setattr(router, "_check_instance_markings", AsyncMock(return_value=True))
+    monkeypatch.setattr(kn.policy, "hidden_levels", AsyncMock(return_value=set()))
 
     listed = asyncio.run(router.list_pending_approvals(status=None, limit=3, before_id=None, principal=_principal()))
     assert [r["id"] for r in listed] == [10, 8, 6]

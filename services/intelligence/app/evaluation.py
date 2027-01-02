@@ -38,7 +38,7 @@ async def run_gold_set(
 ) -> dict:
     questions = await pool.fetch(
         "SELECT question_text, category, expected_urn_substring FROM gold_set_question "
-        "WHERE tenant_id = $1 ORDER BY id",
+        "WHERE tenant_id = $1 OR tenant_id IS NULL ORDER BY id",
         tenant_id,
     )
     results: list[dict] = []

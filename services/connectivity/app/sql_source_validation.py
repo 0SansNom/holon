@@ -170,8 +170,28 @@ def _lex_sql(sql: str, *, dialect: str = "postgres") -> str:
                 i = end + len(tag)
                 continue
 
-        # Double-quoted identifier: unwrap so quoted function/table names stay visible
+        # Double-quoted: string literal in MySQL, identifier elsewhere
         if ch == '"':
+            if is_mysql:
+                i += 1
+                closed = False
+                while i < n:
+                    c = sql[i]
+                    if c == "\\":
+                        i += 2
+                        continue
+                    if c == '"':
+                        if i + 1 < n and sql[i + 1] == '"':
+                            i += 2
+                            continue
+                        closed = True
+                        i += 1
+                        break
+                    i += 1
+                if not closed:
+                    raise SourceConfigError("query contains an unclosed string literal")
+                out.append(" ")
+                continue
             i += 1
             ident: list[str] = []
             closed = False
@@ -189,7 +209,7 @@ def _lex_sql(sql: str, *, dialect: str = "postgres") -> str:
                 i += 1
             if not closed:
                 raise SourceConfigError("query contains an unclosed quoted identifier")
-            out.append("".join(ident))
+            out.append("".join(ident).replace(";", "_"))
             continue
 
         # SQL Server [bracketed] identifier
@@ -211,7 +231,7 @@ def _lex_sql(sql: str, *, dialect: str = "postgres") -> str:
                 i += 1
             if not closed:
                 raise SourceConfigError("query contains an unclosed bracketed identifier")
-            out.append("".join(ident))
+            out.append("".join(ident).replace(";", "_"))
             continue
 
         # MySQL `backticked` identifier
@@ -233,7 +253,7 @@ def _lex_sql(sql: str, *, dialect: str = "postgres") -> str:
                 i += 1
             if not closed:
                 raise SourceConfigError("query contains an unclosed backticked identifier")
-            out.append("".join(ident))
+            out.append("".join(ident).replace(";", "_"))
             continue
 
         out.append(ch)

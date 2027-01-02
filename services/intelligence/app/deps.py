@@ -151,6 +151,7 @@ def eval_probes_enabled(principal: Principal) -> bool:
 
 def security_probe_agent_token(caller: Principal) -> str:
     """Agent JWT acting for the caller; Intelligence never mints user tokens."""
+    mandant_country = caller.on_behalf_of_country if caller.on_behalf_of else caller.country
     agent = Principal(
         urn=AGENT_URN,
         type="agent",
@@ -158,6 +159,7 @@ def security_probe_agent_token(caller: Principal) -> str:
         display_name="Ingest Bot",
         on_behalf_of=caller.urn,
         country=caller.country,
+        on_behalf_of_country=mandant_country,
     )
     return issue_token(agent, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS)
 
