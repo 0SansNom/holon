@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -15,7 +16,7 @@ sys.path.insert(0, str(REPO / "services" / "connectivity"))
 
 from app.source_registry_base import SourceConfigError  # noqa: E402
 from app.sql_source_validation import _require_select_only  # noqa: E402
-from app import sql_drivers  # noqa: E402
+from app import sql_drivers, sql_source_registry  # noqa: E402
 
 
 def test_select_and_with_are_allowed() -> None:
@@ -79,6 +80,7 @@ def test_default_ports_per_dialect() -> None:
     assert sql_drivers.default_port_for("mysql") == 3306
     assert sql_drivers.default_port_for("mssql") == 1433
     assert sql_drivers.default_port_for("snowflake") == 443
+    assert sql_drivers.default_port_for("redshift") == 5439
     assert sql_drivers.default_port_for("alloydb") == 5432
     assert sql_drivers.default_port_for("cockroachdb") == 26257
     assert sql_drivers.default_port_for("enterprisedb") == 5444
@@ -96,6 +98,8 @@ def test_default_tls_per_dialect() -> None:
     assert sql_drivers.default_tls_for("azure_synapse") is True
     assert sql_drivers.default_tls_for("azure_synapse_serverless") is True
     assert sql_drivers.default_tls_for("postgres") is False
+    assert sql_drivers.default_tls_for("redshift") is True
+    assert sql_drivers.resolve_use_tls("redshift", None) is True
     assert sql_drivers.default_tls_for("singlestore") is False
     assert sql_drivers.default_tls_for("mariadb") is False
     assert sql_drivers.resolve_use_tls("alloydb", None) is True
@@ -158,3 +162,27 @@ def test_cursor_placeholders() -> None:
     assert sql_drivers.cursor_placeholder("mysql") == "%s"
     assert sql_drivers.cursor_placeholder("mssql") == "?"
     assert sql_drivers.cursor_placeholder("snowflake") == "%s"
+    assert sql_drivers.cursor_placeholder("redshift") == "%s"
+
+
+def test_register_source_rejects_unsupported_dialect_for_table_source() -> None:
+    pool = MagicMock()
+    pool.execute = AsyncMock()
+    with patch.object(
+        sql_source_registry,
+        "get_connection",
+        AsyncMock(return_value={"name": "legacy", "dialect": "oracle"}),
+    ):
+        with pytest.raises(SourceConfigError, match="unsupported dialect"):
+            asyncio.run(
+                sql_source_registry.register_source(
+                    pool,
+                    tenant_id="acme",
+                    name="orders",
+                    workspace_id="main",
+                    connection_name="legacy",
+                    created_by_urn="hl:acme:global:user:admin",
+                    table_name="orders",
+                )
+            )
+    pool.execute.assert_not_awaited()

@@ -63,6 +63,13 @@ CURSOR_DEFINITION: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+# table → (connection table, columns that say which upstream the connection reads).
+# Repointing the connection invalidates every cursor read through it.
+CURSOR_UPSTREAM: dict[str, tuple[str, tuple[str, ...]]] = {
+    "sql_source": ("sql_connection", ("dialect", "host", "port", "database")),
+}
+
+
 def cursor_reset_assignments(table: str) -> str:
     """`ON CONFLICT DO UPDATE` assignments that clear the resume state when the definition changes."""
     defining, state = CURSOR_DEFINITION[table]
@@ -80,14 +87,25 @@ async def cursor_generation(pool: asyncpg.Pool, *, table: str, tenant_id: str, n
     source of the same name, or under another definition, is never adopted.
     """
     defining, _state = CURSOR_DEFINITION[table]
-    row = await pool.fetchrow(
-        f"SELECT created_at, {', '.join(defining)} FROM {table} WHERE tenant_id = $1 AND name = $2",
-        tenant_id,
-        name,
-    )
+    upstream = CURSOR_UPSTREAM.get(table)
+    columns = ", ".join(f"s.{column}" for column in defining)
+    if upstream is None:
+        sql = f"SELECT s.created_at, {columns} FROM {table} s WHERE s.tenant_id = $1 AND s.name = $2"
+    else:
+        connection_table, upstream_columns = upstream
+        extra = ", ".join(f"c.{column} AS upstream_{column}" for column in upstream_columns)
+        sql = (
+            f"SELECT s.created_at, {columns}, {extra} FROM {table} s "
+            f"LEFT JOIN {connection_table} c ON c.tenant_id = s.tenant_id AND c.name = s.connection_name "
+            "WHERE s.tenant_id = $1 AND s.name = $2"
+        )
+    row = await pool.fetchrow(sql, tenant_id, name)
     if row is None:
         return None
-    material = json.dumps([row["created_at"], *(row[column] for column in defining)], default=str)
+    parts = [row["created_at"], *(row[column] for column in defining)]
+    if upstream is not None:
+        parts.extend(row.get(f"upstream_{column}") for column in upstream[1])
+    material = json.dumps(parts, default=str)
     return hashlib.sha256(material.encode()).hexdigest()[:32]
 _ALLOWED_CURSOR_COLUMNS = frozenset(
     {"last_cursor_value", "last_synced_key", "last_synced_path", "cursor_boundary_keys"}
