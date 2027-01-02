@@ -18,13 +18,12 @@ router = APIRouter()
 
 async def _authorize_plugin(principal: Principal, workspace_id: str, permission: str) -> None:
     """Reading a registration needs workspace `read`; enabling or disabling a
-    plugin for the tenant — code that then runs across workspaces — requires
-    default/bootstrap workspace `approve` (never an arbitrary caller workspace)."""
-    target_workspace = core.WORKSPACE_ID if permission == "approve" else workspace_id
+    plugin for the tenant — code that then runs on its data — is a
+    governance action, workspace `approve`."""
     decision = await core.authz.authorize(
         principal,
         resource_type="workspace",
-        resource_urn=ontology.workspace_urn(principal.tenant_id, target_workspace),
+        resource_urn=ontology.workspace_urn(principal.tenant_id, workspace_id),
         permission=permission,
     )
     if not decision.allowed:

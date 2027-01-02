@@ -137,7 +137,7 @@ async def set_application_project(
             parsed_project = parse_urn(body.project_urn)
         except InvalidURNError as exc:
             raise HolonError.invalid_argument("InvalidProjectUrn", str(exc)) from exc
-        require_urn_tenant_match(principal, parsed_project.tenant_id)
+        require_urn_tenant_match(principal, parsed_project.tenant)
         if parsed_project.type != "project":
             raise HolonError.invalid_argument(
                 "InvalidProjectUrn", f"expected a project URN, got type {parsed_project.type!r}"

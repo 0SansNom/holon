@@ -138,6 +138,27 @@ def test_ui_component_registry_requires_https_iframe_url() -> None:
     assert captured["err"] and "https://" in captured["err"]
 
 
+def test_ui_component_iframes_may_use_http_only_outside_production(monkeypatch) -> None:
+    errors = []
+
+    async def fake_register(pool, *, entry_point, expected_plugin_type, conflict_check):
+        manifest = SimpleNamespace(name="map", component_name="map_widget", iframe_url="http://reviews-api:8000/map.html")
+        errors.append(await conflict_check(pool, manifest))
+        return {}
+
+    async def no_existing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(ui_component_registry, "find_active_by_manifest_field", no_existing)
+    with patch.object(ui_component_registry, "_shared_register", fake_register):
+        monkeypatch.delenv("HOLON_ENV", raising=False)
+        asyncio.run(ui_component_registry.register_ui_component_plugin(object(), entry_point="x:Y"))
+        monkeypatch.setenv("HOLON_ENV", "production")
+        asyncio.run(ui_component_registry.register_ui_component_plugin(object(), entry_point="x:Y"))
+    assert errors[0] is None
+    assert errors[1] and "https://" in errors[1]
+
+
 def test_csrf_and_security_headers_middleware(monkeypatch) -> None:
     monkeypatch.setenv("HOLON_CORS_ORIGINS", "https://trusted.holon.example")
 

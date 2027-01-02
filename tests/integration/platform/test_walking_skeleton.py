@@ -6,6 +6,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import jwt
 import pytest
@@ -28,6 +29,7 @@ def _mint_token(tenant_id: str, urn: str, country: str | None = None) -> str:
         "country": country,
         "iat": now,
         "exp": now + 3600,
+        "jti": uuid.uuid4().hex,
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 

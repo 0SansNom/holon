@@ -122,6 +122,13 @@ def _blocked_hosts() -> set[str]:
             if parsed.hostname:
                 hosts.add(_hostname(parsed.hostname))
     hosts.add("vault")
+    from .security_posture import is_production
+
+    if not is_production():
+        # Local stacks seed source systems in the platform's own Postgres;
+        # an explicit allow lifts the platform-host block there, never in
+        # production.
+        hosts -= _allowed_hosts() - set(_BLOCKED_HOSTS)
     return hosts
 
 

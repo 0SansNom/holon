@@ -30,7 +30,7 @@ def _check_urn_tenant(principal: Principal, urn: str) -> None:
         parsed = parse_urn(urn)
     except InvalidURNError as exc:
         raise HolonError.invalid_argument("InvalidUrn", str(exc)) from exc
-    require_urn_tenant_match(principal, parsed.tenant_id)
+    require_urn_tenant_match(principal, parsed.tenant)
 
 
 @router.put("/api/resources/{urn}/tags")

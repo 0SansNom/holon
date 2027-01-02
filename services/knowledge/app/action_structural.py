@@ -264,10 +264,9 @@ async def apply_structural_edits(
             if del_obj_type is None:
                 raise ValueError(f"delete_object targets unknown ObjectType {del_type!r}")
             await core._authorize_object_type(actor, del_obj_type["urn"], "write")
-            del_inst_urn = f"hl:{tenant_id}:{ontology.workspace_of(del_obj_type['urn'])}:instance:{del_type}/{del_id}"
             raw_markings = await conn.fetchval(
-                "SELECT markings FROM instance_marking WHERE tenant_id = $1 AND instance_urn = $2",
-                tenant_id, del_inst_urn,
+                "SELECT markings FROM instance_marking WHERE object_type_urn = $1 AND tenant_id = $2 AND instance_id = $3",
+                del_obj_type["urn"], tenant_id, del_id,
             )
             if raw_markings:
                 inst_markings = json.loads(raw_markings) if isinstance(raw_markings, str) else list(raw_markings)

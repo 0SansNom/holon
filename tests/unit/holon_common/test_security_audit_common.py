@@ -174,6 +174,17 @@ def test_blocked_hosts_parses_multiple_kafka_brokers_and_vault(monkeypatch) -> N
     assert "pg-primary.svc" in blocked
 
 
+def test_an_allowed_platform_host_is_reachable_only_outside_production(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_DB_URL", "postgresql://u:p@postgres:5432/holon")
+    monkeypatch.setenv("HOLON_CONNECTOR_ALLOWED_HOSTS", "postgres,spicedb")
+    monkeypatch.delenv("HOLON_ENV", raising=False)
+    blocked = _blocked_hosts()
+    assert "postgres" not in blocked
+    assert "spicedb" in blocked
+    monkeypatch.setenv("HOLON_ENV", "production")
+    assert "postgres" in _blocked_hosts()
+
+
 def test_principal_dependency_blocks_disabled_mandant_and_tenant() -> None:
     auth.reset_revocation_state()
     dep = auth.make_principal_dependency(_SECRET)

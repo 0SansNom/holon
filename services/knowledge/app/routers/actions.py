@@ -46,10 +46,16 @@ async def _check_instance_markings(approval: dict, principal: Principal) -> bool
     inst_urn = approval.get("instance_urn") or ""
     if not inst_urn:
         return True
+    object_type, instance_id = _object_type_and_instance_id_from_instance_urn(inst_urn)
+    try:
+        object_type_urn = await core._object_type_urn_for(object_type, tenant_id=approval["tenant_id"])
+    except KeyError:
+        return True
     rows = await core.pool.fetchval(
-        "SELECT markings FROM instance_marking WHERE tenant_id = $1 AND instance_urn = $2",
+        "SELECT markings FROM instance_marking WHERE object_type_urn = $1 AND tenant_id = $2 AND instance_id = $3",
+        object_type_urn,
         approval["tenant_id"],
-        inst_urn,
+        str(instance_id),
     )
     if not rows:
         return True
