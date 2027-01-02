@@ -82,6 +82,8 @@ async def create_agent_session(
             allowed_tools=request.allowed_tools,
             system_prompt=request.system_prompt,
             budget=request.budget,
+            country=principal.country,
+            on_behalf_of_country=principal.on_behalf_of_country,
         )
     except ValueError as exc:
         raise HolonError.invalid_argument('AgentRequestInvalid', str(exc)) from exc

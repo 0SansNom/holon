@@ -31,3 +31,10 @@ def test_chain_agent_local_name_override(monkeypatch) -> None:
     monkeypatch.setenv("HOLON_CHAIN_TRIGGER_AGENT_LOCAL_NAME", "custom-bot")
     p = chain_agent_principal("acme")
     assert p.urn == "hl:acme:global:agent:custom-bot"
+
+
+def test_a_chained_agent_keeps_the_countries_of_the_session_it_continues() -> None:
+    p = chain_agent_principal(
+        "acme", on_behalf_of="hl:acme:global:user:jdoe", country="DE", on_behalf_of_country="FR"
+    )
+    assert (p.country, p.on_behalf_of_country) == ("DE", "FR")

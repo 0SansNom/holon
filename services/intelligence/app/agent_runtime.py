@@ -50,6 +50,8 @@ async def create_session(
     max_chain_depth: int = 10,
     allowed_tools: Optional[list[str]] = None,
     system_prompt: Optional[str] = None,
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
 ) -> dict:
     max_chain_depth = min(max(1, max_chain_depth), 10)
     if causation_depth < 0:
@@ -72,12 +74,13 @@ async def create_session(
         INSERT INTO agent_session
             (urn, tenant_id, agent_urn, on_behalf_of, budget, expires_at,
              causation_id, causation_depth, chain_trigger, max_chain_depth,
-             allowed_tools, system_prompt)
-        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11::jsonb, $12)
+             allowed_tools, system_prompt, country, on_behalf_of_country)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14)
         """,
         session_urn, tenant_id, agent_urn, on_behalf_of, json.dumps(full_budget), expires_at,
         causation_id, causation_depth, chain_trigger, max_chain_depth,
         json.dumps(allowed_tools) if allowed_tools is not None else None, system_prompt,
+        country, on_behalf_of_country,
     )
     return await get_session(pool, session_urn)
 
@@ -326,6 +329,8 @@ def _session_completed_event(session: dict, *, status: str, consumed: dict) -> E
             "causation_depth": session.get("causation_depth", 0),
             "chain_trigger": session.get("chain_trigger", False),
             "max_chain_depth": session.get("max_chain_depth", 10),
+            "country": session.get("country"),
+            "on_behalf_of_country": session.get("on_behalf_of_country"),
         },
     )
 
