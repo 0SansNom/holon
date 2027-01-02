@@ -1,6 +1,8 @@
 """Connectivity writebacks routes."""
 from __future__ import annotations
 
+import os
+
 import asyncpg
 from fastapi import APIRouter, Depends
 
@@ -53,8 +55,18 @@ async def close_source_customer_account(
 
 
 
+def _require_legacy_shared_source_db() -> None:
+    if is_production() and os.environ.get("HOLON_ALLOW_LEGACY_SHARED_SOURCE_DB", "").strip().lower() != "true":
+        raise HolonError.forbidden(
+            "LegacySharedSourceDbDisabled",
+            "Legacy shared HOLON_SOURCE_DB_URL endpoints are disabled in production "
+            "(set HOLON_ALLOW_LEGACY_SHARED_SOURCE_DB=true to override)",
+        )
+
+
 @router.get("/source/customers/{customer_id}")
 async def get_source_customer(customer_id: int, principal: Principal = Depends(current_principal)) -> dict:
+    _require_legacy_shared_source_db()
     await _authorize_workspace(principal, "read")
     conn = await asyncpg.connect(_source_db_url())
     try:
@@ -73,6 +85,7 @@ async def register_write_target(
     request: RegisterWriteTargetRequest, principal: Principal = Depends(current_principal)
 ) -> dict:
     """Register a writeback target schema for declarative actions."""
+    _require_legacy_shared_source_db()
     await _authorize_workspace(principal, "write")
     try:
         return await write_target_registry.register_write_target(

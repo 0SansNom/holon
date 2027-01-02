@@ -150,7 +150,8 @@ async def list_pipeline_runs(name: str, principal: Principal = Depends(current_p
 
 @router.post("/pipelines/{name}/run")
 async def run_pipeline(name: str, principal: Principal = Depends(current_principal)) -> dict:
-    await _get_authorized(principal, name, "write")
+    definition = await _get_authorized(principal, name, "write")
+    await _authorize_inputs(principal, name, definition.get("steps") or [])
     actor = EventActor(type=principal.type, urn=principal.urn, on_behalf_of=principal.on_behalf_of)
     return await _run_pipeline(name, actor=actor, tenant_id=principal.tenant_id)
 

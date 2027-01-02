@@ -6,6 +6,7 @@ Manages pipeline definitions and step dependency validation for dataset transfor
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -14,6 +15,7 @@ import asyncpg
 from .source_registry_base import assert_dataset_available
 
 REQUIRED_STEP_FIELDS = ("step_name", "input_dataset", "function_name", "output_dataset")
+_FUNCTION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _validate_steps(steps: list[dict]) -> None:
@@ -32,6 +34,13 @@ def _validate_steps(steps: list[dict]) -> None:
         if step["step_name"] in step_names:
             raise ValueError(f"duplicate step_name: {step['step_name']!r}")
         step_names.add(step["step_name"])
+
+        function_name = step["function_name"]
+        if not isinstance(function_name, str) or not _FUNCTION_NAME_RE.match(function_name):
+            raise ValueError(
+                f"step {step['step_name']!r}: invalid function_name {function_name!r} "
+                "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$)"
+            )
 
         if step["input_dataset"] == step["output_dataset"]:
             raise ValueError(f"step {step['step_name']!r} cannot read and write the same dataset")

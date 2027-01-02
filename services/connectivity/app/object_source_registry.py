@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 _FORMATS = frozenset({"csv", "ndjson", "parquet"})
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_AZURE_ACCOUNT_RE = re.compile(r"^[a-z0-9]{3,24}$")
+_GCS_TOKEN_URI = "https://oauth2.googleapis.com/token"
 # Object keys / prefixes: any printable segments (Hive partitions like
 # `year=2024/`, spaces, `+` are all common in real buckets), no empty or
 # `..` segments, no control characters; trailing slash OK for prefixes.
@@ -106,6 +108,10 @@ def _validate_gcs_service_account_json(raw: Optional[str]) -> None:
         raise SourceConfigError(
             "GCS service account JSON must include type, client_email, and private_key"
         )
+    if info.get("token_uri") != _GCS_TOKEN_URI:
+        raise SourceConfigError(
+            f"GCS service account JSON token_uri must be {_GCS_TOKEN_URI}"
+        )
 
 
 async def register_connection(
@@ -136,13 +142,30 @@ async def register_connection(
     """
     if kind not in _CONNECTION_KINDS:
         raise SourceConfigError(f"kind must be one of {sorted(_CONNECTION_KINDS)}")
+    if kind == "azure":
+        if not _AZURE_ACCOUNT_RE.match(access_key_id or ""):
+            raise SourceConfigError(
+                "Azure storage account name (access_key_id) must match ^[a-z0-9]{3,24}$"
+            )
+        default_azure = _default_azure_endpoint(access_key_id)
+        if endpoint and endpoint.rstrip("/") != default_azure:
+            raise SourceConfigError(
+                f"custom Azure endpoint overrides are not allowed; omit endpoint or use {default_azure}"
+            )
+        endpoint = default_azure
     if not endpoint:
-        if kind == "azure":
-            endpoint = _default_azure_endpoint(access_key_id)
-        elif kind == "gcs":
+        if kind == "gcs":
             endpoint = _default_gcs_endpoint()
         else:
             raise SourceConfigError("endpoint is required for kind='s3'")
+    if kind == "s3":
+        parsed_ep = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
+        if parsed_ep.scheme and parsed_ep.scheme.lower() not in {"http", "https"}:
+            raise SourceConfigError(f"S3 endpoint scheme must be http or https, got {parsed_ep.scheme!r}")
+        if "@" in (parsed_ep.netloc or "") or parsed_ep.username or parsed_ep.password:
+            raise SourceConfigError("S3 endpoint must not contain userinfo")
+        if parsed_ep.path not in ("", "/") or parsed_ep.query or parsed_ep.fragment:
+            raise SourceConfigError("S3 endpoint must not contain a path, query, or fragment")
     if kind == "gcs":
         if not access_key_id.strip():
             raise SourceConfigError("access_key_id (GCP Project Id) is required for kind='gcs'")

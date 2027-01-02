@@ -23,8 +23,10 @@ router = APIRouter()
 async def register_kafka_stream(body: RegisterKafkaStreamRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Register a new Kafka stream source."""
     await _authorize_workspace(principal, "write")
-    if body.batch_interval_seconds <= 0:
-        raise HolonError.invalid_argument("InvalidBatchInterval", "batch_interval_seconds must be positive")
+    if body.batch_interval_seconds < 1.0:
+        raise HolonError.invalid_argument(
+            "InvalidBatchInterval", "batch_interval_seconds must be at least 1.0 seconds"
+        )
     try:
         source = await kafka_stream_registry.register_source(
             deps.pool,

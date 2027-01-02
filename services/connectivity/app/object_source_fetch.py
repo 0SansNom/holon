@@ -29,6 +29,26 @@ from holon_common.connector_safety import (
 
 logger = logging.getLogger("connectivity.object_source")
 
+_GCS_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+
+def _gcs_session():
+    import requests
+
+    session = requests.Session()
+    session.trust_env = False
+    session.max_redirects = 0
+    original_request = session.request
+
+    def _bounded_request(method, url, **kwargs):
+        kwargs["allow_redirects"] = False
+        kwargs.setdefault("timeout", 15.0)
+        return original_request(method, url, **kwargs)
+
+    session.request = _bounded_request  # type: ignore[method-assign]
+    return session
+
+
 def _build_gcs_filesystem(*, project_id: str, service_account_json: str, location: str) -> pafs.FileSystem:
     """Native GCS via PyArrow, authenticated with a service-account JSON key.
 
@@ -43,11 +63,13 @@ def _build_gcs_filesystem(*, project_id: str, service_account_json: str, locatio
         info = json.loads(service_account_json)
     except ValueError as exc:
         raise ValueError(f"invalid GCS service account JSON: {exc}") from exc
+    if not isinstance(info, dict) or info.get("token_uri") != _GCS_TOKEN_URI:
+        raise ValueError(f"GCS service account JSON token_uri must be {_GCS_TOKEN_URI}")
     creds = service_account.Credentials.from_service_account_info(
         info,
         scopes=["https://www.googleapis.com/auth/devstorage.read_only"],
     )
-    creds.refresh(Request())
+    creds.refresh(Request(session=_gcs_session()))
     if not creds.token or creds.expiry is None:
         raise ValueError("failed to mint a GCS access token from the service account JSON")
     return pafs.GcsFileSystem(
@@ -73,7 +95,13 @@ def _build_filesystem(
             location=region,
         )
     parsed = urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
-    scheme = parsed.scheme or "https"
+    scheme = (parsed.scheme or "https").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported S3 endpoint scheme: {scheme!r}")
+    if "@" in (parsed.netloc or "") or parsed.username or parsed.password:
+        raise ValueError("S3 endpoint must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError("S3 endpoint must not contain query or fragment")
     endpoint_override = parsed.netloc or parsed.path
     return pafs.S3FileSystem(
         access_key=access_key_id,
@@ -223,6 +251,12 @@ async def fetch_for_dataset(
 
     try:
         endpoint = pin_object_endpoint(connection["endpoint"], kind=connection["kind"])
+        if connection["kind"] == "s3" and not connection["path_style"]:
+            from holon_common.connector_safety import pin_connector_host
+
+            parsed_ep = urlsplit(connection["endpoint"] if "://" in connection["endpoint"] else f"//{connection['endpoint']}")
+            if parsed_ep.hostname:
+                pin_connector_host(f"{row['bucket']}.{parsed_ep.hostname}")
     except ConnectorSafetyError as exc:
         raise SourceFetchError(str(exc)) from exc
     secret_access_key = connector_secret(

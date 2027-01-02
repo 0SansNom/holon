@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import AsyncIterator, Callable, Iterator
@@ -13,6 +14,7 @@ import pyarrow.parquet as papq
 
 _FILE_BATCH_ROWS = 50_000
 _BLOCK_BYTES = 1 << 20
+_MAX_FILE_ROWS = int(os.environ.get("HOLON_MAX_FILE_ROWS", "1000000"))
 
 
 def _chunks(rows: list[dict], size: int) -> Iterator[list[dict]]:
@@ -20,12 +22,18 @@ def _chunks(rows: list[dict], size: int) -> Iterator[list[dict]]:
         yield rows[start:start + size]
 
 
-def iter_file_batches(readable, format: str, *, batch_rows: int = _FILE_BATCH_ROWS) -> Iterator[list[dict]]:
+def iter_file_batches(
+    readable, format: str, *, batch_rows: int = _FILE_BATCH_ROWS, max_rows: int = _MAX_FILE_ROWS
+) -> Iterator[list[dict]]:
     """Yield row batches from a binary file object. `readable` stays open for the caller."""
+    seen = 0
     if format == "parquet":
         for batch in papq.ParquetFile(readable).iter_batches(batch_size=batch_rows):
             rows = batch.to_pylist()
             if rows:
+                seen += len(rows)
+                if seen > max_rows:
+                    raise ValueError(f"file exceeded maximum row limit ({max_rows})")
                 yield rows
         return
     if format == "csv":
@@ -35,7 +43,11 @@ def iter_file_batches(readable, format: str, *, batch_rows: int = _FILE_BATCH_RO
     else:
         raise ValueError(f"unsupported file format {format!r}")
     for batch in reader:
-        yield from _chunks(batch.to_pylist(), batch_rows)
+        for chunk in _chunks(batch.to_pylist(), batch_rows):
+            seen += len(chunk)
+            if seen > max_rows:
+                raise ValueError(f"file exceeded maximum row limit ({max_rows})")
+            yield chunk
 
 
 async def iter_in_thread(factory: Callable[[], Iterator[list[dict]]]) -> AsyncIterator[list[dict]]:

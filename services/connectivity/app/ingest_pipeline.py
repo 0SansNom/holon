@@ -5,8 +5,10 @@ import asyncio
 import functools
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -30,6 +32,7 @@ logger = logging.getLogger("connectivity.scheduler")
 _PIPELINE_RUNNER = "connectivity-pipeline-runner"
 _PIPELINE_CONNECTOR = "pipeline-transform"
 PIPELINE_BATCH_ROWS = int(os.environ.get("HOLON_PIPELINE_BATCH_ROWS", "5000"))
+_FUNCTION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _function_invocation_token(*, tenant_id: str) -> str:
@@ -60,8 +63,11 @@ async def _latest_dataset_version_urn(dataset_name: str, *, tenant_id: str) -> O
 async def _transform_batch(client: httpx.AsyncClient, step: dict, rows: list[dict], *, tenant_id: str) -> list[dict]:
     """Run one batch through the step's function, then check its value-type casts."""
     headers = {"Authorization": f"Bearer {_function_invocation_token(tenant_id=tenant_id)}"}
+    fn_name = step["function_name"]
+    if not isinstance(fn_name, str) or not _FUNCTION_NAME_RE.match(fn_name):
+        raise ValueError(f"invalid function_name {fn_name!r}")
     response = await client.post(
-        f"{KNOWLEDGE_URL}/api/holon/functions/{step['function_name']}/invoke",
+        f"{KNOWLEDGE_URL}/api/holon/functions/{quote(fn_name, safe='')}/invoke",
         json={"rows": rows},
         headers=headers,
     )

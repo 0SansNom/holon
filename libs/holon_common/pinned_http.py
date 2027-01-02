@@ -66,3 +66,10 @@ def pinned_transport() -> httpx.AsyncHTTPTransport:
         raise ConnectorSafetyError("HTTP transport cannot pin a resolved address")
     pool._network_backend = _PinningBackend(inner)
     return transport
+
+
+def pinned_async_client(**kwargs) -> httpx.AsyncClient:
+    """Async HTTP client pinned to SSRF-checked IPs with env proxies disabled."""
+    kwargs.setdefault("transport", pinned_transport())
+    kwargs.setdefault("trust_env", False)
+    return httpx.AsyncClient(**kwargs)

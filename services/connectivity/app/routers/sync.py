@@ -1,11 +1,14 @@
 """Connectivity sync routes."""
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, Query
 
 from holon_common import EventActor, HolonError, Principal
+
+_MANUAL_SYNC_FETCH_TIMEOUT = float(os.environ.get("HOLON_MANUAL_SYNC_FETCH_TIMEOUT_SECONDS", "300"))
 
 from .. import (
     deps,
@@ -78,8 +81,37 @@ async def run_sync(
         await _authorize_workspace(principal, "write", workspace_id=target_workspace)
     actor = EventActor(type=principal.type, urn=principal.urn, on_behalf_of=principal.on_behalf_of)
     return await _run_sync_for_dataset(
-        request.dataset, actor=actor, tenant_id=principal.tenant_id, workspace_id=target_workspace
+        request.dataset,
+        actor=actor,
+        tenant_id=principal.tenant_id,
+        workspace_id=target_workspace,
+        fetch_timeout=_MANUAL_SYNC_FETCH_TIMEOUT,
     )
+
+
+async def _filter_sync_rows_by_workspace(principal: Principal, rows: list[dict]) -> list[dict]:
+    """Keep sync rows whose dataset workspace the principal may `read`."""
+    allowed_cache: dict[str, bool] = {}
+    visible: list[dict] = []
+    for row in rows:
+        urn = row.get("dataset_urn")
+        if not urn or ":" not in urn:
+            visible.append(row)
+            continue
+        parts = urn.split(":")
+        ws = parts[2] if len(parts) >= 4 else ""
+        if not ws:
+            visible.append(row)
+            continue
+        if ws not in allowed_cache:
+            try:
+                await _authorize_workspace(principal, "read", workspace_id=ws)
+                allowed_cache[ws] = True
+            except HolonError:
+                allowed_cache[ws] = False
+        if allowed_cache[ws]:
+            visible.append(row)
+    return visible
 
 
 @router.get("/syncs")
@@ -96,7 +128,7 @@ async def list_syncs(
         before_id,
         limit,
     )
-    return [dict(row) for row in rows]
+    return await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows])
 
 
 @router.get("/sync-failures")
@@ -109,4 +141,4 @@ async def list_sync_failures(
     rows = await deps.pool.fetch(
         "SELECT * FROM sync_failure WHERE tenant_id = $1 ORDER BY id DESC LIMIT $2", principal.tenant_id, limit
     )
-    return [dict(row) for row in rows]
+    return await _filter_sync_rows_by_workspace(principal, [dict(row) for row in rows])

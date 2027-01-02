@@ -19,6 +19,10 @@ from app import sql_drivers  # noqa: E402
 def test_postgres_use_tls_sets_asyncpg_ssl() -> None:
     async def _run() -> None:
         conn = AsyncMock()
+        tx = MagicMock()
+        tx.__aenter__ = AsyncMock(return_value=tx)
+        tx.__aexit__ = AsyncMock(return_value=False)
+        conn.transaction = MagicMock(return_value=tx)
         conn.fetch = AsyncMock(return_value=[])
         conn.close = AsyncMock()
         with patch.object(sql_drivers.asyncpg, "connect", AsyncMock(return_value=conn)) as connect:
@@ -78,6 +82,10 @@ def test_mysql_use_tls_sets_ssl_context() -> None:
 def test_postgres_dials_the_pinned_address_and_verifies_the_configured_name() -> None:
     async def _run() -> None:
         conn = AsyncMock()
+        tx = MagicMock()
+        tx.__aenter__ = AsyncMock(return_value=tx)
+        tx.__aexit__ = AsyncMock(return_value=False)
+        conn.transaction = MagicMock(return_value=tx)
         conn.fetch = AsyncMock(return_value=[])
         with patch.object(sql_drivers.asyncpg, "connect", AsyncMock(return_value=conn)) as connect:
             await sql_drivers.fetch_dicts(
