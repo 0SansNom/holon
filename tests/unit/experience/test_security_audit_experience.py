@@ -217,3 +217,17 @@ def test_agent_app_session_token_propagates_mandant_country() -> None:
     assert principal.on_behalf_of == "hl:acme:global:user:alice"
     assert principal.country == "FR"
     assert principal.on_behalf_of_country == "DE"
+
+
+def test_resource_urns_are_checked_against_the_callers_tenant() -> None:
+    from app.routers import resources
+    from holon_common import Principal
+
+    principal = Principal(urn="hl:acme:global:user:jdoe", type="user", tenant_id="acme", display_name="J")
+    resources._check_urn_tenant(principal, "hl:acme:main:object-type:Customer")
+    with pytest.raises(HolonError) as other:
+        resources._check_urn_tenant(principal, "hl:globex:main:object-type:Customer")
+    assert other.value.status_code == 403
+    with pytest.raises(HolonError) as bad:
+        resources._check_urn_tenant(principal, "not-a-urn")
+    assert bad.value.status_code == 400

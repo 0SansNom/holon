@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from holon_common import HolonError, InvalidURNError, Principal, parse_urn, require_urn_tenant_match
+from holon_common import HolonError, InvalidURNError, Principal, parse_urn, require_tenant_match
 
 from .. import deps, project_pins, resource_tags
 from ..deps import (
@@ -30,7 +30,7 @@ def _check_urn_tenant(principal: Principal, urn: str) -> None:
         parsed = parse_urn(urn)
     except InvalidURNError as exc:
         raise HolonError.invalid_argument("InvalidUrn", str(exc)) from exc
-    require_urn_tenant_match(principal, parsed.tenant)
+    require_tenant_match(principal, parsed.tenant)
 
 
 @router.put("/api/resources/{urn}/tags")

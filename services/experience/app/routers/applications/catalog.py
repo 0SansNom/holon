@@ -7,7 +7,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from holon_common import HolonError, InvalidURNError, Principal, build_urn, parse_urn, require_urn_tenant_match
+from holon_common import HolonError, InvalidURNError, Principal, build_urn, parse_urn, require_tenant_match
 from holon_common.audit import emit_audit
 
 from ... import application_builder, deps
@@ -137,7 +137,7 @@ async def set_application_project(
             parsed_project = parse_urn(body.project_urn)
         except InvalidURNError as exc:
             raise HolonError.invalid_argument("InvalidProjectUrn", str(exc)) from exc
-        require_urn_tenant_match(principal, parsed_project.tenant)
+        require_tenant_match(principal, parsed_project.tenant)
         if parsed_project.type != "project":
             raise HolonError.invalid_argument(
                 "InvalidProjectUrn", f"expected a project URN, got type {parsed_project.type!r}"
