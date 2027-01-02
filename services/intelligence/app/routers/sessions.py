@@ -62,6 +62,11 @@ async def create_agent_session(
             "PermissionDenied",
             "system_prompt is restricted to agent/service_account principals",
         )
+    if request.chain_trigger and principal.type not in {"agent", "service_account"}:
+        raise HolonError.forbidden(
+            "PermissionDenied",
+            "chain_trigger is restricted to agent/service_account principals",
+        )
     request.max_chain_depth = min(max(1, request.max_chain_depth), 10)
     await enforce_spend(principal)
     try:
@@ -148,11 +153,15 @@ async def run_agent_turn(
             authorization=authorization,
             llm=deps.llm,
             usage=usage,
+            principal=principal,
+            enforce_spend=lambda: enforce_spend(principal),
+            record_tokens=lambda tokens: record_turn_tokens(principal, tokens),
         )
     except ValueError as exc:
         raise HolonError.invalid_argument('AgentRequestInvalid', str(exc)) from exc
     finally:
-        await record_turn_tokens(principal, usage.get("tokens", 0))
+        if not usage.get("recorded_incrementally"):
+            await record_turn_tokens(principal, usage.get("tokens", 0))
 
 
 @router.post("/sessions/{session_urn:path}/replay")

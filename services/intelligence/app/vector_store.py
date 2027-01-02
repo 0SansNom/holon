@@ -166,15 +166,17 @@ async def semantic_search(
     *,
     query_text: str,
     tenant_id: str,
+    workspace_id: str | None = None,
     limit: int = 5,
 ) -> list[dict]:
     [query_vector] = await embedder.embed([query_text])
+    must = [FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))]
+    if workspace_id:
+        must.append(FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id)))
     results = await client.query_points(
         collection_name=COLLECTION_NAME,
         query=query_vector,
-        query_filter=Filter(
-            must=[FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))]
-        ),
+        query_filter=Filter(must=must),
         limit=limit,
     )
     return [{"score": point.score, **point.payload} for point in results.points]

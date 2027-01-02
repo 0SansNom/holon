@@ -18,11 +18,18 @@ async def get_workflow_execution(
 ) -> dict:
     """Fetch workflow execution record by approval ID."""
     await authorize_workspace(principal, "read")
-    execution = await workflow.get_workflow_execution(deps.pool, approval_id)
+    execution = await workflow.get_workflow_execution(
+        deps.pool, approval_id, tenant_id=principal.tenant_id
+    )
     if execution is None or execution.get("tenant_id") != principal.tenant_id:
         raise HolonError.not_found(
             "WorkflowExecutionNotFound",
             f"no workflow execution found for approval {approval_id}",
             approval_id=approval_id,
         )
+    if execution.get("error"):
+        try:
+            await authorize_workspace(principal, "approve")
+        except HolonError:
+            execution = {**execution, "error": "downstream workflow error (redacted)"}
     return execution

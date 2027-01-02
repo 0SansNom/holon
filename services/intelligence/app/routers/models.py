@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from holon_common import HolonError, Principal
 
@@ -16,6 +16,7 @@ from ..deps import (
     _filter_readable,
     _seed_ml_model_authz,
     current_principal,
+    enforce_spend,
     ml_model_urn,
     model_not_found,
     require_intelligence_enabled,
@@ -26,7 +27,7 @@ router = APIRouter()
 class RegisterModelRequest(BaseModel):
     version: str
     framework: str = "sklearn"
-    artifact_base64: str
+    artifact_base64: str = Field(max_length=15_000_000)
     input_schema: dict
 
 
@@ -135,6 +136,8 @@ class PredictRequest(BaseModel):
 @router.post("/models/{name}/predict")
 async def predict(name: str, body: PredictRequest, principal: Principal = Depends(current_principal)) -> dict:
     """Execute model prediction inference synchronously."""
+    require_intelligence_enabled()
+    await enforce_spend(principal)
     _validate_segments(name)
     if await model_registry.get_model(deps.pool, principal.tenant_id, name) is None:
         raise model_not_found(name)

@@ -42,7 +42,7 @@ from holon_common.service_runtime import (
     wire_authz,
 )
 
-from . import agent_runtime, deps, tool_plugin_registry, vector_store
+from . import agent_runtime, deps, tool_plugin_registry, tool_plugin_sandbox, vector_store
 from .authz_seed import ensure_authz_seeded
 from .deps import (
     AWS_ACCESS_KEY_ID,
@@ -75,6 +75,7 @@ logger = logging.getLogger("intelligence")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     assert_production_posture(service_name=SERVICE_NAME)
+    tool_plugin_sandbox.protect_service_process()
     app.state.intelligence_enabled = intelligence_flag_enabled()
     deps.intelligence_enabled = app.state.intelligence_enabled
 
@@ -125,7 +126,10 @@ async def lifespan(app: FastAPI):
     app.state.llm = build_llm_client()
     deps.llm = app.state.llm
 
-    app.state.qdrant = AsyncQdrantClient(url=QDRANT_URL, check_compatibility=False, timeout=10)
+    qdrant_api_key = (os.environ.get("HOLON_QDRANT_API_KEY") or "").strip() or None
+    app.state.qdrant = AsyncQdrantClient(
+        url=QDRANT_URL, api_key=qdrant_api_key, check_compatibility=False, timeout=10
+    )
     deps.qdrant = app.state.qdrant
     await retry_with_backoff(
         lambda: vector_store.ensure_collection(app.state.qdrant, app.state.embedder.dimension),

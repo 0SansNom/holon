@@ -85,7 +85,8 @@ def agent_session_local_name(session_urn: str) -> str:
 
 
 def intelligence_flag_enabled() -> bool:
-    return os.environ.get("HOLON_INTELLIGENCE_ENABLED", "true").lower() in {"1", "true", "yes"}
+    default = "false" if is_production() else "true"
+    return os.environ.get("HOLON_INTELLIGENCE_ENABLED", default).lower() in {"1", "true", "yes"}
 
 
 def allow_tool_plugin_register() -> bool:
@@ -156,13 +157,18 @@ def security_probe_agent_token(caller: Principal) -> str:
         tenant_id=TENANT_ID,
         display_name="Ingest Bot",
         on_behalf_of=caller.urn,
-        country="FR",
+        country=caller.country,
     )
     return issue_token(agent, JWT_SECRET, ttl_seconds=60, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS)
 
 
 def require_own_session(session: dict | None, principal: Principal) -> dict:
-    if session is None or session["agent_urn"] != principal.urn:
+    if (
+        session is None
+        or session.get("agent_urn") != principal.urn
+        or session.get("on_behalf_of") != principal.on_behalf_of
+        or session.get("tenant_id") != principal.tenant_id
+    ):
         raise HolonError.not_found("AgentSessionNotFound", "no agent_session found for that urn")
     return session
 

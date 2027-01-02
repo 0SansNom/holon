@@ -14,10 +14,11 @@ from .knowledge_urls import holon_url
 
 from holon_common.plugin import (
     PluginConflictError,
-    checksum_of,
+    PluginManifest,
     load_entry_point,
 )
 
+from . import tool_plugin_sandbox
 from .tool_plugin_entry import assert_entry_point_allowed
 
 _PLUGIN_TYPE = "agent_tool"
@@ -53,7 +54,13 @@ async def register_tool_plugin(
     response.raise_for_status()
     knowledge_tool_names = {action["name"].replace(".", "_") for action in response.json()}
 
-    manifest = load_entry_point(entry_point).manifest
+    described = await tool_plugin_sandbox.describe_tool_plugin(entry_point)
+    manifest = PluginManifest.model_validate(described["manifest"])
+    plugin_checksum = described["checksum"]
+    if manifest.entry_point != entry_point:
+        raise PluginConflictError(
+            f"manifest entry_point {manifest.entry_point!r} does not match requested {entry_point!r}"
+        )
     if manifest.plugin_type != _PLUGIN_TYPE:
         raise PluginConflictError(
             f"entry point {entry_point!r} declares plugin_type {manifest.plugin_type!r}, expected {_PLUGIN_TYPE!r}"
@@ -83,7 +90,7 @@ async def register_tool_plugin(
             checksum = EXCLUDED.checksum, status = 'active'
         """,
         tenant_id, manifest.name, manifest.plugin_type, manifest.version, manifest.model_dump_json(),
-        checksum_of(entry_point),
+        plugin_checksum,
     )
     return await get_tool_plugin_registration(pool, tenant_id, manifest.name)
 

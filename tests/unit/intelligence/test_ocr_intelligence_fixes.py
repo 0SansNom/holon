@@ -161,7 +161,12 @@ def test_replay_agent_session_enforces_spend_and_records_tokens() -> None:
 
     with (
         patch.object(sessions, "require_intelligence_enabled"),
-        patch.object(sessions.agent_runtime, "get_session", new_callable=AsyncMock, return_value={"agent_urn": principal.urn}),
+        patch.object(
+            sessions.agent_runtime,
+            "get_session",
+            new_callable=AsyncMock,
+            return_value={"agent_urn": principal.urn, "tenant_id": principal.tenant_id, "on_behalf_of": principal.on_behalf_of},
+        ),
         patch.object(sessions, "_authorize_agent_session", new_callable=AsyncMock),
         patch.object(sessions, "enforce_spend", side_effect=fake_enforce),
         patch.object(sessions.agent_runtime, "replay_session", side_effect=fake_replay),

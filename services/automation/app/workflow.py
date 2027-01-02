@@ -67,8 +67,14 @@ def _workflow_engine_principal(tenant_id: str) -> Principal:
     )
 
 
-async def get_workflow_execution(pool: asyncpg.Pool, approval_id: int) -> Optional[dict]:
-    row = await pool.fetchrow("SELECT * FROM workflow_execution WHERE approval_id = $1 ORDER BY id DESC LIMIT 1", approval_id)
+async def get_workflow_execution(
+    pool: asyncpg.Pool, approval_id: int, *, tenant_id: str
+) -> Optional[dict]:
+    row = await pool.fetchrow(
+        "SELECT * FROM workflow_execution WHERE approval_id = $1 AND tenant_id = $2 ORDER BY id DESC LIMIT 1",
+        approval_id,
+        tenant_id,
+    )
     return dict(row) if row else None
 
 
@@ -77,7 +83,11 @@ async def _fetch_writeback_dataset(
 ) -> Optional[str]:
     """Fetch writeback dataset name for an action type from Knowledge."""
     token = _mint(_workflow_engine_principal(tenant_id), jwt_secret, ttl_seconds=60)
-    response = await client.get(f"{knowledge_url}/api/holon/actions/{action_name}", headers={"Authorization": f"Bearer {token}"})
+    safe_action = quote(action_name, safe="")
+    response = await client.get(
+        f"{knowledge_url}/api/holon/actions/{safe_action}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     response.raise_for_status()
     return response.json().get("writeback_dataset")
 
