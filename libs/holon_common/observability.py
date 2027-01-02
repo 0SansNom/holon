@@ -98,7 +98,11 @@ def instrument_cors(app: FastAPI) -> None:
     """
     from starlette.middleware.cors import CORSMiddleware
 
-    origins = os.environ.get("HOLON_CORS_ORIGINS", "http://localhost:5173,http://localhost:8004").split(",")
+    origins = [
+        origin.strip()
+        for origin in os.environ.get("HOLON_CORS_ORIGINS", "http://localhost:5173,http://localhost:8004").split(",")
+        if origin.strip()
+    ]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,

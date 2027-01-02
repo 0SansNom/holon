@@ -168,17 +168,23 @@ def _iter_sftp_batches(
             # List one directory level when prefix has no trailing slash file match;
             # walk recursively under the prefix directory.
             listed: list[tuple[int, str]] = []
+            max_depth = int(os.environ.get("HOLON_SFTP_MAX_WALK_DEPTH", "16"))
+            max_files = int(os.environ.get("HOLON_SFTP_MAX_FILES", "10000"))
 
-            def _walk(directory: str) -> None:
+            def _walk(directory: str, depth: int = 0) -> None:
+                if depth > max_depth:
+                    raise SourceFetchError(f"SFTP directory traversal exceeded max depth ({max_depth})")
                 try:
                     entries = sftp.listdir_attr(directory)
                 except OSError:
                     return
                 for entry in entries:
+                    if len(listed) >= max_files:
+                        raise SourceFetchError(f"SFTP listing exceeded maximum file limit ({max_files})")
                     child = f"{directory.rstrip('/')}/{entry.filename}"
                     mode = entry.st_mode or 0
                     if stat.S_ISDIR(mode):
-                        _walk(child)
+                        _walk(child, depth + 1)
                     elif stat.S_ISREG(mode) and child.endswith(_format_suffix(format)):
                         listed.append((mtime_ns_from_stamp(entry.st_mtime), child))
 

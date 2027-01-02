@@ -1,8 +1,13 @@
 import { Tag } from "@blueprintjs/core";
+import { safeExternalHttpUrl } from "../../lib/safeUrl";
 import type { ObjectMediaItem } from "./objectMedia";
 
 export function ObjectMediaGallery({ items }: { items: ObjectMediaItem[] }) {
-  if (items.length === 0) {
+  const safeItems = items
+    .map((item) => ({ item, href: safeExternalHttpUrl(item.url) }))
+    .filter((entry): entry is { item: ObjectMediaItem; href: string } => entry.href != null);
+
+  if (safeItems.length === 0) {
     return (
       <p className="hl-text-muted">
         No images or files on this object.
@@ -12,10 +17,10 @@ export function ObjectMediaGallery({ items }: { items: ObjectMediaItem[] }) {
 
   return (
     <div className="hl-oe-media-gallery">
-      {items.map((item) => (
-        <figure key={`${item.property}-${item.url}`} className="hl-oe-media-card">
-          <a href={item.url} target="_blank" rel="noreferrer" className="hl-oe-media-card-link">
-            <img src={item.url} alt={item.property} className="hl-oe-media-card-img" />
+      {safeItems.map(({ item, href }) => (
+        <figure key={`${item.property}-${href}`} className="hl-oe-media-card">
+          <a href={href} target="_blank" rel="noreferrer" className="hl-oe-media-card-link">
+            <img src={href} alt={item.property} referrerPolicy="no-referrer" className="hl-oe-media-card-img" />
           </a>
           <figcaption className="hl-oe-media-card-caption">
             <span className="hl-mono">{item.property}</span>

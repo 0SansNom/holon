@@ -45,10 +45,18 @@ async def find_active_adapter_for_object_type(pool: asyncpg.Pool, tenant_id: str
     return registration["manifest"]["entry_point"]
 
 
+async def find_active_adapter_checksum(pool: asyncpg.Pool, tenant_id: str, object_type: str) -> Optional[str]:
+    registration = await plugin_tenancy.find_active(pool, tenant_id, "execution_adapter", "adapter_object_type", object_type)
+    if registration is None:
+        return None
+    return registration.get("checksum")
+
+
 __all__ = [
     "register_execution_adapter_plugin",
     "get_execution_adapter_registration",
     "set_execution_adapter_status",
     "find_active_adapter_for_object_type",
+    "find_active_adapter_checksum",
     "PluginConflictError",
 ]

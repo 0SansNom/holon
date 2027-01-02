@@ -103,6 +103,12 @@ async def apply_structural_edits(
                 target_instance_id=target_instance_id,
                 parameters=parameters,
             )
+            from . import core
+
+            await core._authorize_object_type(actor, relation["source_object_type_urn"], "write")
+            await core._authorize_object_type(actor, relation["target_object_type_urn"], "write")
+            if storage == "object_backed" and relation.get("mid_object_type_urn"):
+                await core._authorize_object_type(actor, relation["mid_object_type_urn"], "write")
             unlink = kind == "delete_link"
             prior: dict[str, Any] = {"storage": storage}
 
@@ -184,11 +190,12 @@ async def apply_structural_edits(
                     raise ValueError(f"create_object missing primary_key parameter {pk.get('parameter_name')!r}")
                 new_id = str(raw)
 
-            from . import ontology, serving_store
+            from . import core, ontology, serving_store
 
             created_type = await ontology.get_object_type_by_name(conn, tenant_id, object_type)
             if created_type is None:
                 raise ValueError(f"create_object targets unknown ObjectType {object_type!r}")
+            await core._authorize_object_type(actor, created_type["urn"], "write")
             mapping = created_type.get("property_mapping") or {}
             data: dict[str, Any] = {
                 ontology.primary_key_column(created_type): new_id,
@@ -198,6 +205,16 @@ async def apply_structural_edits(
                 value = parameters.get(prop["parameter_name"]) if prop["source"] == "parameter" else prop.get("value")
                 data[mapping.get(prop["property"]) or prop["property"]] = value
 
+            existing_row = await conn.fetchrow(
+                "SELECT instance_id FROM object_instance WHERE object_type = $1 AND tenant_id = $2 AND instance_id = $3",
+                object_type, tenant_id, new_id,
+            )
+            tombstoned = await conn.fetchval(
+                "SELECT 1 FROM object_instance_tombstone WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3",
+                tenant_id, object_type, new_id,
+            )
+            if existing_row is not None and not tombstoned:
+                raise ValueError(f"create_object refused: {object_type}/{new_id} already exists")
             # Clear any prior tombstone so recreate works.
             await conn.execute(
                 "DELETE FROM object_instance_tombstone WHERE tenant_id = $1 AND object_type = $2 AND instance_id = $3",
@@ -240,6 +257,21 @@ async def apply_structural_edits(
                 if raw is None:
                     raise ValueError(f"delete_object missing parameter {edit.get('parameter_name')!r}")
                 del_id = str(raw)
+
+            from . import core, ontology
+
+            del_obj_type = await ontology.get_object_type_by_name(conn, tenant_id, del_type)
+            if del_obj_type is None:
+                raise ValueError(f"delete_object targets unknown ObjectType {del_type!r}")
+            await core._authorize_object_type(actor, del_obj_type["urn"], "write")
+            raw_markings = await conn.fetchval(
+                "SELECT markings FROM instance_marking WHERE object_type_urn = $1 AND tenant_id = $2 AND instance_id = $3",
+                del_obj_type["urn"], tenant_id, del_id,
+            )
+            if raw_markings:
+                inst_markings = json.loads(raw_markings) if isinstance(raw_markings, str) else list(raw_markings)
+                if not await core._authorize_markings(actor, inst_markings):
+                    raise ValueError(f"delete_object denied: missing required marking(s) on {del_type}/{del_id}")
 
             row = await conn.fetchrow(
                 "SELECT data FROM object_instance WHERE object_type = $1 AND tenant_id = $2 AND instance_id = $3",

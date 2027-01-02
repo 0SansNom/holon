@@ -53,7 +53,7 @@ async def _client(url: str, timeout_seconds: float) -> httpx.AsyncClient:
     await asyncio.to_thread(assert_webhook_allowed, url)
     operator = (os.environ.get("HOLON_ACTION_NOTIFY_WEBHOOK") or "").strip()
     if url == operator:
-        return httpx.AsyncClient(timeout=timeout_seconds)
+        return httpx.AsyncClient(timeout=timeout_seconds, trust_env=False)
     from holon_common.pinned_http import pinned_transport
 
-    return httpx.AsyncClient(transport=pinned_transport(), timeout=timeout_seconds)
+    return httpx.AsyncClient(transport=pinned_transport(), timeout=timeout_seconds, trust_env=False)

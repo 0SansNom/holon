@@ -5,7 +5,7 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from holon_common import HolonError, Principal
+from holon_common import HolonError, Principal, require_tenant_match
 from holon_common.auth import COOKIE_NAME
 
 from .. import deps, evaluation, vector_store
@@ -20,6 +20,7 @@ from ..deps import (
     eval_probes_enabled,
     indexer_token,
     record_response_tokens,
+    record_turn_tokens,
     require_intelligence_enabled,
     security_probe_agent_token,
 )
@@ -39,7 +40,9 @@ async def rebuild_semantic_index(principal: Principal = Depends(current_principa
     Boot indexes before CI fixtures exist; provision calls this after seeding.
     """
     require_intelligence_enabled()
+    require_tenant_match(principal, TENANT_ID)
     await _authorize_workspace(principal, "write")
+    await enforce_spend(principal)
     indexed = await vector_store.index_metadata(
         deps.qdrant,
         deps.embedder,
@@ -102,6 +105,8 @@ async def evaluate(http_request: Request, principal: Principal = Depends(current
         glossary_terms=glossary_terms,
         llm=deps.llm,
         tenant_id=principal.tenant_id,
+        enforce_spend=lambda: enforce_spend(principal),
+        record_tokens=lambda tokens: record_turn_tokens(principal, tokens),
     )
     if not eval_probes_enabled(principal):
         skipped = {"skipped": f"mutating probes are off ({deps.EVAL_PROBES_ENV})"}

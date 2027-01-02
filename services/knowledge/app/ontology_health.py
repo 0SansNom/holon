@@ -82,6 +82,8 @@ async def _check_god_object(object_types: list[dict], principal: Principal) -> l
         property_mapping = object_type["property_mapping"]
         if len(property_mapping) <= _GOD_OBJECT_PROPERTY_THRESHOLD:
             continue
+        if not await core._is_authorized_read(principal, object_type["urn"]):
+            continue
         handle = await core._type_handle(name, principal.tenant_id)
         if handle is None:
             continue
@@ -111,6 +113,8 @@ async def _check_value_type_violations(object_types: list[dict], principal: Prin
     for object_type in object_types:
         property_types = object_type.get("property_types") or {}
         if not property_types:
+            continue
+        if not await core._is_authorized_read(principal, object_type["urn"]):
             continue
         name = object_type["name"]
         property_mapping = object_type.get("property_mapping") or {}
@@ -143,11 +147,13 @@ async def _check_value_type_violations(object_types: list[dict], principal: Prin
                 continue
             invalid_count += 1
             for detail in errors:
-                if detail in seen_details:
+                prop_label = detail.split(":", 1)[0].strip() if ":" in detail else "property"
+                redacted = f"{prop_label} failed Value Type validation"
+                if redacted in seen_details:
                     continue
-                seen_details.add(detail)
+                seen_details.add(redacted)
                 if len(sample_details) < _VALUE_TYPE_MAX_FINDINGS_PER_TYPE:
-                    sample_details.append(detail)
+                    sample_details.append(redacted)
 
         if invalid_count == 0:
             continue

@@ -17,12 +17,72 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import signal
 import sys
+import tempfile
 from typing import Any
 
 logger = logging.getLogger("intelligence.tool_plugin_sandbox")
 
 _DEFAULT_TIMEOUT = 15.0
+_MEMORY_LIMIT_BYTES = 2 * 1024 ** 3
+_PR_SET_DUMPABLE = 4
+_PASSED_ENV = (
+    "PATH",
+    "PYTHONPATH",
+    "LANG",
+    "LC_ALL",
+    "HOLON_TOOL_PLUGIN_ENTRY_PREFIXES",
+    "HOLON_PLUGIN_ENTRY_PREFIXES",
+)
+
+
+def protect_service_process() -> bool:
+    """Make this process non-dumpable on Linux so children cannot read /proc/<pid>/environ or /mem."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+
+
+_SERVICE_SECRET_PREFIXES = ("HOLON_JWT", "HOLON_DB", "POSTGRES", "AWS_", "VAULT_", "ANTHROPIC", "VOYAGE")
+
+
+def _passthrough_keys() -> list[str]:
+    """Extra variables a tool plugin needs (a feed URL, an API key of its own),
+    named in HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH. The service's own credentials
+    are never passed, even when listed."""
+    raw = os.environ.get("HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH") or ""
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    return [k for k in keys if not k.upper().startswith(_SERVICE_SECRET_PREFIXES)]
+
+
+def _child_env(scratch_dir: str) -> dict[str, str]:
+    env = {key: os.environ[key] for key in (*_PASSED_ENV, *_passthrough_keys()) if key in os.environ}
+    env["HOME"] = scratch_dir
+    env["TMPDIR"] = scratch_dir
+    return env
+
+
+def _limits(timeout: float):
+    def apply() -> None:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (_MEMORY_LIMIT_BYTES, _MEMORY_LIMIT_BYTES))
+        cpu = max(1, int(timeout) + 5)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+
+    return apply if sys.platform.startswith("linux") else None
+
+
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
 
 
 def isolation_mode() -> str:
@@ -59,36 +119,48 @@ async def invoke_tool_plugin(entry_point: str, tool_input: dict) -> dict:
         raise PluginSandboxError(
             f"unsupported HOLON_TOOL_PLUGIN_ISOLATION={mode!r} (supported: subprocess, inprocess)"
         )
-    return await _subprocess_invoke(entry_point, tool_input)
+    return await _subprocess_run({"op": "invoke", "entry_point": entry_point, "tool_input": tool_input})
 
 
-async def _subprocess_invoke(entry_point: str, tool_input: dict) -> dict:
+async def describe_tool_plugin(entry_point: str) -> dict:
+    """Inspect a tool plugin's manifest and checksum inside the sandbox subprocess."""
+    result = await _subprocess_run({"op": "describe", "entry_point": entry_point})
+    if "manifest" not in result or "checksum" not in result:
+        raise PluginSandboxError(f"plugin {entry_point!r} describe returned invalid payload")
+    return result
+
+
+async def _subprocess_run(request_payload: dict[str, Any]) -> dict:
+    entry_point = request_payload["entry_point"]
     timeout = invoke_timeout_seconds()
-    payload = json.dumps({"entry_point": entry_point, "tool_input": tool_input}, default=str).encode()
-    env = os.environ.copy()
-    # Keep PYTHONPATH / plugin prefixes; drop nothing critical — network plugins
-    # (e.g. weather fixture) still need their feed URL. Isolation is process
-    # boundary + timeout, not a full capability drop.
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "app.tool_plugin_worker",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
+    payload = json.dumps(request_payload, default=str).encode()
+    scratch_dir = tempfile.mkdtemp(prefix="holon-tool-plugin-")
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
-    except asyncio.TimeoutError as exc:
-        proc.kill()
+        os.chmod(scratch_dir, 0o700)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "app.tool_plugin_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_child_env(scratch_dir),
+            preexec_fn=_limits(timeout),
+            start_new_session=True,
+        )
         try:
-            await proc.communicate()
-        except Exception:
-            pass
-        raise PluginSandboxError(
-            f"plugin {entry_point!r} exceeded {timeout}s (HOLON_TOOL_PLUGIN_TIMEOUT_SECONDS)"
-        ) from exc
+            stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            _kill_group(proc)
+            try:
+                await proc.communicate()
+            except Exception:
+                pass
+            raise PluginSandboxError(
+                f"plugin {entry_point!r} exceeded {timeout}s (HOLON_TOOL_PLUGIN_TIMEOUT_SECONDS)"
+            ) from exc
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
 
     if proc.returncode != 0:
         err = (stderr or b"").decode(errors="replace")[:500]

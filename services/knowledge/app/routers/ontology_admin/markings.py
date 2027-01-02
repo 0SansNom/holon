@@ -197,7 +197,10 @@ async def set_instance_markings(
     await core._authorize_object_type(principal, object_type_urn, "write")
     try:
         async def _check_current(current_markings: list[str]) -> None:
-            await core._authorize_markings(principal, current_markings)
+            if not await core._authorize_markings(principal, current_markings):
+                raise HolonError.forbidden("MarkingDenied", "missing required marking(s) on target instance")
+            if request.markings and not await core._authorize_markings(principal, request.markings):
+                raise HolonError.forbidden("MarkingDenied", "missing required marking(s) being applied")
 
         markings = await ontology.set_instance_markings(
             core.pool,

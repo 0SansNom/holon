@@ -172,9 +172,7 @@ async def semantic_search(
     results = await client.query_points(
         collection_name=COLLECTION_NAME,
         query=query_vector,
-        query_filter=Filter(
-            must=[FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))]
-        ),
+        query_filter=Filter(must=[FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))]),
         limit=limit,
     )
     return [{"score": point.score, **point.payload} for point in results.points]

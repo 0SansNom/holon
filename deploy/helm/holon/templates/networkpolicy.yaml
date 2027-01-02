@@ -1,4 +1,11 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $isProd := eq (.Values.holonEnv | default "") "production" }}
+{{- $cidrs := .Values.networkPolicy.dataPlaneCidrs | default list }}
+{{- if and $isProd (not $cidrs) }}
+{{- fail "networkPolicy.dataPlaneCidrs must be set when holonEnv=production and networkPolicy.enabled=true" }}
+{{- end }}
+{{- $llmCidrs := .Values.networkPolicy.intelligence.llmEgressCidrs | default list }}
+{{- $restrictIntel := or (gt (len $llmCidrs) 0) (and (not (kindIs "invalid" .Values.networkPolicy.intelligence.allowPublicHttps)) (not .Values.networkPolicy.intelligence.allowPublicHttps)) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -18,12 +25,6 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: holon
-    # Ingress controller (broad; tighten to your controller labels)
-    - from:
-        - namespaceSelector: {}
-      ports:
-        - protocol: TCP
-          port: 8000
     # Prometheus scrape of /metrics
     - from:
         - namespaceSelector:
@@ -55,26 +56,79 @@ spec:
         - protocol: TCP
           port: 8000
     # Data-plane egress CIDRs
-    {{- $cidrs := .Values.networkPolicy.dataPlaneCidrs | default list }}
     {{- if $cidrs }}
     {{- range $cidrs }}
     - to:
         - ipBlock:
             cidr: {{ . | quote }}
     {{- end }}
-    {{- else }}
+    {{- end }}
+---
+# Only Experience and Identity are exposed through the Ingress controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: holon-ingress-entry
+  labels:
+    app.kubernetes.io/name: holon
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: holon
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - experience
+          - identity
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8000
+{{- if not $cidrs }}
+---
+# Non-production fallback when dataPlaneCidrs is empty. Excludes private,
+# loopback, link-local (IMDS), and CGNAT ranges; excludes Intelligence when
+# its LLM egress is explicitly restricted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: holon-default-public-egress
+  labels:
+    app.kubernetes.io/name: holon
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: holon
+    {{- if $restrictIntel }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values:
+          - intelligence
+    {{- end }}
+  policyTypes:
+    - Egress
+  egress:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
               - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
               - 172.16.0.0/12
               - 192.168.0.0/16
-    {{- end }}
+{{- end }}
 ---
 # Intelligence needs HTTPS egress to LLM / embedding providers
 # (Anthropic, Voyage). Vanilla NetworkPolicy has no FQDN match — use
-# CIDRs when known, otherwise public HTTPS (non-RFC1918 :443).
+# CIDRs when known, otherwise public HTTPS (non-RFC1918/IMDS/CGNAT :443).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -101,7 +155,6 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- $llmCidrs := .Values.networkPolicy.intelligence.llmEgressCidrs | default list }}
     {{- if $llmCidrs }}
     {{- range $llmCidrs }}
     - to:
@@ -117,6 +170,9 @@ spec:
             cidr: 0.0.0.0/0
             except:
               - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
               - 172.16.0.0/12
               - 192.168.0.0/16
       ports:

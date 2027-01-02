@@ -199,3 +199,18 @@ def test_list_tools_only_exposes_the_session_tenant_plugins(monkeypatch) -> None
     http = SimpleNamespace(get=AsyncMock(return_value=response))
     asyncio.run(agent_runtime.list_tools(MagicMock(), http, "http://k", {}, tenant_id="beta"))
     assert seen == ["beta"]
+
+
+def test_the_session_completed_event_carries_the_countries_abac_checks() -> None:
+    session = {
+        "urn": "hl:acme:global:agent_session:s1",
+        "tenant_id": "acme",
+        "agent_urn": "hl:acme:global:agent:ingest-bot",
+        "on_behalf_of": "hl:acme:global:user:jdoe",
+        "country": "DE",
+        "on_behalf_of_country": "FR",
+        "chain_trigger": True,
+    }
+    event = agent_runtime._session_completed_event(session, status="completed", consumed={"tool_calls": 0})
+    assert event.payload["country"] == "DE"
+    assert event.payload["on_behalf_of_country"] == "FR"

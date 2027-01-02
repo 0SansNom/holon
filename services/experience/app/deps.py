@@ -12,7 +12,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import Request, Response
@@ -25,6 +25,7 @@ from holon_common import (
     Principal,
     active_jwt,
     build_urn,
+    is_production,
     issue_token,
     make_principal_dependency,
     parse_urn,
@@ -77,12 +78,27 @@ current_principal = make_principal_dependency(JWT_SECRET, secrets=JWT_SECRETS)
 
 
 def _intelligence_enabled() -> bool:
-    return os.environ.get("HOLON_INTELLIGENCE_ENABLED", "true").lower() in {"1", "true", "yes"}
+    default = "false" if is_production() else "true"
+    return os.environ.get("HOLON_INTELLIGENCE_ENABLED", default).lower() in {"1", "true", "yes"}
 
 
-def _agent_app_session_token(on_behalf_of_urn: str) -> str:
+def _agent_app_session_token(
+    on_behalf_of_urn: str,
+    *,
+    tenant_id: Optional[str] = None,
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
+) -> str:
+    effective_tenant = tenant_id or TENANT_ID
+    agent_urn = build_urn(effective_tenant, "global", "agent", "ingest-bot") if tenant_id else AGENT_URN
     principal = Principal(
-        urn=AGENT_URN, type="agent", tenant_id=TENANT_ID, display_name="Ingest Bot", on_behalf_of=on_behalf_of_urn,
+        urn=agent_urn,
+        type="agent",
+        tenant_id=effective_tenant,
+        display_name="Ingest Bot",
+        on_behalf_of=on_behalf_of_urn,
+        country=country,
+        on_behalf_of_country=on_behalf_of_country,
     )
     return issue_token(
         principal, JWT_SECRET, ttl_seconds=300, kid=JWT_ACTIVE_KID, secrets=JWT_SECRETS
@@ -99,7 +115,9 @@ def _upstream_authorization(request: Request) -> Optional[str]:
     """
     authorization = request.headers.get("authorization")
     if authorization and authorization.lower().startswith("bearer "):
-        return authorization
+        token = authorization[7:].strip()
+        if token:
+            return f"Bearer {token}"
     cookie = request.cookies.get(COOKIE_NAME)
     if cookie:
         return f"Bearer {cookie}"
@@ -201,8 +219,32 @@ async def _json_object(request: Request) -> dict:
 
 # x-correlation-id: the validated id is re-added by holon_common.correlation, not copied from either side.
 _HOP_BY_HOP = {
-    "connection", "keep-alive", "transfer-encoding", "host", "content-length", "date", "server", "x-correlation-id",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "host",
+    "content-length",
+    "date",
+    "server",
+    "x-correlation-id",
 }
+_BLOCKED_TOP_LEVEL_PATHS = frozenset({"metrics", "live", "ready"})
+
+
+def _connection_header_tokens(headers) -> set[str]:
+    tokens: set[str] = set()
+    for raw in headers.getlist("connection") if hasattr(headers, "getlist") else [headers.get("connection", "")]:
+        for part in str(raw).split(","):
+            name = part.strip().lower()
+            if name:
+                tokens.add(name)
+    return tokens
 
 
 def _encoded_relay_path(request: Request, path: str) -> str:
@@ -223,8 +265,12 @@ def _encoded_relay_path(request: Request, path: str) -> str:
             suffix = "/".join(_seg(part) for part in path.split("/"))
     else:
         suffix = "/".join(_seg(part) for part in path.split("/"))
-    if any(part in (".", "..") for part in suffix.split("/")):
+    parts = [unquote(part) for part in suffix.split("/")]
+    if any(part in (".", "..") for part in parts):
         raise HolonError.invalid_argument("InvalidPath", "relative path segments are not allowed")
+    lowered = [part.lower() for part in parts if part]
+    if lowered and (lowered[0] in _BLOCKED_TOP_LEVEL_PATHS or "internal" in lowered):
+        raise HolonError.forbidden("PermissionDenied", "internal or operational endpoints cannot be relayed")
     return suffix
 
 
@@ -235,8 +281,17 @@ def _relay_timeout(method: str, path: str) -> float:
 
 
 async def _relay(base_url: str, path: str, request: Request) -> Response:
+    is_identity = base_url.rstrip("/") == IDENTITY_URL.rstrip("/")
     target = f"{base_url}/{_encoded_relay_path(request, path)}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
+    req_skip = _HOP_BY_HOP | _connection_header_tokens(request.headers)
+    headers: dict[str, str] = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in req_skip or lk.startswith("x-forwarded-"):
+            continue
+        if not is_identity and lk == "cookie":
+            continue
+        headers[k] = v
     # SPA sessions are cookie-only. Upstream services that re-forward the
     # caller's JWT (Intelligence → Knowledge for GET /tools) read
     # Authorization, not our HttpOnly cookie — rewrite here so those
@@ -251,8 +306,16 @@ async def _relay(base_url: str, path: str, request: Request) -> Response:
     )
     if upstream is None:
         return _failure_response(failure)
-    response_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _HOP_BY_HOP}
-    return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
+    resp_skip = _HOP_BY_HOP | _connection_header_tokens(upstream.headers)
+    response = Response(content=upstream.content, status_code=upstream.status_code)
+    for k, v in upstream.headers.multi_items():
+        lk = k.lower()
+        if lk in resp_skip:
+            continue
+        if not is_identity and lk == "set-cookie":
+            continue
+        response.headers.append(k, v)
+    return response
 
 
 async def _authorize_resource(principal: Principal, resource_type: str, urn: str, permission: str) -> None:

@@ -48,6 +48,7 @@ SUPPORTED_JWT_ALGS = frozenset({"HS256", "RS256"})
 # window. Other services hydrate from Identity's snapshot on boot so a
 # restart does not revive revoked tokens. Identity also re-reads Postgres.
 _disabled_principal_urns: set[str] = set()
+_disabled_tenant_ids: set[str] = set()
 _revoked_jtis: set[str] = set()
 # Events recorded while a snapshot replace is in flight, so the replace cannot drop them.
 _revocation_captures: list[list[tuple[str, str]]] = []
@@ -82,6 +83,10 @@ def replay_revocation_events(events: list[tuple[str, str]]) -> None:
                 mark_principal_disabled(value)
             elif kind == "enabled":
                 mark_principal_enabled(value)
+            elif kind == "tenant_disabled":
+                mark_tenant_disabled(value)
+            elif kind == "tenant_enabled":
+                mark_tenant_active(value)
     finally:
         _revocation_captures.extend(held)
 
@@ -99,6 +104,26 @@ def mark_principal_enabled(urn: str) -> None:
 
 def is_principal_disabled(urn: str) -> bool:
     return urn in _disabled_principal_urns
+
+
+def mark_tenant_disabled(tenant_id: str) -> None:
+    if tenant_id:
+        _disabled_tenant_ids.add(tenant_id)
+        _note_revocation("tenant_disabled", tenant_id)
+
+
+def mark_tenant_active(tenant_id: str) -> None:
+    _disabled_tenant_ids.discard(tenant_id)
+    _note_revocation("tenant_enabled", tenant_id)
+
+
+def is_tenant_disabled(tenant_id: str) -> bool:
+    return bool(tenant_id) and tenant_id in _disabled_tenant_ids
+
+
+def replace_disabled_tenant_ids(tenant_ids: Iterable[str]) -> None:
+    _disabled_tenant_ids.clear()
+    _disabled_tenant_ids.update(t for t in tenant_ids if t)
 
 
 def mark_jti_revoked(jti: str) -> None:
@@ -122,8 +147,9 @@ def replace_revoked_jtis(jtis: Iterable[str]) -> None:
 
 
 def reset_revocation_state() -> None:
-    """Test helper — empty both in-memory denylists."""
+    """Test helper — empty all in-memory denylists."""
     _disabled_principal_urns.clear()
+    _disabled_tenant_ids.clear()
     _revoked_jtis.clear()
     _revocation_captures.clear()
 
@@ -144,6 +170,17 @@ def apply_principal_status_payload(payload: Mapping[str, Any]) -> None:
         mark_principal_disabled(urn)
 
 
+def apply_tenant_status_payload(payload: Mapping[str, Any]) -> None:
+    """Apply `identity.tenant.status_changed` to the process-local tenant denylist."""
+    tenant_id = str(payload.get("tenant_id") or "")
+    if not tenant_id:
+        return
+    if payload.get("status") == "active":
+        mark_tenant_active(tenant_id)
+    else:
+        mark_tenant_disabled(tenant_id)
+
+
 def apply_token_revoked_payload(payload: Mapping[str, Any]) -> None:
     """Apply `identity.token.revoked` to the process-local jti denylist."""
     mark_jti_revoked(str(payload.get("jti") or ""))
@@ -156,6 +193,7 @@ class Principal(BaseModel):
     display_name: str
     on_behalf_of: Optional[str] = None
     country: Optional[str] = None
+    on_behalf_of_country: Optional[str] = None
     jti: Optional[str] = Field(default=None, exclude=True)
 
 
@@ -338,9 +376,18 @@ def _enforce_service_kid_policy(kid: str, payload: Mapping[str, Any]) -> None:
     policy = jwt_service_kid_policy()
     if kid not in policy:
         return
+    sub = str(payload.get("sub") or "")
     if payload.get("type") == "user":
         raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign user tokens", kid=kid)
-    if not _principal_mint_allowed(str(payload.get("sub") or ""), policy[kid]):
+    if sub.startswith("hl:"):
+        from .urn import parse as parse_urn
+
+        try:
+            if parse_urn(sub).type == "user":
+                raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign user tokens", kid=kid)
+        except ValueError as exc:
+            raise HolonError.unauthorized("InvalidToken", f"invalid sub URN: {exc}") from exc
+    if not _principal_mint_allowed(sub, policy[kid]):
         raise HolonError.unauthorized("JwtKidNotAllowed", f"jwt kid {kid!r} may not sign for this principal", kid=kid)
 
 
@@ -437,6 +484,8 @@ def issue_token(
         "iat": now,
         "exp": now + ttl_seconds,
     }
+    if principal.on_behalf_of_country is not None:
+        payload["on_behalf_of_country"] = principal.on_behalf_of_country
     alg = jwt_algorithm()
     headers = {"kid": kid} if kid else None
     sign_key = secrets[kid] if secrets and kid else secret
@@ -474,7 +523,24 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
             verify_key = verify_map[kid]
         else:
             verify_key = secret
-        payload = jwt.decode(token, verify_key, algorithms=[alg])
+        payload = jwt.decode(
+            token,
+            verify_key,
+            algorithms=[alg],
+            options={"require": ["exp", "iat", "jti", "sub", "type", "tenant_id"]},
+        )
+        sub = str(payload.get("sub") or "")
+        if sub.startswith("hl:"):
+            from .urn import parse as parse_urn
+
+            try:
+                parsed = parse_urn(sub)
+            except ValueError as exc:
+                raise HolonError.unauthorized("InvalidToken", f"invalid sub URN: {exc}") from exc
+            if parsed.tenant != payload["tenant_id"]:
+                raise HolonError.unauthorized("InvalidToken", "token tenant_id does not match sub URN")
+            if parsed.type.replace("-", "_") != str(payload["type"]).replace("-", "_"):
+                raise HolonError.unauthorized("InvalidToken", "token type does not match sub URN")
         if kid is not None:
             _enforce_service_kid_policy(kid, payload)
     except HolonError:
@@ -488,6 +554,7 @@ def decode_token(token: str, secret: str, *, secrets: Optional[dict[str, str]] =
         display_name=payload["display_name"],
         on_behalf_of=payload.get("on_behalf_of"),
         country=payload.get("country"),
+        on_behalf_of_country=payload.get("on_behalf_of_country"),
         jti=payload.get("jti"),
     )
 
@@ -524,8 +591,12 @@ def make_principal_dependency(
             principal = decode_token(token, secret, secrets=secrets)
         if principal.jti and is_jti_revoked(principal.jti):
             raise HolonError.unauthorized("TokenRevoked", "token has been revoked")
+        if check_disabled_denylist and is_tenant_disabled(principal.tenant_id):
+            raise HolonError.forbidden("TenantDisabled", "tenant is disabled")
         if check_disabled_denylist and is_principal_disabled(principal.urn):
             raise HolonError.unauthorized("PrincipalDisabled", "principal is disabled")
+        if check_disabled_denylist and principal.on_behalf_of and is_principal_disabled(principal.on_behalf_of):
+            raise HolonError.unauthorized("PrincipalDisabled", "delegating mandant principal is disabled")
         if not principal.tenant_id:
             raise HolonError.unauthorized("MissingTenantId", "missing tenant_id")
         if expected_tenant_id is not None and principal.tenant_id != expected_tenant_id:

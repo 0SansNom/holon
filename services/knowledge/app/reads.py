@@ -69,6 +69,21 @@ async def _resolve_ids_page(
     return collected[:limit]
 
 
+async def _is_property_masked(principal: Principal, object_type_urn: str, prop_name: str, column: str | None = None) -> bool:
+    """True when `prop_name` (or its backing `column`) is classified at a level hidden from `principal`."""
+    from . import policy
+
+    hidden = await policy.hidden_levels(principal)
+    if not hidden:
+        return False
+    classifications = await ontology.get_property_classifications(core.pool, object_type_urn)
+    if classifications.get(prop_name) in hidden:
+        return True
+    if column and classifications.get(column) in hidden:
+        return True
+    return False
+
+
 async def _resolve_relation_neighbors(
     relation: dict, current_type: str, current_id, current_row: dict, principal: Principal,
     *, authorized_types: set[str], property_mapping_cache: dict[str, dict],
@@ -142,6 +157,8 @@ async def _resolve_relation_neighbors(
         if not await core._is_authorized_read(principal, handle["urn"]):
             return None
         authorized_types.add(neighbor_type)
+    if await _is_property_masked(principal, handle["urn"], relation["source_property"], col):
+        return neighbor_type, [], "toward_many"
     fetch_fn = _fk_filtered_fetch(handle["fetch_fn"], col)
     neighbor_rows = await _resolve_many(
         neighbor_type, principal.tenant_id, fetch_fn, principal=principal,
@@ -242,10 +259,18 @@ async def _resolve_object_backed_neighbors(
 
     if current_type == source_name:
         filter_col, filter_prop, project_col, neighbor_type = src_col, mid_src_prop, tgt_col, target_name
+        project_prop = mid_tgt_prop
         filter_is_source = True
     else:
         filter_col, filter_prop, project_col, neighbor_type = tgt_col, mid_tgt_prop, src_col, source_name
+        project_prop = mid_src_prop
         filter_is_source = False
+
+    if (
+        await _is_property_masked(principal, mid_handle["urn"], filter_prop, filter_col)
+        or await _is_property_masked(principal, mid_handle["urn"], project_prop, project_col)
+    ):
+        return neighbor_type, [], "toward_many"
 
     fetch_fn = _fk_filtered_fetch(mid_handle["fetch_fn"], filter_col)
     mid_rows = await _resolve_many(
@@ -402,7 +427,13 @@ async def _resolve_relation_neighbors_many(
         filter_col, filter_prop, project_col = (
             (src_col, mid_src_prop, tgt_col) if filter_is_source else (tgt_col, mid_tgt_prop, src_col)
         )
+        project_prop = mid_tgt_prop if filter_is_source else mid_src_prop
         neighbor_type = target_name if filter_is_source else source_name
+        if (
+            await _is_property_masked(principal, mid_handle["urn"], filter_prop, filter_col)
+            or await _is_property_masked(principal, mid_handle["urn"], project_prop, project_col)
+        ):
+            return neighbor_type, {current: [] for current in current_ids}
         stored = await serving_store.list_instances_by_values(
             core.pool, mid_name, tenant_id, column=filter_col, values=current_ids, edit_property=filter_prop,
         )
@@ -450,6 +481,8 @@ async def _resolve_relation_neighbors_many(
     handle = await _readable_handle(source_name, principal, authorized_types)
     if handle is None:
         return None
+    if await _is_property_masked(principal, handle["urn"], relation["source_property"], col):
+        return source_name, {current: [] for current in current_ids}
     stored = await serving_store.list_instances_by_values(
         core.pool, source_name, tenant_id, column=col, values=current_ids, edit_property=relation["source_property"],
     )

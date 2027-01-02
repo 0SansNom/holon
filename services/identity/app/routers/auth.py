@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import os
 
 from fastapi import APIRouter, Depends, Form, Request, Response
 
@@ -18,34 +19,60 @@ from ..deps import (
     WORKSPACE_ID,
     _base_principal,
     _issue,
-    _principal_from_row,
+    _principal_with_mandant,
     _rate_limit_auth,
+    client_address,
     _reject_group_authentication,
     _require_active_principal_row,
     current_principal,
 )
 from ..governance import _authorize_tenant_audit
-from ..seed import verify_and_migrate_secret
+from ..seed import _verify_client_secret_hash, hash_client_secret, verify_and_migrate_secret
+
+_DUMMY_SECRET_HASH = hash_client_secret("holon-dummy-timing-equalization-secret")
+_DEFAULT_SNAPSHOT_SA_NAMES = (
+    "connectivity-pipeline-runner",
+    "knowledge-project-validator",
+    "knowledge-model-caller",
+    "automation-workflow-engine",
+    "intelligence-indexer",
+    "ingest-bot",
+    "revocation-hydrate",
+)
+
+
+def _revocation_snapshot_principals() -> set[str]:
+    configured = os.environ.get("HOLON_REVOCATION_SNAPSHOT_PRINCIPALS")
+    if configured is not None:
+        return {urn.strip() for urn in configured.split(",") if urn.strip()}
+    return {
+        build_urn(TENANT_ID, "global", "service-account", name) for name in _DEFAULT_SNAPSHOT_SA_NAMES
+    } | {build_urn(TENANT_ID, "global", "agent", "ingest-bot")}
 
 
 router = APIRouter()
 
 
 @router.post("/token")
-async def mint_token(request: TokenRequest) -> dict:
+async def mint_token(request: TokenRequest, http_request: Request) -> dict:
     """Register a new principal and issue API client credentials."""
-    _rate_limit_auth(request.principal_urn)
-    row = await _require_active_principal_row(request.principal_urn)
+    _rate_limit_auth(f"{request.principal_urn}|{client_address(http_request)}")
+    try:
+        row = await _require_active_principal_row(request.principal_urn)
+    except HolonError:
+        _verify_client_secret_hash(request.client_secret, _DUMMY_SECRET_HASH)
+        raise
     _reject_group_authentication(row)
     if not await verify_and_migrate_secret(deps.pool, row, request.client_secret):
         raise HolonError.unauthorized('InvalidCredentials', "invalid principal_urn or client_secret")
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     return {"access_token": _issue(principal), "token_type": "bearer"}
 
 
 
 @router.post("/api/oauth2/token")
 async def oauth2_token(
+    http_request: Request,
     grant_type: str = Form("client_credentials"),
     client_id: str = Form(...),
     client_secret: str = Form(...),
@@ -59,23 +86,27 @@ async def oauth2_token(
             grant_type=grant_type,
         )
     client_id = client_id.strip()
-    _rate_limit_auth(client_id)
     if client_id.startswith("hl:"):
         principal_urn = client_id
     else:
         principal_urn = build_urn(TENANT_ID, "global", "user", client_id)
-        # Also try service-account if user lookup fails below.
+    _rate_limit_auth(f"{principal_urn}|{client_address(http_request)}")
     try:
         row = await _require_active_principal_row(principal_urn)
     except HolonError:
         if client_id.startswith("hl:"):
+            _verify_client_secret_hash(client_secret, _DUMMY_SECRET_HASH)
             raise
         sa_urn = build_urn(TENANT_ID, "global", "service-account", client_id)
-        row = await _require_active_principal_row(sa_urn)
+        try:
+            row = await _require_active_principal_row(sa_urn)
+        except HolonError:
+            _verify_client_secret_hash(client_secret, _DUMMY_SECRET_HASH)
+            raise
     _reject_group_authentication(row)
     if not await verify_and_migrate_secret(deps.pool, row, client_secret):
         raise HolonError.unauthorized("InvalidCredentials", "invalid client_id or client_secret")
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     _ = scope
     return {
         "access_token": _issue(principal),
@@ -86,11 +117,15 @@ async def oauth2_token(
 
 
 @router.post("/login")
-async def login(request: TokenRequest, response: Response) -> dict:
+async def login(request: TokenRequest, response: Response, http_request: Request) -> dict:
     """Browser login endpoint issuing an HttpOnly session cookie."""
     try:
-        _rate_limit_auth(request.principal_urn)
-        row = await _require_active_principal_row(request.principal_urn)
+        _rate_limit_auth(f"{request.principal_urn}|{client_address(http_request)}")
+        try:
+            row = await _require_active_principal_row(request.principal_urn)
+        except HolonError:
+            _verify_client_secret_hash(request.client_secret, _DUMMY_SECRET_HASH)
+            raise
         _reject_group_authentication(row)
         if not await verify_and_migrate_secret(deps.pool, row, request.client_secret):
             raise HolonError.unauthorized('InvalidCredentials', "invalid principal_urn or client_secret")
@@ -104,7 +139,7 @@ async def login(request: TokenRequest, response: Response) -> dict:
             reason=exc.detail,
         )
         raise
-    principal = _principal_from_row(row)
+    principal = await _principal_with_mandant(row)
     set_session_cookie(response, _issue(principal))
     emit_audit(
         category="identity",
@@ -162,14 +197,16 @@ async def whoami(principal: Principal = Depends(current_principal)) -> Principal
 async def revocation_snapshot(request: Request) -> dict:
     """Durable denylist for other services to hydrate after a restart.
 
-    Service-account / agent JWT only — a user token must not list every
-    disabled principal. Identity itself loads this from Postgres on boot.
+    Restricted to platform service accounts listed in
+    `HOLON_REVOCATION_SNAPSHOT_PRINCIPALS`.
     """
     principal = await _base_principal(request)
-    if principal.type not in {"service_account", "agent"}:
-        raise HolonError.forbidden("SnapshotForbidden", "revocation snapshot is internal")
-    from ..token_revocation import load_revocation_snapshot
+    from ..token_revocation import is_jti_revoked_in_db, load_revocation_snapshot
 
+    if principal.jti and await is_jti_revoked_in_db(deps.pool, principal.jti):
+        raise HolonError.unauthorized("TokenRevoked", "token has been revoked")
+    if principal.type not in {"service_account", "agent"} or principal.urn not in _revocation_snapshot_principals():
+        raise HolonError.forbidden("SnapshotForbidden", "revocation snapshot is internal")
     return await load_revocation_snapshot(deps.pool)
 
 

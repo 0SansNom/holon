@@ -15,6 +15,7 @@ from ... import core, writeback_targets
 from ...ontology_http import ontology_http_error
 from ._auth import (
     _authorize_ontology_governance,
+    _object_type_for_governance,
 )
 
 router = APIRouter()
@@ -68,7 +69,13 @@ async def create_action_type(
     `value_type` or `target_object_type` existing, are checked at
     invocation time by `actions.request_generic_action`, not here).
     """
-    await _authorize_ontology_governance(principal, workspace_id)
+    if request.target_object_type:
+        await _object_type_for_governance(principal, request.target_object_type, "approve")
+    else:
+        await _authorize_ontology_governance(principal, core.WORKSPACE_ID)
+    for edit in request.edits or []:
+        if isinstance(edit, dict) and edit.get("object_type"):
+            await _object_type_for_governance(principal, str(edit["object_type"]), "approve")
     if await ontology.get_action_type(core.pool, principal.tenant_id, request.name) is not None:
         raise HolonError.conflict('ActionTypeAlreadyExists', f"action type already exists: {request.name}")
     await _check_writeback(request, authorization)
@@ -201,7 +208,13 @@ async def update_action_type(
     underneath), gated on the same existence direction `create` isn't:
     404 if it's *not* there yet, instead of `create`'s 409 if it is.
     """
-    await _authorize_ontology_governance(principal, workspace_id)
+    if request.target_object_type:
+        await _object_type_for_governance(principal, request.target_object_type, "approve")
+    else:
+        await _authorize_ontology_governance(principal, core.WORKSPACE_ID)
+    for edit in request.edits or []:
+        if isinstance(edit, dict) and edit.get("object_type"):
+            await _object_type_for_governance(principal, str(edit["object_type"]), "approve")
     if await ontology.get_action_type(core.pool, principal.tenant_id, name) is None:
         raise HolonError.not_found('ActionTypeNotFound', f"unknown action type: {name}")
     await _check_writeback(request, authorization)

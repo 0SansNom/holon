@@ -64,6 +64,17 @@ networkPolicy:
     # allowPublicHttps: false.
     llmEgressCidrs: []
 
+pluginHost: {}
+  # Recommended when the cluster has a gVisor RuntimeClass (see README); a
+  # class the cluster lacks leaves the plugin host unscheduled.
+  # runtimeClassName: gvisor
+
+postgres:
+  # When true, each service connects as holon_<service> using
+  # POSTGRES_PASSWORD_<SERVICE> in existingSecret. The roles and keys must
+  # exist first (see README, Prerequisites).
+  perServiceCredentials: true
+
 # RS256 is required by this overlay. Put HOLON_JWT_PUBLIC_KEYS (JSON kid→PEM
 # for every kid) and HOLON_JWT_PRIVATE_KEYS_IDENTITY, _CONNECTIVITY,
 # _KNOWLEDGE, _EXPERIENCE, _AUTOMATION, _INTELLIGENCE (each that service's own

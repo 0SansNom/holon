@@ -104,6 +104,10 @@ async def register_connection(
             "auth_type='oauth2_client_credentials' requires oauth2_token_url and oauth2_client_id"
         )
 
+    auth_header_value = (auth_header_value or "").strip() or None
+    oauth2_client_secret = (oauth2_client_secret or "").strip() or None
+    secret_ref = (secret_ref or "").strip() or None
+    secret_provided = bool(auth_header_value or oauth2_client_secret or secret_ref)
     existing = await pool.fetchrow(
         "SELECT auth_type, oauth2_token_url, oauth2_client_id, auth_header_value, oauth2_client_secret, secret_ref, "
         "allowed_origin FROM generic_rest_connection WHERE tenant_id = $1 AND name = $2",
@@ -116,6 +120,7 @@ async def register_connection(
         allowed_origin = existing["allowed_origin"]
     if not allowed_origin:
         raise SourceConfigError("allowed_origin is required (e.g. 'https://api.example.com')")
+    destination_changed = False
     try:
         if oauth2_token_url:
             assert_http_url(oauth2_token_url, resolve=False)
@@ -133,19 +138,13 @@ async def register_connection(
             assert_destination_change_requires_secret(
                 is_update=True,
                 destination_changed=destination_changed,
-                secret_provided=(
-                    auth_header_value is not None
-                    or oauth2_client_secret is not None
-                    or secret_ref is not None
-                ),
+                secret_provided=secret_provided,
             )
     except ConnectorSafetyError as exc:
         raise SourceConfigError(str(exc)) from exc
-    if auth_header_value is None and existing is not None:
+    if existing is not None and not destination_changed and not secret_provided:
         auth_header_value = existing["auth_header_value"]
-    if oauth2_client_secret is None and existing is not None:
         oauth2_client_secret = existing["oauth2_client_secret"]
-    if secret_ref is None and existing is not None:
         secret_ref = existing["secret_ref"]
     try:
         assert_production_requires_secret_ref(secret_ref, is_update=is_update)
@@ -228,23 +227,33 @@ async def register_source(
     reserved_dataset_names: frozenset[str] = frozenset(),
 ) -> dict:
     """Verify dataset name availability and validate REST source parameters."""
+    auth_header_value = (auth_header_value or "").strip() or None
     existing_source = await pool.fetchrow(
         "SELECT base_url, auth_header_value FROM generic_rest_source WHERE tenant_id = $1 AND name = $2",
         tenant_id, name,
     )
+    origin_changed = False
     try:
         assert_http_url(base_url, resolve=False)
         assert_no_inline_connector_secret(auth_header_value, field="auth_header_value")
         if existing_source is not None and not connection_name:
+            origin_changed = not same_origin(existing_source["base_url"], base_url)
             # Inline-auth sources: moving base_url to another origin must re-supply
             # the header secret (path/query edits on the same origin keep it).
             assert_destination_change_requires_secret(
                 is_update=True,
-                destination_changed=not same_origin(existing_source["base_url"], base_url),
+                destination_changed=origin_changed,
                 secret_provided=auth_header_value is not None,
             )
     except ConnectorSafetyError as exc:
         raise SourceConfigError(str(exc)) from exc
+    if (
+        existing_source is not None
+        and not connection_name
+        and not origin_changed
+        and auth_header_value is None
+    ):
+        auth_header_value = existing_source["auth_header_value"]
     if connection_name and (auth_header_name or auth_header_value):
         raise SourceConfigError(
             "a source can use a named connection or its own inline auth header, not both — "
@@ -276,8 +285,8 @@ async def register_source(
             workspace_id = EXCLUDED.workspace_id,
             base_url = EXCLUDED.base_url,
             auth_header_name = EXCLUDED.auth_header_name,
-            -- Retain existing secret if omitted on edit.
-            auth_header_value = COALESCE(EXCLUDED.auth_header_value, generic_rest_source.auth_header_value),
+            -- Do not retain stale secret if destination changed or a new secret was supplied.
+            auth_header_value = EXCLUDED.auth_header_value,
             record_path = EXCLUDED.record_path,
             next_page_path = EXCLUDED.next_page_path,
             connection_name = EXCLUDED.connection_name,

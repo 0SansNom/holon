@@ -49,14 +49,18 @@ async def call(registration: dict, kwargs: dict, *, tenant_id: str):
     """One Function call, in the plugin sandbox."""
     from . import plugin_sandbox
 
-    return await plugin_sandbox.call_one(registration["manifest"]["entry_point"], kwargs, tenant_id=tenant_id)
+    return await plugin_sandbox.call_one(
+        registration["manifest"]["entry_point"], kwargs, tenant_id=tenant_id, checksum=registration.get("checksum"),
+    )
 
 
 async def call_many(registration: dict, items: list[dict], *, tenant_id: str) -> list[dict]:
     """One Function call per item, in one sandbox process."""
     from . import plugin_sandbox
 
-    return await plugin_sandbox.call_many(registration["manifest"]["entry_point"], items, tenant_id=tenant_id)
+    return await plugin_sandbox.call_many(
+        registration["manifest"]["entry_point"], items, tenant_id=tenant_id, checksum=registration.get("checksum"),
+    )
 
 
 __all__ = [

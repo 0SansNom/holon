@@ -6,10 +6,12 @@ Registers Postgres write targets and allowed property-to-column mappings for wri
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Optional
 
 import asyncpg
 
+from holon_common.security_posture import is_production
 from holon_common.sql_ident import quote_identifier, require_identifier
 
 
@@ -35,6 +37,10 @@ async def register_write_target(
     allowed_properties: dict[str, str],
     created_by_urn: str,
 ) -> dict:
+    if is_production() and os.environ.get("HOLON_ALLOW_LEGACY_SHARED_SOURCE_DB", "").strip().lower() != "true":
+        raise WriteTargetConfigError(
+            "legacy shared HOLON_SOURCE_DB_URL write targets are disabled in production"
+        )
     if not allowed_properties:
         raise WriteTargetConfigError("allowed_properties must name at least one property")
     try:

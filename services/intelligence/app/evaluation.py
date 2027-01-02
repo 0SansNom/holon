@@ -33,9 +33,13 @@ async def run_gold_set(
     glossary_terms: list[dict],
     llm: LLMClient,
     tenant_id: str,
+    enforce_spend=None,
+    record_tokens=None,
 ) -> dict:
     questions = await pool.fetch(
-        "SELECT question_text, category, expected_urn_substring FROM gold_set_question ORDER BY id"
+        "SELECT question_text, category, expected_urn_substring FROM gold_set_question "
+        "WHERE tenant_id = $1 OR tenant_id IS NULL ORDER BY id",
+        tenant_id,
     )
     results: list[dict] = []
     latencies: list[float] = []
@@ -44,6 +48,8 @@ async def run_gold_set(
     grounded_count = 0
 
     for row in questions:
+        if enforce_spend is not None:
+            await enforce_spend()
         start = time.monotonic()
         try:
             response = await context_builder_ask(
@@ -62,7 +68,10 @@ async def run_gold_set(
             continue
         elapsed = time.monotonic() - start
         latencies.append(elapsed)
-        total_tokens += response["tokens"]["input"] + response["tokens"]["output"]
+        spent = int(response["tokens"]["input"] or 0) + int(response["tokens"]["output"] or 0)
+        total_tokens += spent
+        if record_tokens is not None:
+            await record_tokens(spent)
         is_correct = row["expected_urn_substring"] is None or any(
             row["expected_urn_substring"] in c for c in response["citations"]
         )
@@ -92,7 +101,11 @@ async def run_gold_set(
         "abstention_appropriee": "not measurable without a real gold set",
         "faux_refus": "not measurable without a real gold set",
     }
-    await pool.execute("INSERT INTO eval_run (finished_at, metrics) VALUES (now(), $1::jsonb)", json.dumps(metrics))
+    await pool.execute(
+        "INSERT INTO eval_run (tenant_id, finished_at, metrics) VALUES ($1, now(), $2::jsonb)",
+        tenant_id,
+        json.dumps(metrics),
+    )
 
     return {
         "metrics": metrics,

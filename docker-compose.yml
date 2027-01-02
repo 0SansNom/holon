@@ -62,7 +62,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./tests/fixtures/postgres-init:/docker-entrypoint-initdb.d:ro
       - pg-data:/var/lib/postgresql/data
@@ -87,8 +87,8 @@ services:
       MINIO_ROOT_USER: holon
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio-data:/bitnami/minio/data
 
@@ -98,7 +98,7 @@ services:
     depends_on:
       - minio
     entrypoint: >
-      /bin/sh -c "export PATH=/opt/bitnami/minio-client/bin:$$PATH; until mc alias set local http://minio:9000 holon ${MINIO_ROOT_PASSWORD}; do echo waiting for minio; sleep 2; done && mc mb -p local/holon-warehouse || true && echo bucket ready "
+      /bin/sh -c "export PATH=/opt/bitnami/minio-client/bin:$$PATH; until mc alias set local http://minio:9000 holon \"${MINIO_ROOT_PASSWORD}\"; do echo waiting for minio; sleep 2; done && mc mb -p local/holon-warehouse || true && echo bucket ready "
 
   # Test-only fixture file for the CSV connector — not started by default.
   # `make seed` (or `docker compose --profile test-fixtures run --rm
@@ -112,7 +112,7 @@ services:
     volumes:
       - ./tests/fixtures/csv-seed:/seed:ro
     entrypoint: >
-      /bin/sh -c "export PATH=/opt/bitnami/minio-client/bin:$$PATH; mc alias set local http://minio:9000 holon ${MINIO_ROOT_PASSWORD} && mc cp /seed/suppliers.csv local/holon-warehouse/landing/suppliers.csv && echo csv seeded "
+      /bin/sh -c "export PATH=/opt/bitnami/minio-client/bin:$$PATH; mc alias set local http://minio:9000 holon \"${MINIO_ROOT_PASSWORD}\" && mc cp /seed/suppliers.csv local/holon-warehouse/landing/suppliers.csv && echo csv seeded "
 
   # External S3 store fixture for testing object storage connector
   source-s3:
@@ -194,8 +194,8 @@ services:
       - --datastore-engine=postgres
       - --datastore-conn-uri=postgres://holon:${POSTGRES_PASSWORD}@postgres:5432/holon_spicedb?sslmode=disable
     ports:
-      - "50051:50051"
-      - "8443:8443"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:8443:8443"
     depends_on:
       spicedb-migrate:
         condition: service_completed_successfully
@@ -478,6 +478,15 @@ services:
     restart: unless-stopped
     # Root only to start each plugin as UID 65534 (plugin_sandbox._identity).
     user: "0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - KILL
+    read_only: true
+    tmpfs:
+      - /tmp
     command: [ "uvicorn", "app.plugin_host:app", "--host", "0.0.0.0", "--port", "8000", "--reload" ]
     environment:
       PYTHONPATH: /app:/app/libs:/opt/holon-test-plugins
@@ -553,6 +562,7 @@ services:
       HOLON_EMBEDDING_PROVIDER: ${HOLON_EMBEDDING_PROVIDER:-voyage}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY}
       HOLON_WEATHER_FEED_URL: http://reviews-api:8000/weather.json
+      HOLON_TOOL_PLUGIN_ENV_PASSTHROUGH: HOLON_WEATHER_FEED_URL
       HOLON_S3_ENDPOINT: http://minio:9000
       AWS_ACCESS_KEY_ID: holon
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}

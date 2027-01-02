@@ -48,11 +48,14 @@ async def submit_application_form(
     except application_builder.FormValidationError as exc:
         raise HolonError.invalid_argument('ExperienceValidationFailed', str(exc)) from exc
 
+    allowed_fields = {f["name"] for f in (form.get("fields") or []) if isinstance(f, dict) and f.get("name")}
+    allowed_fields.add("reason")
+    filtered_submitted = {k: v for k, v in submitted.items() if k in allowed_fields}
     object_type, local_action_name = form["action"].split(".", 1)
     return await _proxy(
         "POST",
         f"{KNOWLEDGE_URL}/api/ontologies/{WORKSPACE_ID}/objects/{_seg(object_type)}/{_seg(instance_id)}"
         f"/actions/{_seg(local_action_name)}",
         authorization=_upstream_authorization(http_request),
-        json=application_builder.form_action_request(name, submitted),
+        json=application_builder.form_action_request(name, filtered_submitted),
     )

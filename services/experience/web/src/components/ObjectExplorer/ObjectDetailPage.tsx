@@ -34,6 +34,7 @@ import { ObjectPropertiesTable } from "./ObjectPropertiesTable";
 import { ObjectActionsBar } from "./ObjectActionsBar";
 import { ObjectTimelinePanel } from "./ObjectTimelinePanel";
 import { ObjectViewOverview } from "./ObjectViewOverview";
+import { safeExternalHttpUrl } from "../../lib/safeUrl";
 import { ObjectMediaGallery } from "./ObjectMediaGallery";
 import { collectObjectMediaItems } from "./objectMedia";
 import { ActionInvokeDialog } from "./ActionInvokeDialog";
@@ -355,7 +356,12 @@ export function ObjectDetailPage() {
       ]}
       title={
         <>
-          {iconUrl ? <img src={iconUrl} alt="" className="hl-object-detail-icon" /> : null}
+          {(() => {
+            const safeIcon = safeExternalHttpUrl(iconUrl);
+            return safeIcon ? (
+              <img src={safeIcon} alt="" referrerPolicy="no-referrer" className="hl-object-detail-icon" />
+            ) : null;
+          })()}
           {headline.title || `${type} / ${id}`}
         </>
       }

@@ -96,6 +96,7 @@ class PermissionClient:
             principal.urn,
             principal.on_behalf_of,
             principal.country,
+            principal.on_behalf_of_country,
             resource_type,
             resource_urn,
             permission,
@@ -380,17 +381,25 @@ class PermissionClient:
                     allowed.add(by_id[object_id])
         return allowed
 
-    async def check_abac(self, principal: Principal, resource: dict) -> bool:
+    async def _opa_allow(self, country: Optional[str], resource: dict) -> bool:
         async def _do() -> httpx.Response:
             response = await self._client.post(
                 f"{self._opa_url}/v1/data/holon/authz/allow",
-                json={"input": {"principal": {"country": principal.country}, "resource": resource}},
+                json={"input": {"principal": {"country": country}, "resource": resource}},
             )
             response.raise_for_status()
             return response
 
         response = await self._abac_breaker.call(_do, counts_as_failure=_upstream_failure)
         return response.json().get("result", False)
+
+    async def check_abac(self, principal: Principal, resource: dict) -> bool:
+        if not await self._opa_allow(principal.country, resource):
+            return False
+        if principal.on_behalf_of is not None:
+            # Never let a delegated agent bypass the mandant's ABAC country restriction.
+            return await self._opa_allow(principal.on_behalf_of_country, resource)
+        return True
 
     async def get_policy_data(self, path: str) -> Any:
         """Reads an arbitrary rego rule's value straight from OPA's own

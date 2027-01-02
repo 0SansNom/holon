@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
@@ -31,6 +32,8 @@ _ISO_CURSOR_RE = re.compile(
 _OAUTH2_REFRESH_MARGIN_SECONDS = 60
 
 _OAUTH2_DEFAULT_TTL_SECONDS = 300
+_MAX_PAGES = int(os.environ.get("HOLON_REST_MAX_PAGES", "1000"))
+_MAX_RESPONSE_BYTES = int(os.environ.get("HOLON_REST_MAX_RESPONSE_BYTES", str(20 * 1024 * 1024)))
 
 def _parse_iso_cursor(value: str) -> Optional[datetime.datetime]:
     """Parse an ISO-8601 date/datetime cursor as stored or as sources emit it.
@@ -168,7 +171,7 @@ async def _bearer_token(
         "client_id": connection["client_id"],
         "client_secret": client_secret,
     }
-    async with httpx.AsyncClient(transport=pinned_transport(), timeout=15.0) as client:
+    async with httpx.AsyncClient(transport=pinned_transport(), trust_env=False, timeout=15.0) as client:
         response = await client.post(token_url, data=form)
     if response.status_code >= 400:
         raise SourceFetchError(
@@ -261,8 +264,12 @@ async def fetch_for_dataset(
     async def batches() -> AsyncIterator[list[dict]]:
         next_url: Optional[str] = query_url
         seen_urls: set[str] = set()
-        async with httpx.AsyncClient(transport=pinned_transport(), timeout=30.0) as client:
+        pages = 0
+        async with httpx.AsyncClient(transport=pinned_transport(), trust_env=False, timeout=30.0) as client:
             while next_url:
+                pages += 1
+                if pages > _MAX_PAGES:
+                    raise SourceFetchError(f"source {name!r} exceeded maximum page limit ({_MAX_PAGES})")
                 if next_url in seen_urls:
                     raise SourceFetchError(f"source {name!r} repeated page url {next_url!r}")
                 seen_urls.add(next_url)
@@ -274,6 +281,11 @@ async def fetch_for_dataset(
                 if response.status_code >= 400:
                     raise SourceFetchError(
                         f"Salesforce query failed ({response.status_code}): {response.text[:300]}"
+                    )
+                raw_content = getattr(response, "content", None)
+                if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > _MAX_RESPONSE_BYTES:
+                    raise SourceFetchError(
+                        f"source {name!r} response exceeded maximum size ({_MAX_RESPONSE_BYTES} bytes)"
                     )
                 body = response.json()
                 page_records = body.get("records")

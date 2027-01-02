@@ -10,6 +10,8 @@ from typing import Optional
 import httpx
 from qdrant_client import AsyncQdrantClient
 
+from holon_common import is_production
+
 from .knowledge_urls import holon_url, ontology_url
 from .embeddings import EmbeddingClient
 from .groundedness import check_groundedness
@@ -254,10 +256,22 @@ _SYSTEM_PROMPT = (
 )
 
 
+_USER_QUERY_CLOSE_RE = re.compile(r"</\s*user_query\s*>", re.IGNORECASE)
+
+
+def _strip_user_query_tags(query_text: str) -> str:
+    safe_query = query_text
+    while True:
+        updated = _USER_QUERY_CLOSE_RE.sub("", safe_query)
+        if updated == safe_query:
+            return safe_query
+        safe_query = updated
+
+
 def _render_prompt(query_text: str, items: list[ContextItem]) -> str:
     context_block = "\n".join(f"[URN: {item.urn}] {item.text}" for item in items) or "(no context retrieved)"
     # Delimit user content so instruction-like queries cannot override the system rules.
-    safe_query = query_text.replace("</user_query>", "")
+    safe_query = _strip_user_query_tags(query_text)
     return (
         f"Context:\n{context_block}\n\n"
         f"<user_query>\n{safe_query}\n</user_query>"
@@ -292,7 +306,7 @@ async def ask(
     tokens = {"input": response.input_tokens, "output": response.output_tokens}
 
     if not grounded:
-        return {
+        payload = {
             "answer": None,
             "refused": True,
             "reason": "ungrounded_response",
@@ -300,9 +314,11 @@ async def ask(
             "citations": [item.urn for item in context.items],
             "channels_used": sorted({item.channel for item in context.items}),
             "grounded": False,
-            "raw_answer": response.text,
             "tokens": tokens,
         }
+        if not is_production():
+            payload["raw_answer"] = response.text
+        return payload
 
     return {
         "answer": response.text,

@@ -9,6 +9,8 @@ image:
 external:
   postgresHost: postgres.example.svc
   postgresUser: holon
+  # Set postgres.perServiceCredentials=true to isolate each service to its own
+  # Postgres role (holon_<service>) and secret key (POSTGRES_PASSWORD_<SERVICE>).
   kafkaBootstrap: redpanda.example.svc:9092
   s3Endpoint: https://s3.example
   awsRegion: us-east-1
@@ -19,6 +21,9 @@ external:
   opensearchUrl: https://opensearch.example.svc:9200
   qdrantUrl: http://qdrant.example.svc:6333
   otlpEndpoint: http://otel-collector.example.svc:4318
+
+postgres:
+  perServiceCredentials: false
 
 # Optional connector backend URLs. Leave empty unless you register plugins
 # that read these env vars (HOLON_SOURCE_DB_URL / HOLON_MONGO_URL / …).
@@ -89,6 +94,10 @@ ingress:
   host: holon.example.com
   tlsSecretName: ""
   annotations: {}
+  # Header the ingress overwrites with the caller's address (ingress-nginx:
+  # X-Real-IP). Identity limits login attempts per account and address; empty
+  # means per account and connecting peer only.
+  clientIpHeader: X-Real-IP
 
 networkPolicy:
   enabled: false

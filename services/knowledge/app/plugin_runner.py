@@ -72,7 +72,18 @@ async def _execute(plugin, payload: dict):
 
 
 async def _run(request: dict):
+    expected_checksum = request.pop("_checksum", None)
+    token = request.pop("_token", None)
+    database_url = request.pop("_database_url", None)
+    if token:
+        os.environ["HOLON_PLUGIN_TOKEN"] = str(token)
+    if database_url:
+        os.environ["HOLON_PLUGIN_DB_URL"] = str(database_url)
     module, plugin = _load(request["entry_point"])
+    if expected_checksum:
+        actual = hashlib.sha256(inspect.getsource(module).encode()).hexdigest()
+        if actual != expected_checksum:
+            raise ValueError(f"plugin checksum mismatch for {request['entry_point']!r}")
     kind = request["kind"]
     payload = request.get("payload") or {}
     if kind == "describe":
@@ -89,7 +100,23 @@ async def _run(request: dict):
     raise ValueError(f"unknown plugin operation {kind!r}")
 
 
+def _protect_process() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    import ctypes
+
+    ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)
+
+
+def _make_scratch() -> None:
+    scratch = os.environ.get("HOLON_PLUGIN_SCRATCH")
+    if scratch:
+        os.mkdir(scratch, 0o700)
+
+
 def main() -> None:
+    _protect_process()
+    _make_scratch()
     request = json.loads(sys.stdin.read())
     try:
         result = asyncio.run(_run(request))

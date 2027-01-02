@@ -50,7 +50,8 @@ async def list_audit_events(
     from holon_common.audit import CATEGORIES
     from ...paging import PagingError, clamp_page_size, decode_cursor, encode_cursor
 
-    await _authorize_ontology_governance(principal, workspace_id)
+    # Tenant-wide audit trail: authorize on the tenant's default workspace, not an arbitrary caller workspaceId.
+    await _authorize_ontology_governance(principal, core.WORKSPACE_ID)
     if category is not None and category not in CATEGORIES:
         raise HolonError.invalid_argument("InvalidAuditCategory", f"unknown category: {category}", category=category)
     try:

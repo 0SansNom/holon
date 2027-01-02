@@ -109,6 +109,30 @@ def test_plugins_run_as_an_unprivileged_user_when_the_service_is_root(monkeypatc
     assert plugin_sandbox._limits(30) is None
 
 
+def test_the_plugin_creates_its_own_scratch_directory(tmp_path, monkeypatch) -> None:
+    from app import plugin_runner
+
+    scratch = tmp_path / "holon-plugin-x"
+    monkeypatch.setenv("HOLON_PLUGIN_SCRATCH", str(scratch))
+    plugin_runner._make_scratch()
+    assert scratch.is_dir() and (scratch.stat().st_mode & 0o777) == 0o700
+    with pytest.raises(FileExistsError):
+        plugin_runner._make_scratch()
+
+
+def test_a_scratch_directory_the_plugin_locked_is_still_removed(tmp_path) -> None:
+    import os
+
+    scratch = tmp_path / "holon-plugin-y"
+    locked = scratch / "nested"
+    locked.mkdir(parents=True)
+    (locked / "f.txt").write_text("x")
+    os.chmod(locked, 0)
+    plugin_sandbox._remove_scratch(str(scratch), os.getuid())
+    assert not scratch.exists()
+    plugin_sandbox._remove_scratch(str(scratch), os.getuid())
+
+
 def test_spawn_does_not_depend_on_the_event_loop(probe) -> None:
     uvloop = pytest.importorskip("uvloop")
     outcomes = uvloop.run(plugin_sandbox.call_many(probe, [{"x": 2}], tenant_id="acme"))
@@ -133,8 +157,10 @@ def test_the_user_switch_is_handed_to_popen(monkeypatch) -> None:
 
     monkeypatch.setattr(plugin_sandbox.sys, "platform", "linux")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda *args: None)
     monkeypatch.setattr(subprocess, "Popen", _Done)
     monkeypatch.setattr(plugin_sandbox, "_environment", lambda *args, **kwargs: {})
+    monkeypatch.setenv("HOLON_PLUGIN_UID", "65534")
     request = {"entry_point": "x:Y"}
     assert asyncio.run(plugin_sandbox.spawn(request, tenant_id="acme", token="t", timeout=5)) == "ok"
     assert (seen["user"], seen["group"], seen["extra_groups"]) == (65534, 65534, [])

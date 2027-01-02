@@ -113,6 +113,10 @@ async def register(pool, tenant_id: str, *, entry_point: str, expected_plugin_ty
     assert_entry_point_allowed(entry_point)
     described = await plugin_sandbox.describe(entry_point, tenant_id=tenant_id)
     manifest = PluginManifest.model_validate(described["manifest"])
+    if manifest.entry_point != entry_point:
+        raise PluginConflictError(
+            f"entry point mismatch: registered {entry_point!r}, manifest declares {manifest.entry_point!r}"
+        )
     if manifest.plugin_type != expected_plugin_type:
         raise PluginConflictError(
             f"entry point {entry_point!r} declares plugin_type {manifest.plugin_type!r}, "

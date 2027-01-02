@@ -146,6 +146,19 @@ class _NamedTLSContext(ssl.SSLContext):
             incoming, outgoing, server_side=server_side, server_hostname=self.tls_name, session=session
         )
 
+    def wrap_socket(
+        self, sock, server_side=False, do_handshake_on_connect=True,
+        suppress_ragged_eofs=True, server_hostname=None, session=None,
+    ):
+        return super().wrap_socket(
+            sock,
+            server_side=server_side,
+            do_handshake_on_connect=do_handshake_on_connect,
+            suppress_ragged_eofs=suppress_ragged_eofs,
+            server_hostname=self.tls_name,
+            session=session,
+        )
+
 
 def tls_context(server_name: str) -> ssl.SSLContext:
     """Default-trust, hostname-checked context bound to the configured host name."""
@@ -193,7 +206,7 @@ async def fetch_dicts(
         return await _fetch_mysql(host, port, database, username, password, sql, args, tls=tls)
     if d == "mssql":
         return await _fetch_mssql(
-            host, port, database, username, password, sql, args, use_tls=use_tls
+            host, port, database, username, password, sql, args, use_tls=use_tls, server_name=name
         )
     if d == "redshift":
         return await asyncio.to_thread(
@@ -251,7 +264,9 @@ async def stream_dicts(
     elif d == "mysql":
         stream = _stream_mysql(host, port, database, username, password, sql, args, batch_size, tls)
     elif d == "mssql":
-        stream = _stream_mssql(host, port, database, username, password, sql, args, batch_size, use_tls)
+        stream = _stream_mssql(
+            host, port, database, username, password, sql, args, batch_size, use_tls, server_name=name
+        )
     elif d == "redshift":
         stream = _stream_redshift(
             host=host,
@@ -299,8 +314,9 @@ async def _fetch_postgres(
 ) -> list[dict]:
     conn = await _connect_postgres(host, port, database, username, password, tls)
     try:
-        records = await conn.fetch(sql, *args)
-        return [dict(record) for record in records]
+        async with conn.transaction(readonly=True):
+            records = await conn.fetch(sql, *args)
+            return [dict(record) for record in records]
     finally:
         await conn.close()
 
@@ -389,11 +405,22 @@ def _odbc_brace(value: object) -> str:
     return "{" + text.replace("}", "}}") + "}"
 
 
-async def _connect_mssql(host, port, database, username, password, use_tls):
-    import aioodbc
+async def _connect_mssql(host, port, database, username, password, use_tls, *, server_name: Optional[str] = None):
+    import os
 
+    import aioodbc
+    from holon_common.security_posture import is_production
+
+    if use_tls and is_production() and not os.path.isfile("/etc/ssl/certs/ca-certificates.crt"):
+        raise ConnectorSafetyError(
+            "MSSQL TLS requires /etc/ssl/certs/ca-certificates.crt in production"
+        )
     # FreeTDS is registered in the Connectivity image (see Dockerfile).
     # Braces keep `;` and `}` inside a password or host from becoming another setting.
+    # Always dial the SSRF-checked address `host` (PR #254) so FreeTDS never
+    # performs a second DNS lookup vulnerable to rebinding. FreeTDS then checks
+    # the certificate chain only (freetds.conf): it cannot verify a name while
+    # connecting to an IP.
     encryption = "Encryption=require;" if use_tls else ""
     dsn = (
         "DRIVER={FreeTDS};"
@@ -417,8 +444,9 @@ async def _fetch_mssql(
     sql: str,
     args: list[Any],
     use_tls: bool = False,
+    server_name: Optional[str] = None,
 ) -> list[dict]:
-    conn = await _connect_mssql(host, port, database, username, password, use_tls)
+    conn = await _connect_mssql(host, port, database, username, password, use_tls, server_name=server_name)
     try:
         async with conn.cursor() as cur:
             await cur.execute(sql, args)
@@ -431,8 +459,10 @@ async def _fetch_mssql(
         await conn.close()
 
 
-async def _stream_mssql(host, port, database, username, password, sql, args, batch_size, use_tls):
-    conn = await _connect_mssql(host, port, database, username, password, use_tls)
+async def _stream_mssql(
+    host, port, database, username, password, sql, args, batch_size, use_tls, *, server_name: Optional[str] = None
+):
+    conn = await _connect_mssql(host, port, database, username, password, use_tls, server_name=server_name)
     try:
         async with conn.cursor() as cur:
             await cur.execute(sql, args)

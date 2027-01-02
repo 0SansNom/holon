@@ -91,9 +91,12 @@ async def _coerce_property_types(object_type_urn: str, rows: list[dict]) -> list
     result_rows = []
     for row in rows:
         row = dict(row)
+        masked_fields = set(row.get("_maskedFields") or [])
         for property_name, rule in structured.items():
             source_col = property_mapping.get(property_name)
             if rule.get("kind") == "struct":
+                if source_col in masked_fields or property_name in masked_fields:
+                    continue
                 assembled = assemble_struct_value(rule, row, source_col)
                 if assembled is not None and source_col is not None:
                     row[source_col] = assembled

@@ -6,7 +6,14 @@ import asyncpg
 
 from ..action_structural import property_changes
 
-async def list_instance_timeline(pool: asyncpg.Pool, tenant_id: str, instance_urn: str, limit: int = 100) -> list[dict]:
+async def list_instance_timeline(
+    pool: asyncpg.Pool,
+    tenant_id: str,
+    instance_urn: str,
+    limit: int = 100,
+    *,
+    masked_properties: set[str] | None = None,
+) -> list[dict]:
     invocations = await pool.fetch(
         """
         SELECT id, action_name, actor_urn, reason, invoked_at AS at, edits, prior_values, reverted_at
@@ -34,6 +41,14 @@ async def list_instance_timeline(pool: asyncpg.Pool, tenant_id: str, instance_ur
 
     events: list[dict] = []
     for row in invocations:
+        changes = property_changes(row["edits"], row["prior_values"])
+        if masked_properties:
+            changes = [
+                {**c, "before": None, "after": None, "masked": True}
+                if c.get("property") in masked_properties
+                else c
+                for c in changes
+            ]
         events.append({
             "kind": "invoked",
             "action_name": row["action_name"],
@@ -42,7 +57,7 @@ async def list_instance_timeline(pool: asyncpg.Pool, tenant_id: str, instance_ur
             "at": row["at"],
             "id": row["id"],
             "has_edits": row["edits"] is not None,
-            "changes": property_changes(row["edits"], row["prior_values"]),
+            "changes": changes,
             "revertible": row["edits"] is not None and row["action_name"] not in writeback_action_names,
             "reverted": row["reverted_at"] is not None,
         })

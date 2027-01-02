@@ -6,9 +6,11 @@ Registers custom UI component types for Application Builder.
 from __future__ import annotations
 
 from typing import Optional
+from urllib.parse import urlsplit
 
 import asyncpg
 
+from holon_common import is_production
 from holon_common.plugin import (
     PluginConflictError,
     find_active_by_manifest_field,
@@ -25,6 +27,10 @@ async def register_ui_component_plugin(pool: asyncpg.Pool, *, entry_point: str) 
     async def _conflict_check(pool: asyncpg.Pool, manifest) -> Optional[str]:
         if not manifest.component_name or not manifest.iframe_url:
             return "ui_component plugin manifest must declare component_name and iframe_url"
+        parsed = urlsplit(manifest.iframe_url)
+        schemes = {"https"} if is_production() else {"https", "http"}
+        if parsed.scheme.lower() not in schemes or not parsed.netloc:
+            return f"ui_component iframe_url must use https:// with a host, got {manifest.iframe_url!r}"
         if manifest.component_name in BUILTIN_COMPONENT_NAMES:
             return f"component name {manifest.component_name!r} collides with a built-in component"
         existing = await find_active_by_manifest_field(pool, "ui_component", "component_name", manifest.component_name)

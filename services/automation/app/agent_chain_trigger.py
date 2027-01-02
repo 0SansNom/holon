@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -44,16 +45,26 @@ def chain_agent_local_name() -> str:
     )
 
 
-def chain_agent_principal(tenant_id: str, *, on_behalf_of: Optional[str] = None) -> Principal:
+def chain_agent_principal(
+    tenant_id: str,
+    *,
+    on_behalf_of: Optional[str] = None,
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
+) -> Principal:
     """Return principal for chained agent execution hops."""
     local = chain_agent_local_name()
+    effective_mandant_country = (
+        on_behalf_of_country if on_behalf_of_country is not None else (country if on_behalf_of else None)
+    )
     return Principal(
         urn=build_urn(tenant_id, "global", "agent", local),
         type="agent",
         tenant_id=tenant_id,
         display_name="Ingest Bot" if local == DEFAULT_CHAIN_AGENT_LOCAL_NAME else local,
         on_behalf_of=on_behalf_of,
-        country="FR",
+        country=country,
+        on_behalf_of_country=effective_mandant_country,
     )
 
 
@@ -66,10 +77,17 @@ async def _spawn_next_session(
     causation_depth: int,
     max_chain_depth: int,
     on_behalf_of: Optional[str],
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
     intelligence_url: str,
     jwt_secret: str,
 ) -> None:
-    principal = chain_agent_principal(tenant_id, on_behalf_of=on_behalf_of)
+    principal = chain_agent_principal(
+        tenant_id,
+        on_behalf_of=on_behalf_of,
+        country=country,
+        on_behalf_of_country=on_behalf_of_country,
+    )
     token = _mint(principal, jwt_secret, ttl_seconds=60)
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -90,8 +108,9 @@ async def _spawn_next_session(
     session = await breaker.call(_create_session)
 
     async def _run_turn() -> dict:
+        safe_session_urn = quote(session["urn"], safe="")
         response = await client.post(
-            f"{intelligence_url}/sessions/{session['urn']}/turns",
+            f"{intelligence_url}/sessions/{safe_session_urn}/turns",
             headers=headers,
             json={
                 "message": (
@@ -193,6 +212,8 @@ async def consume_events(
                         causation_depth=next_depth,
                         max_chain_depth=max_chain_depth,
                         on_behalf_of=event.payload.get("on_behalf_of"),
+                        country=event.payload.get("country"),
+                        on_behalf_of_country=event.payload.get("on_behalf_of_country"),
                         intelligence_url=intelligence_url,
                         jwt_secret=jwt_secret,
                     )

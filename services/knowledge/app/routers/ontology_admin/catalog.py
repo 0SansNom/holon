@@ -63,7 +63,8 @@ async def _hidden_columns(principal: Principal, name: str) -> set[str]:
         return set()
     columns: set[str] = set()
     for row in await core.pool.fetch(
-        "SELECT ot.column_classification FROM object_type ot JOIN dataset d "
+        "SELECT ot.urn, ot.classification, ot.property_mapping, ot.column_classification "
+        "FROM object_type ot JOIN dataset d "
         "ON d.tenant_id = ot.tenant_id AND d.urn = ot.source_dataset_urn "
         "WHERE ot.tenant_id = $1 AND d.display_name = $2",
         principal.tenant_id, name,
@@ -71,7 +72,24 @@ async def _hidden_columns(principal: Principal, name: str) -> set[str]:
         declared = row["column_classification"]
         declared = json.loads(declared) if isinstance(declared, str) else (declared or {})
         columns |= {column for column, level in declared.items() if level in hidden}
+        if (row["classification"] or "internal") in hidden:
+            mapping = row["property_mapping"]
+            mapping = json.loads(mapping) if isinstance(mapping, str) else (mapping or {})
+            columns |= {str(col) for col in mapping.values() if col}
     return columns
+
+
+async def _authorize_dataset_object_types(principal: Principal, name: str) -> list[dict]:
+    """Verify the caller may read (including ObjectType markings) every ObjectType mapped to this dataset."""
+    rows = await core.pool.fetch(
+        "SELECT ot.urn, ot.name FROM object_type ot JOIN dataset d "
+        "ON d.tenant_id = ot.tenant_id AND d.urn = ot.source_dataset_urn "
+        "WHERE ot.tenant_id = $1 AND d.display_name = $2",
+        principal.tenant_id, name,
+    )
+    for row in rows:
+        await core._authorize_object_type(principal, row["urn"], "read")
+    return [dict(r) for r in rows]
 
 
 @router.get("/catalog/datasets")
@@ -111,6 +129,7 @@ async def preview_dataset(
     illustrative only (never asserted to be safe to persist anywhere).
     """
     await _authorize_dataset_read(principal, name, workspace_id)
+    mapped_types = await _authorize_dataset_object_types(principal, name)
     try:
         rows = await asyncio.to_thread(resolver.fetch_generic, name, **core.iceberg_kwargs(principal.tenant_id))
     except (NoSuchTableError, ValueError) as exc:
@@ -118,6 +137,8 @@ async def preview_dataset(
         # (holon_common.iceberg_ident) — such a dataset could never
         # have been synced, same "not found" outcome as NoSuchTableError.
         raise HolonError.not_found('DatasetNotFound', f"dataset {name!r} has never been synced") from exc
+    for ot in mapped_types:
+        rows = await core._filter_by_instance_markings(ot["urn"], principal.tenant_id, principal, rows)
     if not rows:
         return {"columns": []}
     hidden = await _hidden_columns(principal, name)
@@ -155,6 +176,7 @@ async def get_dataset_stats(
     scan + DuckDB aggregation, not one sample row), so its own endpoint.
     """
     await _authorize_dataset_read(principal, name, workspace_id)
+    await _authorize_dataset_object_types(principal, name)
     try:
         stats = await asyncio.to_thread(
             resolver.dataset_schema_and_stats, name, **core.iceberg_kwargs(principal.tenant_id)

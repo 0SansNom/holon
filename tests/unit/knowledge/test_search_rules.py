@@ -138,3 +138,30 @@ def test_bulk_failures_are_the_refused_items() -> None:
     refused = {"_id": "Customer:acme:1", "status": 400, "error": {"type": "mapper_parsing_exception"}}
     response = {"errors": True, "items": [{"index": {"status": 201}}, {"index": refused}, {"index": "odd"}]}
     assert documents.bulk_failures(response) == [refused]
+
+
+def test_struct_overlay_confidential_column_routed_out_of_public_text() -> None:
+    doc = documents.build_search_document(
+        object_type_name="Customer",
+        tenant_id="acme",
+        classification="internal",
+        property_mapping={"id": "id", "profile": "profile_json"},
+        property_types={
+            "profile": {
+                "kind": "struct",
+                "properties": {
+                    "city": {"column": "city"},
+                    "ssn": {"column": "ssn_col"},
+                    "note": "string",
+                },
+            }
+        },
+        property_classifications={"ssn_col": "confidential"},
+        row={"__primaryKey": "1", "id": "1", "city": "Paris", "ssn_col": "999-00-1111", "profile_json": {}},
+    )
+    assert "999-00-1111" not in doc["text"]
+    assert "999-00-1111" in doc.get("confidential_text", "")
+    assert "Paris" in doc["text"]
+    assert "ssn" not in doc.get("props", {}).get("profile", {})
+    assert doc["props"]["profile"]["city"] == "Paris"
+    assert doc["confidential_props"]["profile"]["ssn"] == "999-00-1111"

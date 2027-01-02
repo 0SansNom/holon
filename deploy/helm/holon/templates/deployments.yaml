@@ -1,7 +1,14 @@
 {{- $rs256 := eq (.Values.jwt.algorithm | default "HS256") "RS256" }}
+{{- $perSvcPg := false }}
+{{- if and .Values.postgres .Values.postgres.perServiceCredentials }}
+{{- $perSvcPg = true }}
+{{- end }}
 {{- range $name, $svc := .Values.services }}
 {{- if or (ne $name "intelligence") $.Values.intelligenceEnabled }}
-{{- $readOnlyRoot := $svc.readOnlyRootFilesystem | default false }}
+{{- $readOnlyRoot := true }}
+{{- if not (kindIs "invalid" $svc.readOnlyRootFilesystem) }}
+{{- $readOnlyRoot = $svc.readOnlyRootFilesystem }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -71,14 +78,15 @@ spec:
             {{- end }}
             {{- end }}
             # K8s expands $(VAR) from env vars defined on this container.
-            # existingSecret must provide POSTGRES_PASSWORD.
+            # existingSecret must provide POSTGRES_PASSWORD (or per-service
+            # POSTGRES_PASSWORD_<SERVICE> when postgres.perServiceCredentials=true).
             - name: POSTGRES_USER
-              value: {{ $.Values.external.postgresUser | default "holon" | quote }}
+              value: {{ if $perSvcPg }}{{ printf "holon_%s" $name | quote }}{{ else }}{{ $.Values.external.postgresUser | default "holon" | quote }}{{ end }}
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $.Values.existingSecret }}
-                  key: POSTGRES_PASSWORD
+                  key: {{ if $perSvcPg }}{{ printf "POSTGRES_PASSWORD_%s" (upper $name) }}{{ else }}POSTGRES_PASSWORD{{ end }}
             - name: HOLON_DB_URL
               value: "postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@{{ $.Values.external.postgresHost }}:5432/holon_{{ $name }}"
             {{- if $.Values.holonEnv }}
@@ -92,6 +100,10 @@ spec:
               value: {{ $.Values.external.spicedbSchemaPath | default "/app/spicedb-schema.zed" | quote }}
             - name: HOLON_ALLOW_USER_JWT_MINT
               value: "true"
+            {{- with $.Values.ingress.clientIpHeader }}
+            - name: HOLON_CLIENT_IP_HEADER
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
           {{- with $svc.resources | default $.Values.resources }}
           resources:

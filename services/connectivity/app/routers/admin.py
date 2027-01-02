@@ -30,7 +30,7 @@ async def list_connectivity_audit_events(
     workspace_id: Optional[str] = None,
 ) -> dict:
     """Durable Connectivity audit (syncs, plugins, sources, quiesce)."""
-    await _authorize_workspace(principal, "approve", workspace_id=workspace_id)
+    await _authorize_workspace(principal, "approve", workspace_id=workspace_id or WORKSPACE_ID)
     return await list_audit_events_http(
         deps.pool,
         principal.tenant_id,

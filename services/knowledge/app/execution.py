@@ -555,9 +555,11 @@ async def get_or_execute(
     if adapter_entry_point is not None:
         from . import plugin_sandbox
 
+        checksum = await execution_adapter_registry.find_active_adapter_checksum(pool, tenant_id, object_type_name)
         adapter_rows = await plugin_sandbox.execute(
             adapter_entry_point,
             tenant_id=tenant_id,
+            checksum=checksum,
             object_type=object_type_name,
             filter_property=filter_property,
             filter_value=filter_value,

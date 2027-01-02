@@ -14,6 +14,7 @@ import httpx
 
 from .knowledge_urls import holon_url, ontology_url
 from holon_common import EventActor, EventEnvelope, HolonError, build_urn, outbox
+from holon_common.audit import emit_audit
 from holon_common.correlation import current_correlation_id
 
 from . import tool_plugin_registry, tool_plugin_sandbox
@@ -49,6 +50,8 @@ async def create_session(
     max_chain_depth: int = 10,
     allowed_tools: Optional[list[str]] = None,
     system_prompt: Optional[str] = None,
+    country: Optional[str] = None,
+    on_behalf_of_country: Optional[str] = None,
 ) -> dict:
     max_chain_depth = min(max(1, max_chain_depth), 10)
     if causation_depth < 0:
@@ -71,12 +74,13 @@ async def create_session(
         INSERT INTO agent_session
             (urn, tenant_id, agent_urn, on_behalf_of, budget, expires_at,
              causation_id, causation_depth, chain_trigger, max_chain_depth,
-             allowed_tools, system_prompt)
-        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11::jsonb, $12)
+             allowed_tools, system_prompt, country, on_behalf_of_country)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14)
         """,
         session_urn, tenant_id, agent_urn, on_behalf_of, json.dumps(full_budget), expires_at,
         causation_id, causation_depth, chain_trigger, max_chain_depth,
         json.dumps(allowed_tools) if allowed_tools is not None else None, system_prompt,
+        country, on_behalf_of_country,
     )
     return await get_session(pool, session_urn)
 
@@ -212,15 +216,77 @@ def _integer_instance_id(raw: Any) -> Optional[int]:
     return None
 
 
-async def _invoke_tool(http: httpx.AsyncClient, knowledge_url: str, headers: dict, entry: dict, tool_input: dict) -> dict:
+async def _invoke_tool(
+    http: httpx.AsyncClient,
+    knowledge_url: str,
+    headers: dict,
+    entry: dict,
+    tool_input: dict,
+    *,
+    principal=None,
+    tenant_id: Optional[str] = None,
+) -> dict:
     """Dispatch tool invocation to ontology Action API or tool plugin."""
     if entry["kind"] == "agent_tool_plugin":
+        manifest = entry["manifest"]
+        plugin_name = manifest.get("name") or manifest.get("tool_name") or ""
+        risk_level = (manifest.get("risk_level") or "low").lower()
+        permissions_required = list(manifest.get("permissions_required") or [])
+        if principal is not None:
+            from . import deps
+
+            permission = "write" if risk_level in {"high", "critical", "mutating"} else "read"
+            if any(str(p).lower() in {"write", "approve", "admin"} for p in permissions_required):
+                permission = "write"
+            try:
+                await deps._authorize_tool_plugin(principal, permission, name=plugin_name)
+            except HolonError as exc:
+                emit_audit(
+                    category="access",
+                    action="intelligence.tool_plugin.invoked",
+                    outcome="deny",
+                    tenant_id=tenant_id or principal.tenant_id,
+                    actor_urn=principal.urn,
+                    actor_type=principal.type,
+                    resource_type="tool_plugin",
+                    resource_urn=deps.tool_plugin_urn(tenant_id or principal.tenant_id, plugin_name),
+                    reason=exc.message,
+                )
+                return {"status_code": 403, "body": {"error": exc.message}}
         try:
             body = await tool_plugin_sandbox.invoke_tool_plugin(
-                entry["manifest"]["entry_point"], tool_input
+                manifest["entry_point"], tool_input
             )
         except tool_plugin_sandbox.PluginSandboxError as exc:
+            if principal is not None:
+                from . import deps
+
+                emit_audit(
+                    category="action",
+                    action="intelligence.tool_plugin.invoked",
+                    outcome="failure",
+                    tenant_id=tenant_id or principal.tenant_id,
+                    actor_urn=principal.urn,
+                    actor_type=principal.type,
+                    resource_type="tool_plugin",
+                    resource_urn=deps.tool_plugin_urn(tenant_id or principal.tenant_id, plugin_name),
+                    reason=str(exc),
+                )
             return {"status_code": 500, "body": {"error": str(exc)}}
+        if principal is not None:
+            from . import deps
+
+            emit_audit(
+                category="action",
+                action="intelligence.tool_plugin.invoked",
+                outcome="success",
+                tenant_id=tenant_id or principal.tenant_id,
+                actor_urn=principal.urn,
+                actor_type=principal.type,
+                resource_type="tool_plugin",
+                resource_urn=deps.tool_plugin_urn(tenant_id or principal.tenant_id, plugin_name),
+                extra={"tool_name": manifest.get("tool_name"), "risk_level": risk_level},
+            )
         return {"status_code": 200, "body": body}
 
     action = entry
@@ -263,6 +329,8 @@ def _session_completed_event(session: dict, *, status: str, consumed: dict) -> E
             "causation_depth": session.get("causation_depth", 0),
             "chain_trigger": session.get("chain_trigger", False),
             "max_chain_depth": session.get("max_chain_depth", 10),
+            "country": session.get("country"),
+            "on_behalf_of_country": session.get("on_behalf_of_country"),
         },
     )
 
@@ -288,6 +356,9 @@ async def run_turn(
     authorization: str,
     llm: LLMClient,
     usage: Optional[dict] = None,
+    principal=None,
+    enforce_spend=None,
+    record_tokens=None,
 ) -> dict:
     """Run one user message to completion (possibly several LLM/tool loops).
 
@@ -351,6 +422,8 @@ async def run_turn(
                 if consumed["iterations"] >= budget["max_iterations"]:
                     await _finish_session(pool, session, "aborted", consumed)
                     raise ValueError(f"session {session_urn} exceeded max_iterations ({budget['max_iterations']})")
+                if enforce_spend is not None:
+                    await enforce_spend()
 
                 response = await llm.complete(system=system_prompt, messages=messages, max_tokens=1024, tools=tools)
                 consumed["iterations"] += 1
@@ -359,6 +432,9 @@ async def run_turn(
                 spent = int(response.input_tokens or 0) + int(response.output_tokens or 0)
                 consumed["tokens"] += spent
                 usage["tokens"] += spent
+                if record_tokens is not None:
+                    usage["recorded_incrementally"] = True
+                    await record_tokens(spent)
                 if consumed["tokens"] > budget["max_tokens"]:
                     await _finish_session(pool, session, "aborted", consumed)
                     raise ValueError(f"session {session_urn} exceeded max_tokens ({budget['max_tokens']})")
@@ -380,7 +456,15 @@ async def run_turn(
                     result = (
                         {"error": f"unknown tool {block['name']!r}"}
                         if action is None
-                        else await _invoke_tool(http, knowledge_url, headers, action, block["input"])
+                        else await _invoke_tool(
+                            http,
+                            knowledge_url,
+                            headers,
+                            action,
+                            block["input"],
+                            principal=principal,
+                            tenant_id=session.get("tenant_id"),
+                        )
                     )
                     consumed["tool_calls"] += 1
                     await _record_turn(pool, session_urn, "tool", {"tool_use_id": block["id"], "result": result})

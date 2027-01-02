@@ -19,9 +19,21 @@ import base64
 import json
 import logging
 import os
+import re
+from pathlib import Path
 from typing import Optional, Protocol
+from urllib.parse import quote
 
 logger = logging.getLogger("holon_common.secrets")
+_SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_K8S_NS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_K8S_MOUNT_ROOT = Path("/var/run/secrets/holon")
+
+
+def _validate_segment(seg: str, *, what: str) -> str:
+    if not seg or seg in {".", ".."} or not _SAFE_SEG_RE.match(seg):
+        raise ValueError(f"invalid {what} segment: {seg!r}")
+    return seg
 
 
 class SecretProvider(Protocol):
@@ -51,9 +63,19 @@ class KubernetesSecretProvider:
         if len(parts) != 3:
             raise ValueError(f"k8s secret ref must be k8s:namespace/name/key, got {ref!r}")
         namespace, name, key = parts
-        mounted = f"/var/run/secrets/holon/{name}/{key}"
-        if os.path.isfile(mounted):
-            return open(mounted, encoding="utf-8").read().rstrip("\n")
+        if not _K8S_NS_RE.match(namespace):
+            raise ValueError(f"invalid k8s namespace: {namespace!r}")
+        allowed_ns = (os.environ.get("HOLON_K8S_SECRET_NAMESPACE") or "").strip()
+        if allowed_ns and namespace != allowed_ns:
+            raise ValueError(f"k8s secret namespace must be {allowed_ns!r}")
+        _validate_segment(name, what="k8s secret name")
+        _validate_segment(key, what="k8s secret key")
+        mount_root = _K8S_MOUNT_ROOT.resolve()
+        mounted = (mount_root / name / key).resolve()
+        if not mounted.is_relative_to(mount_root):
+            raise ValueError(f"k8s secret path escapes mount root: {ref!r}")
+        if mounted.is_file():
+            return mounted.read_text(encoding="utf-8").rstrip("\n")
         # Lazy import — only needed when actually resolving k8s refs.
         try:
             from kubernetes import client, config
@@ -105,18 +127,25 @@ class VaultSecretProvider:
         if "#" not in body:
             raise ValueError(f"vault secret ref must be vault:path#key, got {ref!r}")
         path, key = body.split("#", 1)
+        if any(ch in path for ch in ("%", "?", "#", "\\")) or any(ch.isspace() for ch in path):
+            raise ValueError(f"invalid characters in vault path: {path!r}")
+        segments = [_validate_segment(seg, what="vault path") for seg in path.split("/")]
+        if len(segments) < 2:
+            raise ValueError(f"vault secret path must include mount and secret path: {ref!r}")
         addr = os.environ.get("VAULT_ADDR")
         if not addr:
             raise RuntimeError("VAULT_ADDR required for vault: secret refs")
         import httpx
 
         token = self._token(addr)
-        # KV v2: secret/data/<path>
-        url = f"{addr.rstrip('/')}/v1/{path}"
-        if "/data/" not in path:
-            # allow vault:secret/data/holon#jwt or vault:secret/holon#jwt
-            mount, _, rest = path.partition("/")
-            url = f"{addr.rstrip('/')}/v1/{mount}/data/{rest}"
+        # KV v2: /v1/<mount>/data/<rest>. Only treat an explicit second segment
+        # "data" as already KV v2-expanded so deeper "/data/" segments cannot
+        # bypass mount rewriting.
+        mount = segments[0]
+        rest_segments = segments[2:] if segments[1] == "data" and len(segments) >= 3 else segments[1:]
+        encoded_mount = quote(mount, safe="")
+        encoded_rest = "/".join(quote(seg, safe="") for seg in rest_segments)
+        url = f"{addr.rstrip('/')}/v1/{encoded_mount}/data/{encoded_rest}"
         response = httpx.get(url, headers={"X-Vault-Token": token}, timeout=10.0)
         response.raise_for_status()
         data = response.json().get("data", {}).get("data") or response.json().get("data") or {}

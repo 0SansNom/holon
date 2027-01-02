@@ -31,7 +31,14 @@ async def create_application_agent_session(name: str, principal: Principal = Dep
     if agent_app is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no agentApp surface")
 
-    token = _agent_app_session_token(principal.urn)
+    root_mandant = principal.on_behalf_of or principal.urn
+    mandant_country = principal.on_behalf_of_country if principal.on_behalf_of else principal.country
+    token = _agent_app_session_token(
+        root_mandant,
+        tenant_id=principal.tenant_id,
+        country=principal.country,
+        on_behalf_of_country=mandant_country,
+    )
     status_code, body = await _post_json(
         f"{INTELLIGENCE_URL}/sessions",
         authorization=f"Bearer {token}",
@@ -69,7 +76,14 @@ async def run_application_agent_session_turn(
     if owner_urn is None or owner_urn != principal.urn:
         raise HolonError.not_found('AgentSessionNotFound', f"no agent session {session_urn!r} found for this application")
 
-    token = _agent_app_session_token(principal.urn)
+    root_mandant = principal.on_behalf_of or principal.urn
+    mandant_country = principal.on_behalf_of_country if principal.on_behalf_of else principal.country
+    token = _agent_app_session_token(
+        root_mandant,
+        tenant_id=principal.tenant_id,
+        country=principal.country,
+        on_behalf_of_country=mandant_country,
+    )
     body = await _json_object(http_request)
     return await _proxy(
         "POST",

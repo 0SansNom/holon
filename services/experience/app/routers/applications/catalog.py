@@ -7,7 +7,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from holon_common import HolonError, Principal
+from holon_common import HolonError, InvalidURNError, Principal, build_urn, parse_urn, require_tenant_match
 from holon_common.audit import emit_audit
 
 from ... import application_builder, deps
@@ -40,11 +40,12 @@ async def create_or_update_application(
     """
     urn = application_builder.application_urn(principal.tenant_id, WORKSPACE_ID, name)
     existing = await application_builder.get_application(deps.pool, tenant_id=principal.tenant_id, name=name)
+    ws_urn = build_urn(principal.tenant_id, "global", "workspace", WORKSPACE_ID)
     if existing is not None:
         await _authorize_application(principal, urn, "write")
     else:
         decision = await deps.authz.authorize(
-            principal, resource_type="workspace", resource_urn=deps.WORKSPACE_URN, permission="write",
+            principal, resource_type="workspace", resource_urn=ws_urn, permission="write",
         )
         if not decision.allowed:
             raise HolonError.forbidden("PermissionDenied", decision.reason)
@@ -68,7 +69,7 @@ async def create_or_update_application(
     if existing is None:
         await deps.authz.write_relationship(
             resource_type="application", resource_urn=urn, relation="parent_workspace",
-            subject_type="workspace", subject_urn=deps.WORKSPACE_URN,
+            subject_type="workspace", subject_urn=ws_urn,
         )
     emit_audit(
         category="access",
@@ -131,6 +132,16 @@ async def set_application_project(
     # scoping is gated by the object_type's own `write`, not the target
     # project's (the resource owner's call to make, not the project's to
     # approve).
+    if body.project_urn is not None:
+        try:
+            parsed_project = parse_urn(body.project_urn)
+        except InvalidURNError as exc:
+            raise HolonError.invalid_argument("InvalidProjectUrn", str(exc)) from exc
+        require_tenant_match(principal, parsed_project.tenant)
+        if parsed_project.type != "project":
+            raise HolonError.invalid_argument(
+                "InvalidProjectUrn", f"expected a project URN, got type {parsed_project.type!r}"
+            )
     await _authorize_application(principal, application["urn"], "write")
     await _link_application_to_project(application["urn"], body.project_urn)
     return await application_builder.set_application_project(

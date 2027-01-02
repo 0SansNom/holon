@@ -490,12 +490,74 @@ async def patch_group(request: Request, scim_id: str, body: dict) -> dict:
 
     for op in body.get("Operations", []):
         action = (op.get("op") or "").lower()
-        path = (op.get("path") or "").lower()
+        raw_path = (op.get("path") or "").strip()
+        path = raw_path.lower()
+        if path.startswith("members[") and action == "remove":
+            import re as _re
+
+            match = _re.match(r'^members\[value\s+eq\s+"([^"]+)"\]$', raw_path, flags=_re.IGNORECASE)
+            if not match:
+                raise _scim_error(400, f"unsupported SCIM PATCH filter path: {raw_path}")
+            member_urn = unquote(match.group(1))
+            member_row = await _fetch_principal_row(pool, member_urn)
+            if member_row is not None and member_row["tenant_id"] == _scim_tenant_id():
+                await _apply_access_change(
+                    granted=False,
+                    target=_principal_from_row(member_row),
+                    resource_type="principal",
+                    resource_urn=group_urn,
+                    relation="member",
+                    actor=_scim_actor(),
+                    tenant_id=_scim_tenant_id(),
+                    audit_action="identity.group.member_removed",
+                )
+            continue
         if path != "members":
+            # IdPs send displayName/externalId updates alongside membership
+            # changes (Entra ID, Okta); groups keep no other attribute here.
             continue
         values = op.get("value") or []
         if isinstance(values, dict):
             values = [values]
+        if action == "replace":
+            desired: dict[str, dict] = {}
+            for entry in values:
+                member_urn = unquote(entry.get("value", "")) if isinstance(entry, dict) else unquote(str(entry))
+                if not member_urn:
+                    continue
+                member_row = await _fetch_principal_row(pool, member_urn)
+                if member_row is not None and member_row["tenant_id"] == _scim_tenant_id():
+                    desired[member_urn] = member_row
+            current = {m["value"] for m in await _group_members(pool, authz, group_urn)}
+            for remove_urn in current - set(desired):
+                remove_row = await _fetch_principal_row(pool, remove_urn)
+                if remove_row is not None and remove_row["tenant_id"] == _scim_tenant_id():
+                    await _apply_access_change(
+                        granted=False,
+                        target=_principal_from_row(remove_row),
+                        resource_type="principal",
+                        resource_urn=group_urn,
+                        relation="member",
+                        actor=_scim_actor(),
+                        tenant_id=_scim_tenant_id(),
+                        audit_action="identity.group.member_removed",
+                    )
+            for add_urn, add_row in desired.items():
+                if add_urn in current:
+                    continue
+                await _apply_access_change(
+                    granted=True,
+                    target=_principal_from_row(add_row),
+                    resource_type="principal",
+                    resource_urn=group_urn,
+                    relation="member",
+                    actor=_scim_actor(),
+                    tenant_id=_scim_tenant_id(),
+                    audit_action="identity.group.member_added",
+                )
+            continue
+        if action not in ("add", "remove"):
+            raise _scim_error(400, f"unsupported SCIM PATCH op: {action!r}")
         for entry in values:
             member_urn = unquote(entry.get("value", "")) if isinstance(entry, dict) else unquote(str(entry))
             if not member_urn:
@@ -514,7 +576,7 @@ async def patch_group(request: Request, scim_id: str, body: dict) -> dict:
                     tenant_id=_scim_tenant_id(),
                     audit_action="identity.group.member_added",
                 )
-            elif action == "remove":
+            else:
                 await _apply_access_change(
                     granted=False,
                     target=_principal_from_row(member_row),

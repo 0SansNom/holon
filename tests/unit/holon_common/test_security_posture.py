@@ -20,6 +20,7 @@ from holon_common.security_posture import (  # noqa: E402
 def _clear_posture_env(monkeypatch) -> None:
     for key in (
         "HOLON_ENV",
+        "HOLON_JWT_SECRET",
         "HOLON_METRICS_TOKEN",
         "HOLON_CORS_ORIGINS",
         "HOLON_MINTABLE_PRINCIPAL_URNS",
@@ -247,3 +248,22 @@ def test_rs256_production_reports_unloadable_private_keys(monkeypatch) -> None:
     monkeypatch.setenv("HOLON_JWT_SERVICE_KIDS", '{"connectivity-1":["connectivity-pipeline-runner"]}')
     with pytest.raises(ProductionSecurityError, match="could not be loaded"):
         assert_production_posture(service_name="connectivity-platform")
+
+
+@pytest.mark.parametrize("bad_cors", ["*", "null", "http://holon.example.com", "https://127.0.0.1", "https://[::1]"])
+def test_assert_production_posture_rejects_unsafe_cors(monkeypatch, bad_cors: str) -> None:
+    _base_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "")
+    monkeypatch.setenv("HOLON_ALLOW_USER_JWT_MINT", "true")
+    monkeypatch.setenv("HOLON_CORS_ORIGINS", bad_cors)
+    with pytest.raises(ProductionSecurityError, match="HOLON_CORS_ORIGINS"):
+        assert_production_posture(service_name="identity-platform")
+
+
+def test_assert_production_posture_rejects_short_hs256_secret(monkeypatch) -> None:
+    _base_prod(monkeypatch)
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "")
+    monkeypatch.setenv("HOLON_ALLOW_USER_JWT_MINT", "true")
+    monkeypatch.setenv("HOLON_JWT_SECRET", "too-short")
+    with pytest.raises(ProductionSecurityError, match="32 bytes"):
+        assert_production_posture(service_name="identity-platform")

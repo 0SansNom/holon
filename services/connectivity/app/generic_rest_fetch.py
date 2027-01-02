@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -82,6 +83,8 @@ def _add_query_param(url: str, key: str, value: str) -> str:
 _OAUTH2_REFRESH_MARGIN_SECONDS = 60
 # Fallback TTL when the IdP's token response omits expires_in.
 _OAUTH2_DEFAULT_TTL_SECONDS = 300
+_MAX_PAGES = int(os.environ.get("HOLON_REST_MAX_PAGES", "1000"))
+_MAX_RESPONSE_BYTES = int(os.environ.get("HOLON_REST_MAX_RESPONSE_BYTES", str(20 * 1024 * 1024)))
 
 
 async def _oauth2_bearer_token(pool: asyncpg.Pool, tenant_id: str, connection_name: str, connection: asyncpg.Record) -> str:
@@ -108,7 +111,7 @@ async def _oauth2_bearer_token(pool: asyncpg.Pool, tenant_id: str, connection_na
         assert_http_url(connection["oauth2_token_url"])
     except ConnectorSafetyError as exc:
         raise SourceFetchError(str(exc)) from exc
-    async with httpx.AsyncClient(transport=pinned_transport(), timeout=15.0) as client:
+    async with httpx.AsyncClient(transport=pinned_transport(), trust_env=False, timeout=15.0) as client:
         response = await client.post(connection["oauth2_token_url"], data=form)
     if response.status_code >= 400:
         raise SourceFetchError(
@@ -201,8 +204,12 @@ async def fetch_for_dataset(
     async def batches() -> AsyncIterator[list[dict]]:
         page_url = url
         seen_urls: set[str] = set()
-        async with httpx.AsyncClient(transport=pinned_transport(), timeout=15.0) as client:
+        pages = 0
+        async with httpx.AsyncClient(transport=pinned_transport(), trust_env=False, timeout=15.0) as client:
             while page_url is not None:
+                pages += 1
+                if pages > _MAX_PAGES:
+                    raise SourceFetchError(f"source {name!r} exceeded maximum page limit ({_MAX_PAGES})")
                 if page_url in seen_urls:
                     raise SourceFetchError(f"source {name!r} repeated page url {page_url!r}")
                 seen_urls.add(page_url)
@@ -213,6 +220,11 @@ async def fetch_for_dataset(
                 # trusted origin for page N+1.
                 response = await client.get(page_url, headers=headers)
                 response.raise_for_status()
+                raw_content = getattr(response, "content", None)
+                if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > _MAX_RESPONSE_BYTES:
+                    raise SourceFetchError(
+                        f"source {name!r} response exceeded maximum size ({_MAX_RESPONSE_BYTES} bytes)"
+                    )
                 body = response.json()
                 page = _extract_records(body, row["record_path"])
                 if tracker is not None:

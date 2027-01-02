@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -16,6 +17,7 @@ from holon_common.connector_safety import ConnectorSafetyError
 from . import iceberg_writer, kafka_stream_registry
 
 logger = logging.getLogger("connectivity.stream")
+_MAX_STREAM_KEYS = int(os.environ.get("HOLON_STREAM_MAX_KEYS", "250000"))
 
 
 async def _drain(consumer: AIOKafkaConsumer, *, timeout: float) -> AsyncIterator[Any]:
@@ -99,6 +101,12 @@ async def consume_stream_forever(
                         last_skipped = msg
                         continue
                     record_key = str(payload[key_field])
+                    if record_key not in latest_by_key and len(latest_by_key) >= _MAX_STREAM_KEYS:
+                        logger.error(
+                            "stream %r reached max key cap (%d); dropping new key %r",
+                            source_name, _MAX_STREAM_KEYS, record_key,
+                        )
+                        continue
                     latest_by_key[record_key] = {**payload, "id": record_key}
                     batch_keys.add(record_key)
                     dirty = True

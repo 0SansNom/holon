@@ -48,11 +48,29 @@ async def application_analytics_replay(
     name: str, plan_hash: str, http_request: Request, principal: Principal = Depends(current_principal)
 ) -> Response:
     """Replay execution plan for application analytics surface."""
+    import json as json_module
+
     application = await _get_runtime_application_or_404(name, principal)
-    if application_builder.resolve_analytics_object_type(application) is None:
+    object_type = application_builder.resolve_analytics_object_type(application)
+    if object_type is None:
         raise HolonError.invalid_argument('ApplicationSurfaceMissing', f"application {name!r} declares no analytics surface")
-    return await _proxy(
+    response = await _proxy(
         "POST",
         f"{KNOWLEDGE_URL}/api/holon/execute/{_seg(plan_hash)}/replay",
         authorization=_upstream_authorization(http_request),
     )
+    if response.status_code == 200:
+        try:
+            payload = json_module.loads(response.body)
+        except ValueError:
+            payload = None
+        replayed_type = payload.get("objectType") or payload.get("object_type") if isinstance(payload, dict) else None
+        if replayed_type and replayed_type != object_type:
+            raise HolonError.forbidden(
+                "AnalyticsObjectTypeMismatch",
+                f"replayed plan targets {replayed_type!r}, not {object_type!r}",
+                application=name,
+                expected_object_type=object_type,
+                got_object_type=replayed_type,
+            )
+    return response

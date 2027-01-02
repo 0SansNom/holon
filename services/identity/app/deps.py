@@ -63,7 +63,7 @@ class AccessRequest(BaseModel):
 
 
 class CreateTenantRequest(BaseModel):
-    tenant_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    tenant_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")
     display_name: str = Field(min_length=1, max_length=256)
 
 
@@ -114,10 +114,31 @@ async def current_principal(request: Request) -> Principal:
     if row is None or row["status"] != "active":
         mark_principal_disabled(principal.urn)
         raise HolonError.unauthorized("PrincipalDisabled", "principal is disabled")
+    if row["tenant_id"] != principal.tenant_id:
+        raise HolonError.forbidden("TenantMismatch", "token tenant does not match principal tenant")
     tenant = await get_tenant(pool, row["tenant_id"])
     if tenant is None or tenant["status"] != "active":
         raise HolonError.forbidden("TenantDisabled", "tenant is disabled")
+    if principal.on_behalf_of:
+        mandant = await pool.fetchrow("SELECT status, tenant_id FROM principal WHERE urn = $1", principal.on_behalf_of)
+        if mandant is None or mandant["status"] != "active":
+            mark_principal_disabled(principal.on_behalf_of)
+            raise HolonError.unauthorized("PrincipalDisabled", "delegating mandant principal is disabled")
+        mandant_tenant = await get_tenant(pool, mandant["tenant_id"])
+        if mandant_tenant is None or mandant_tenant["status"] != "active":
+            raise HolonError.forbidden("TenantDisabled", "mandant tenant is disabled")
     return principal
+
+def client_address(request) -> str:
+    """The caller's address for throttling: the header the ingress overwrites
+    (HOLON_CLIENT_IP_HEADER), else the connecting peer."""
+    header = (os.environ.get("HOLON_CLIENT_IP_HEADER") or "").strip()
+    if header:
+        value = (request.headers.get(header) or "").split(",")[0].strip()
+        if value:
+            return value
+    return request.client.host if request.client else "unknown"
+
 
 def _rate_limit_auth(key: str) -> None:
     from holon_common.security_posture import is_production
@@ -131,6 +152,15 @@ def _rate_limit_auth(key: str) -> None:
         raise HolonError.rate_limited("RateLimited", "too many authentication attempts")
     hits.append(now)
     _AUTH_ATTEMPTS[key] = hits
+    if len(_AUTH_ATTEMPTS) > _AUTH_ATTEMPTS_MAX_KEYS:
+        expired = [k for k, ts in _AUTH_ATTEMPTS.items() if not any(now - t < _AUTH_WINDOW_SECONDS for t in ts)]
+        for k in expired:
+            _AUTH_ATTEMPTS.pop(k, None)
+    for k in list(_AUTH_ATTEMPTS):
+        if len(_AUTH_ATTEMPTS) <= _AUTH_ATTEMPTS_MAX_KEYS:
+            break
+        if len(_AUTH_ATTEMPTS[k]) < _AUTH_MAX_ATTEMPTS:
+            _AUTH_ATTEMPTS.pop(k, None)
     while len(_AUTH_ATTEMPTS) > _AUTH_ATTEMPTS_MAX_KEYS:
         _AUTH_ATTEMPTS.popitem(last=False)
 
@@ -147,6 +177,15 @@ def _principal_from_row(row: asyncpg.Record) -> Principal:
         if k not in ("client_secret", "client_secret_hash", "status", "oidc_sub", "external_id")
     }
     return Principal(**fields)
+
+
+async def _principal_with_mandant(row: asyncpg.Record) -> Principal:
+    principal = _principal_from_row(row)
+    if principal.on_behalf_of:
+        mandant = await pool.fetchrow("SELECT country FROM principal WHERE urn = $1", principal.on_behalf_of)
+        if mandant is not None:
+            principal = principal.model_copy(update={"on_behalf_of_country": mandant["country"]})
+    return principal
 
 async def _fetch_principal(pool: asyncpg.Pool, urn: str) -> Principal | None:
     row = await pool.fetchrow("SELECT * FROM principal WHERE urn = $1", urn)
