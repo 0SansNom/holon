@@ -130,10 +130,6 @@ async def describe_tool_plugin(entry_point: str) -> dict:
     return result
 
 
-async def _subprocess_invoke(entry_point: str, tool_input: dict) -> dict:
-    return await _subprocess_run({"op": "invoke", "entry_point": entry_point, "tool_input": tool_input})
-
-
 async def _subprocess_run(request_payload: dict[str, Any]) -> dict:
     entry_point = request_payload["entry_point"]
     timeout = invoke_timeout_seconds()

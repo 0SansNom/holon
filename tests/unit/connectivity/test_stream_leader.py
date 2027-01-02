@@ -8,6 +8,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -179,3 +180,51 @@ def test_consumer_stops_when_the_stream_is_disabled_and_never_logs_payloads(monk
 )
 def test_still_current(current, expected) -> None:
     assert stream_connector._still_current(_SOURCE, current) is expected
+
+
+def test_a_stream_at_its_key_cap_keeps_known_keys_and_drops_new_ones(monkeypatch) -> None:
+    persisted: list[dict] = []
+    calls = {"n": 0}
+
+    class _KeyedConsumer(_Consumer):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__()
+            self.messages = [_Message({"id": "k1", "v": 2}, 1), _Message({"id": "k2"}, 2), _Message({"id": "k3"}, 3)]
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def load_state(pool, tenant_id, name):
+        return {"k1": {"id": "k1", "v": 1}}
+
+    async def get_source(pool, tenant_id, name):
+        calls["n"] += 1
+        return _SOURCE if calls["n"] == 1 else {**_SOURCE, "status": "disabled"}
+
+    async def persist_state(pool, tenant_id, name, changed):
+        persisted.append(dict(changed))
+
+    monkeypatch.setattr(stream_connector, "_MAX_STREAM_KEYS", 2)
+    monkeypatch.setattr(stream_connector, "AIOKafkaConsumer", _KeyedConsumer)
+    monkeypatch.setattr(kafka_stream_registry, "assert_topic_available", noop)
+    monkeypatch.setattr(kafka_stream_registry, "load_state", load_state)
+    monkeypatch.setattr(kafka_stream_registry, "get_source", get_source)
+    monkeypatch.setattr(kafka_stream_registry, "persist_state", persist_state)
+    monkeypatch.setattr(stream_connector.iceberg_writer, "write_snapshot", lambda *a, **k: MagicMock(snapshot_id=1))
+
+    asyncio.run(
+        asyncio.wait_for(
+            stream_connector.consume_stream_forever(
+                source=_SOURCE,
+                kafka_bootstrap="x",
+                iceberg_config={},
+                connector_urn="hl:acme:global:connector:kafka-stream-orders-stream",
+                record_sync=noop,
+                pool=None,
+            ),
+            timeout=5,
+        )
+    )
+
+    assert persisted and set(persisted[0]) == {"k1", "k2"}
+    assert persisted[0]["k1"]["v"] == 2

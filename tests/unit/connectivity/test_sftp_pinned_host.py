@@ -114,3 +114,44 @@ def test_fetch_passes_the_name_and_the_vetted_address(monkeypatch) -> None:
 
     assert seen[0]["host"] == "sftp.example.com"
     assert seen[0]["address"] == "93.184.216.34"
+
+
+def _walk_batches(monkeypatch, sftp) -> list:
+    import stat as stat_mod
+
+    client = MagicMock()
+    client.open_sftp.return_value = sftp
+    sftp.stat.return_value = MagicMock(st_mode=stat_mod.S_IFDIR)
+    monkeypatch.setattr(sftp_source_fetch.paramiko, "SSHClient", lambda: client)
+    monkeypatch.setattr(sftp_source_fetch, "_open_pinned_socket", lambda *a: object())
+    return list(
+        sftp_source_fetch._iter_sftp_batches(
+            host="sftp.example.com", address="93.184.216.34", port=22, username="u", password="p",
+            remote_path=None, remote_prefix="/in", format="csv", incremental=False,
+            last_synced_path=None, holder={},
+        )
+    )
+
+
+def _entry(name: str, mode: int):
+    return types.SimpleNamespace(filename=name, st_mode=mode, st_mtime=0)
+
+
+def test_an_sftp_tree_deeper_than_the_limit_is_refused(monkeypatch) -> None:
+    import stat as stat_mod
+
+    monkeypatch.setenv("HOLON_SFTP_MAX_WALK_DEPTH", "2")
+    sftp = MagicMock()
+    sftp.listdir_attr.side_effect = lambda directory: [_entry("d", stat_mod.S_IFDIR)]
+    with pytest.raises(sftp_source_fetch.SourceFetchError, match="max depth \\(2\\)"):
+        _walk_batches(monkeypatch, sftp)
+
+
+def test_an_sftp_listing_over_the_file_limit_is_refused(monkeypatch) -> None:
+    import stat as stat_mod
+
+    monkeypatch.setenv("HOLON_SFTP_MAX_FILES", "2")
+    sftp = MagicMock()
+    sftp.listdir_attr.return_value = [_entry(f"f{i}.csv", stat_mod.S_IFREG) for i in range(3)]
+    with pytest.raises(sftp_source_fetch.SourceFetchError, match="maximum file limit \\(2\\)"):
+        _walk_batches(monkeypatch, sftp)

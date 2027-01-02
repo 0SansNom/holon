@@ -21,6 +21,7 @@ from ..deps import (
     _issue,
     _principal_with_mandant,
     _rate_limit_auth,
+    client_address,
     _reject_group_authentication,
     _require_active_principal_row,
     current_principal,
@@ -53,9 +54,9 @@ router = APIRouter()
 
 
 @router.post("/token")
-async def mint_token(request: TokenRequest) -> dict:
+async def mint_token(request: TokenRequest, http_request: Request) -> dict:
     """Register a new principal and issue API client credentials."""
-    _rate_limit_auth(request.principal_urn)
+    _rate_limit_auth(f"{request.principal_urn}|{client_address(http_request)}")
     try:
         row = await _require_active_principal_row(request.principal_urn)
     except HolonError:
@@ -71,6 +72,7 @@ async def mint_token(request: TokenRequest) -> dict:
 
 @router.post("/api/oauth2/token")
 async def oauth2_token(
+    http_request: Request,
     grant_type: str = Form("client_credentials"),
     client_id: str = Form(...),
     client_secret: str = Form(...),
@@ -88,7 +90,7 @@ async def oauth2_token(
         principal_urn = client_id
     else:
         principal_urn = build_urn(TENANT_ID, "global", "user", client_id)
-    _rate_limit_auth(principal_urn)
+    _rate_limit_auth(f"{principal_urn}|{client_address(http_request)}")
     try:
         row = await _require_active_principal_row(principal_urn)
     except HolonError:
@@ -115,10 +117,10 @@ async def oauth2_token(
 
 
 @router.post("/login")
-async def login(request: TokenRequest, response: Response) -> dict:
+async def login(request: TokenRequest, response: Response, http_request: Request) -> dict:
     """Browser login endpoint issuing an HttpOnly session cookie."""
     try:
-        _rate_limit_auth(request.principal_urn)
+        _rate_limit_auth(f"{request.principal_urn}|{client_address(http_request)}")
         try:
             row = await _require_active_principal_row(request.principal_urn)
         except HolonError:

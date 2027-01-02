@@ -781,6 +781,33 @@ def test_revocation_snapshot_and_status_event(monkeypatch) -> None:
     )) is None
 
 
+def test_a_locked_address_does_not_lock_the_account_elsewhere_and_the_window_expires(monkeypatch) -> None:
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HOLON_ENV", "production")
+    deps._AUTH_ATTEMPTS.clear()
+    attacker = SimpleNamespace(headers={"X-Real-IP": "203.0.113.9, 10.0.0.1"}, client=SimpleNamespace(host="10.0.0.2"))
+    owner = SimpleNamespace(headers={}, client=SimpleNamespace(host="198.51.100.4"))
+    monkeypatch.setenv("HOLON_CLIENT_IP_HEADER", "X-Real-IP")
+    assert deps.client_address(attacker) == "203.0.113.9"
+    assert deps.client_address(owner) == "198.51.100.4"
+    monkeypatch.delenv("HOLON_CLIENT_IP_HEADER")
+    assert deps.client_address(attacker) == "10.0.0.2"
+    assert deps.client_address(SimpleNamespace(headers={}, client=None)) == "unknown"
+
+    for _ in range(deps._AUTH_MAX_ATTEMPTS):
+        deps._rate_limit_auth("alice|203.0.113.9")
+    with pytest.raises(HolonError):
+        deps._rate_limit_auth("alice|203.0.113.9")
+    deps._rate_limit_auth("alice|198.51.100.4")
+
+    later = time.monotonic() + deps._AUTH_WINDOW_SECONDS + 1
+    monkeypatch.setattr(deps.time, "monotonic", lambda: later)
+    deps._rate_limit_auth("alice|203.0.113.9")
+    deps._AUTH_ATTEMPTS.clear()
+
+
 def test_deps_rate_limit_issue_and_principal_checks(monkeypatch) -> None:
     monkeypatch.delenv("HOLON_ENV", raising=False)
     deps._rate_limit_auth("local")

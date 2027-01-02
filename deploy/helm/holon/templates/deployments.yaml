@@ -100,6 +100,10 @@ spec:
               value: {{ $.Values.external.spicedbSchemaPath | default "/app/spicedb-schema.zed" | quote }}
             - name: HOLON_ALLOW_USER_JWT_MINT
               value: "true"
+            {{- with $.Values.ingress.clientIpHeader }}
+            - name: HOLON_CLIENT_IP_HEADER
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
           {{- with $svc.resources | default $.Values.resources }}
           resources:

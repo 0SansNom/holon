@@ -94,6 +94,10 @@ ingress:
   host: holon.example.com
   tlsSecretName: ""
   annotations: {}
+  # Header the ingress overwrites with the caller's address (ingress-nginx:
+  # X-Real-IP). Identity limits login attempts per account and address; empty
+  # means per account and connecting peer only.
+  clientIpHeader: X-Real-IP
 
 networkPolicy:
   enabled: false

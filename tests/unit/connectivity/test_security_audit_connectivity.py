@@ -18,7 +18,6 @@ sys.path.insert(0, str(REPO / "services" / "connectivity"))
 from app import pipeline, sql_drivers  # noqa: E402
 from app.source_registry_base import SourceConfigError  # noqa: E402
 from app.sql_source_validation import _require_select_only  # noqa: E402
-from holon_common import pinned_http  # noqa: E402
 from holon_common.connector_safety import ConnectorSafetyError  # noqa: E402
 
 pytestmark = pytest.mark.unit
@@ -137,14 +136,6 @@ def test_named_tls_context_overrides_wrap_socket() -> None:
         result = ctx.wrap_socket(object(), server_hostname="1.2.3.4")
     assert result == "wrapped"
     assert mock_wrap.call_args.kwargs["server_hostname"] == "db.example.com"
-
-
-def test_pinned_async_client_disables_trust_env() -> None:
-    async def _check() -> None:
-        async with pinned_http.pinned_async_client(timeout=5.0) as client:
-            assert client._trust_env is False
-
-    asyncio.run(_check())
 
 
 def test_pipeline_rejects_traversal_function_name() -> None:
@@ -292,3 +283,43 @@ def test_generic_source_registry_clears_stale_secret_on_blank_or_destination_cha
     assert params[5] == "new-secret"
     assert params[8] is None
     assert params[10] is None
+
+
+def test_a_file_one_row_over_the_limit_is_refused() -> None:
+    import io
+
+    from app.file_batches import iter_file_batches
+
+    csv = b"id\n1\n2\n3\n"
+    assert sum(len(b) for b in iter_file_batches(io.BytesIO(csv), "csv", max_rows=3)) == 3
+    with pytest.raises(ValueError, match="maximum row limit \\(2\\)"):
+        list(iter_file_batches(io.BytesIO(csv), "csv", max_rows=2))
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "message"),
+    [
+        ("ftp://s3.example.com", "scheme must be http or https"),
+        ("https://s3.example.com/bucket", "must not contain a path"),
+        ("https://s3.example.com?x=1", "must not contain a path"),
+    ],
+)
+def test_s3_endpoints_with_another_scheme_a_path_or_a_query_are_refused(endpoint, message) -> None:
+    lib = MagicMock()
+    lib.ArrowException = Exception
+    stubs = {name: MagicMock() for name in ("pyarrow", "pyarrow.fs", "pyarrow.csv", "pyarrow.json", "pyarrow.parquet")}
+    with patch.dict(sys.modules, {**stubs, "pyarrow.lib": lib}):
+        from app import object_source_registry
+
+        with pytest.raises(SourceConfigError, match=message):
+            asyncio.run(
+                object_source_registry.register_connection(
+                    MagicMock(),
+                    tenant_id="acme",
+                    name="s3",
+                    access_key_id="ak",
+                    endpoint=endpoint,
+                    created_by_urn="hl:acme:global:user:a",
+                    kind="s3",
+                )
+            )

@@ -129,6 +129,17 @@ async def current_principal(request: Request) -> Principal:
             raise HolonError.forbidden("TenantDisabled", "mandant tenant is disabled")
     return principal
 
+def client_address(request) -> str:
+    """The caller's address for throttling: the header the ingress overwrites
+    (HOLON_CLIENT_IP_HEADER), else the connecting peer."""
+    header = (os.environ.get("HOLON_CLIENT_IP_HEADER") or "").strip()
+    if header:
+        value = (request.headers.get(header) or "").split(",")[0].strip()
+        if value:
+            return value
+    return request.client.host if request.client else "unknown"
+
+
 def _rate_limit_auth(key: str) -> None:
     from holon_common.security_posture import is_production
 
