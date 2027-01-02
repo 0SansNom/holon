@@ -87,7 +87,10 @@ async def export_objects(
             format=format,
         )
     try:
-        body = await plugin_sandbox.serialize(entry_point, jsonable_encoder(rows), tenant_id=principal.tenant_id)
+        checksum = await export_format_registry.find_active_format_checksum(core.pool, principal.tenant_id, format)
+        body = await plugin_sandbox.serialize(
+            entry_point, jsonable_encoder(rows), tenant_id=principal.tenant_id, checksum=checksum
+        )
     except TimeoutError as exc:
         raise HolonError.unavailable("ExportTimeout", str(exc)) from exc
     except plugin_sandbox.PluginError as exc:
@@ -415,7 +418,31 @@ async def _mutate_link(
 
     mid_id = None
     if storage == "object_backed":
+        mid_urn = matched.get("mid_object_type_urn")
+        if mid_urn:
+            await core._authorize_object_type(principal, mid_urn, "write")
         mid_id = f"overlay:{source_id}:{neighbor_id}"
+
+    # Authorize relation_type write and check access/markings on the opposite endpoint instance.
+    rel_decision = await core.authz.authorize(
+        principal, resource_type="relation_type", resource_urn=matched["urn"], permission="write"
+    )
+    if not rel_decision.allowed:
+        raise HolonError.forbidden("PermissionDenied", rel_decision.reason)
+    other_type = target_name if object_type == source_name else source_name
+    other_handle = await core._type_handle(other_type, principal.tenant_id)
+    if other_handle is not None:
+        await core._authorize_object_type(principal, other_handle["urn"], "read")
+        other_row = await core._resolve_one(
+            other_type,
+            principal.tenant_id,
+            str(target_id),
+            other_handle["fetch_fn"],
+            other_handle["id_kwarg"],
+            principal=principal,
+        )
+        if other_row is None:
+            raise await core.instance_not_found(other_type, principal.tenant_id, str(target_id))
 
     async with core.pool.acquire() as conn:
         async with conn.transaction():
@@ -507,4 +534,13 @@ async def get_object_timeline(
     instance_urn = build_urn(
         principal.tenant_id, ontology.workspace_of(handle["urn"]), "instance", f"{object_type}/{instance_id}"
     )
-    return await list_instance_timeline(core.pool, principal.tenant_id, instance_urn)
+    from ... import policy
+
+    hidden = await policy.hidden_levels(principal)
+    masked_props: set[str] = set()
+    if hidden:
+        cls_map = await ontology.get_property_classifications(core.pool, handle["urn"])
+        masked_props = {prop for prop, level in cls_map.items() if level in hidden}
+    return await list_instance_timeline(
+        core.pool, principal.tenant_id, instance_urn, masked_properties=masked_props
+    )

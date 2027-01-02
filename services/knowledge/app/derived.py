@@ -309,9 +309,11 @@ async def _precompute_fk_aggregates(
         fk_column = mapping.get(relation.get("source_property"))
         if not fk_column:
             continue
-        # Unreadable children, or a value the caller would see masked, go
+        # Unreadable children, or a value/FK the caller would see masked, go
         # through the per-row path, which applies both.
         if not await core._is_authorized_read(principal, source_urn):
+            continue
+        if await _masked_for(principal, source_urn, fk_column):
             continue
         value_column = None
         if aggregate != "count":

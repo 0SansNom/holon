@@ -42,8 +42,44 @@ async def _readable_object_type_urn(approval: dict) -> Optional[str]:
         return None
 
 
+async def _check_instance_markings(approval: dict, principal: Principal) -> bool:
+    inst_urn = approval.get("instance_urn") or ""
+    if not inst_urn:
+        return True
+    rows = await core.pool.fetchval(
+        "SELECT markings FROM instance_marking WHERE tenant_id = $1 AND instance_urn = $2",
+        approval["tenant_id"],
+        inst_urn,
+    )
+    if not rows:
+        return True
+    import json
+
+    markings = json.loads(rows) if isinstance(rows, str) else list(rows)
+    return await core._authorize_markings(principal, markings)
+
+
+async def _mask_approval_parameters(approval: dict, principal: Principal, object_type_urn: str) -> dict:
+    from .. import policy
+
+    hidden = await policy.hidden_levels(principal)
+    if not hidden or not approval.get("parameters"):
+        return approval
+    cls_map = await ontology.get_property_classifications(core.pool, object_type_urn)
+    masked = {prop for prop, level in cls_map.items() if level in hidden}
+    if not masked:
+        return approval
+    params = approval["parameters"]
+    if isinstance(params, str):
+        import json
+
+        params = json.loads(params)
+    redacted = {k: (None if k in masked else v) for k, v in dict(params).items()}
+    return {**approval, "parameters": redacted}
+
+
 async def _require_approval_access(approval: dict, principal: Principal, permission: str) -> str:
-    """Tenant fence, then permission on the target type. An unresolvable type is a 404."""
+    """Tenant fence, then permission on the target type + instance markings."""
     require_tenant_match(principal, approval["tenant_id"])
     object_type_urn = await _readable_object_type_urn(approval)
     if object_type_urn is None:
@@ -53,6 +89,12 @@ async def _require_approval_access(approval: dict, principal: Principal, permiss
             approval_id=approval["id"],
         )
     await core._authorize_object_type(principal, object_type_urn, permission)
+    if not await _check_instance_markings(approval, principal):
+        raise HolonError.not_found(
+            "ApprovalNotFound",
+            f"approval {approval['id']} not found",
+            approval_id=approval["id"],
+        )
     return object_type_urn
 
 
@@ -143,8 +185,8 @@ async def get_approval_by_id(approval_id: int, principal: Principal = Depends(co
     approval = await actions.get_approval(core.pool, approval_id)
     if approval is None:
         raise HolonError.not_found('ApprovalNotFound', f"approval {approval_id} not found", approval_id=approval_id)
-    await _require_approval_access(approval, principal, "read")
-    return approval
+    object_type_urn = await _require_approval_access(approval, principal, "read")
+    return await _mask_approval_parameters(approval, principal, object_type_urn)
 
 
 APPROVALS_PAGE_SIZE = 100
@@ -174,7 +216,9 @@ async def list_pending_approvals(
                     principal, object_type_urn
                 )
             if readable[object_type_urn]:
-                visible.append(row)
+                if not await _check_instance_markings(row, principal):
+                    continue
+                visible.append(await _mask_approval_parameters(row, principal, object_type_urn))
                 if len(visible) == limit:
                     break
         if len(rows) < limit:

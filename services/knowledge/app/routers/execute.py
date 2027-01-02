@@ -185,6 +185,8 @@ async def execute_plan(request: ExecutionRequest, principal: Principal = Depends
             mid_mapping = mid_object_type["property_mapping"]
             if mid_src_prop not in mid_mapping or mid_tgt_prop not in mid_mapping:
                 raise HolonError.invalid_argument('IncompleteMidObjectType', f"mid ObjectType is missing mapped properties {mid_src_prop!r}/{mid_tgt_prop!r}",)
+            await _require_readable(principal, mid_urn, mid_mapping, mid_src_prop, "join")
+            await _require_readable(principal, mid_urn, mid_mapping, mid_tgt_prop, "join")
             if not mid_object_type.get("source_dataset_urn"):
                 raise HolonError.invalid_argument('DatasetNotFound', f"mid ObjectType {mid_urn!r} has no dataset mapping for analytics join",)
             bridge_source_column = mid_mapping[mid_src_prop]

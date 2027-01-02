@@ -69,9 +69,9 @@ async def _authorize_workspace_read(principal: Principal, workspace_id: str) -> 
 async def _authorize_marking_administer(
     principal: Principal, workspace_id: str, marking_name: str
 ) -> None:
-    """Grant/revoke clearance: marking `administer` **or** workspace
-    `approve` (bootstrap / ontology admins who did not create the marking).
-    """
+    """Grant/revoke clearance: marking `administer`, tenant `admin`, or
+    default/bootstrap workspace `approve` — never an arbitrary caller-supplied
+    workspace."""
     marking_urn = build_urn(principal.tenant_id, "global", "marking", marking_name)
     agent_administers = await core.authz.check_rebac(principal.urn, "marking", marking_urn, "administer")
     if agent_administers and principal.on_behalf_of:
@@ -80,7 +80,13 @@ async def _authorize_marking_administer(
         )
     if agent_administers:
         return
-    await _authorize_ontology_governance(principal, workspace_id)
+    tenant_urn = build_urn(principal.tenant_id, "global", "tenant", principal.tenant_id)
+    tenant_admin = await core.authz.check_rebac(principal.urn, "tenant", tenant_urn, "admin")
+    if tenant_admin and principal.on_behalf_of:
+        tenant_admin = await core.authz.check_rebac(principal.on_behalf_of, "tenant", tenant_urn, "admin")
+    if tenant_admin:
+        return
+    await _authorize_ontology_governance(principal, core.WORKSPACE_ID)
 
 
 async def _object_type_for_governance(principal: Principal, name: str, permission: str) -> str:

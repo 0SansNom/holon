@@ -224,6 +224,7 @@ def build_search_document(
     )
     public_parts: list[str] = []
     secret_parts: dict[str, list[str]] = {level: [] for level in PROTECTED_LEVELS}
+    overlay_field_levels: dict[str, str] = {}
     for prop_name, column in property_mapping.items():
         bucket = secret_parts[levels[prop_name]] if prop_name in levels else public_parts
         if _is_property_searchable(prop_name, property_types, shared_property_types):
@@ -233,6 +234,21 @@ def build_search_document(
         bucket.extend(_struct_fragments_for_property(
             row, prop_name, column, property_types, shared_property_types
         ))
+        rule = (property_types or {}).get(prop_name)
+        if isinstance(rule, dict) and rule.get("kind") == "struct" and prop_name not in levels:
+            for field_name, field_rule in (rule.get("properties") or {}).items():
+                if not isinstance(field_rule, dict):
+                    continue
+                overlay_col = field_rule.get("column")
+                overlay_level = levels.get(overlay_col) or classifications.get(overlay_col) if overlay_col else None
+                if overlay_col and overlay_level in PROTECTED_LEVELS:
+                    overlay_field_levels[f"{prop_name}.{field_name}"] = overlay_level
+                    overlay_val = row.get(overlay_col)
+                    if overlay_val not in (None, ""):
+                        target_bucket = secret_parts[overlay_level]
+                        text_val = str(overlay_val)
+                        target_bucket.append(text_val)
+                        public_parts = [p for p in public_parts if p != text_val]
 
     alias_terms = _ontology_alias_terms(property_mapping, property_types, shared_property_types)
     alias_suffix = (" " + " ".join(alias_terms)) if alias_terms else ""
@@ -275,11 +291,29 @@ def build_search_document(
             for name in group.get("names") or []
         ]
     props = _keyword_prop_values(row, property_mapping, property_types)
-    public_props = {key: value for key, value in props.items() if key not in levels}
+    public_props: dict[str, Any] = {}
+    secret_props_by_level: dict[str, dict[str, Any]] = {level: {} for level in PROTECTED_LEVELS}
+    for key, value in props.items():
+        prop_level = levels.get(key) or overlay_field_levels.get(key)
+        if prop_level in PROTECTED_LEVELS:
+            secret_props_by_level[prop_level][key] = value
+            continue
+        if isinstance(value, dict):
+            pub_nested: dict[str, Any] = {}
+            for field_name, field_val in value.items():
+                field_level = overlay_field_levels.get(f"{key}.{field_name}")
+                if field_level in PROTECTED_LEVELS:
+                    secret_props_by_level[field_level].setdefault(key, {})[field_name] = field_val
+                else:
+                    pub_nested[field_name] = field_val
+            if pub_nested:
+                public_props[key] = pub_nested
+            continue
+        public_props[key] = value
     if public_props:
         document["props"] = public_props
     for level in PROTECTED_LEVELS:
-        secret_props = {key: value for key, value in props.items() if levels.get(key) == level}
+        secret_props = secret_props_by_level[level]
         if secret_props:
             document[f"{level}_props"] = secret_props
     return document

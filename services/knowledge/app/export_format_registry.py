@@ -49,11 +49,19 @@ async def find_active_format(pool: asyncpg.Pool, tenant_id: str, format_name: st
     return registration["manifest"]["entry_point"], registration["manifest"]["content_type"]
 
 
+async def find_active_format_checksum(pool: asyncpg.Pool, tenant_id: str, format_name: str) -> Optional[str]:
+    registration = await plugin_tenancy.find_active(pool, tenant_id, "export_format", "format_name", format_name)
+    if registration is None:
+        return None
+    return registration.get("checksum")
+
+
 __all__ = [
     "BUILTIN_FORMAT_NAMES",
     "register_export_format_plugin",
     "get_export_format_registration",
     "set_export_format_status",
     "find_active_format",
+    "find_active_format_checksum",
     "PluginConflictError",
 ]
