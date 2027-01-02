@@ -97,6 +97,8 @@ def _settings_dict() -> dict[str, Any]:
         "security": {
             "wantAssertionsSigned": True,
             "wantMessagesSigned": False,
+            "wantNameId": True,
+            "rejectDeprecatedAlgorithm": True,
             "requestedAuthnContext": False,
         },
     }
@@ -113,35 +115,52 @@ def _prepare_request(*, https: bool, http_host: str, script_name: str, post_para
     }
 
 
-def build_login_redirect(*, https: bool, http_host: str, script_name: str) -> str:
-    """Build the redirect URL to the IdP's SSO endpoint (AuthnRequest)."""
+def build_login_request(*, https: bool, http_host: str, script_name: str) -> tuple[str, str]:
+    """Build the IdP redirect URL and return `(url, authn_request_id)`."""
     from onelogin.saml2.auth import OneLogin_Saml2_Auth
 
     req = _prepare_request(https=https, http_host=http_host, script_name=script_name, post_params={})
     auth = OneLogin_Saml2_Auth(req, _settings_dict())
-    return auth.login(return_to=None)
+    url = auth.login(return_to=None)
+    return url, auth.get_last_request_id()
+
+
+def build_login_redirect(*, https: bool, http_host: str, script_name: str) -> str:
+    """Build the redirect URL to the IdP's SSO endpoint (AuthnRequest)."""
+    url, _request_id = build_login_request(https=https, http_host=http_host, script_name=script_name)
+    return url
 
 
 def _normalize_claims(name_id: str, attributes: dict[str, list]) -> dict[str, Any]:
     """Normalize SAML attribute statements into standard user claims."""
     if not name_id:
         raise ValueError("SAML assertion missing NameID")
-    claims: dict[str, Any] = {"sub": name_id}
+    claims: dict[str, Any] = {}
     for key, values in attributes.items():
+        if key == "sub":
+            continue
         claims[key] = values[0] if len(values) == 1 else list(values)
     for alias, canonical in _ATTRIBUTE_ALIASES.items():
         if alias in claims and canonical not in claims:
             claims[canonical] = claims[alias]
+    claims["sub"] = name_id
     return claims
 
 
-def process_acs_response(*, https: bool, http_host: str, script_name: str, post_params: dict) -> dict[str, Any]:
+def process_acs_response(
+    *,
+    https: bool,
+    http_host: str,
+    script_name: str,
+    post_params: dict,
+    request_id: str | None = None,
+) -> dict[str, Any]:
     """Validate SAMLResponse payload and return user claims dictionary."""
     from onelogin.saml2.auth import OneLogin_Saml2_Auth
 
     req = _prepare_request(https=https, http_host=http_host, script_name=script_name, post_params=post_params)
     auth = OneLogin_Saml2_Auth(req, _settings_dict())
-    auth.process_response()
+    auth.process_response(request_id=request_id)
     errors = auth.get_errors()
     if errors:
         raise ValueError(f"SAML response invalid: {', '.join(errors)} ({auth.get_last_error_reason()})")

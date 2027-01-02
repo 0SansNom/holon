@@ -95,7 +95,6 @@ def _blocked_hosts() -> set[str]:
         "HOLON_OPA_URL",
         "HOLON_OPENSEARCH_URL",
         "HOLON_QDRANT_URL",
-        "HOLON_KAFKA_BOOTSTRAP",
         "HOLON_S3_ENDPOINT",
         "HOLON_ICEBERG_CATALOG_URI",
         "HOLON_IDENTITY_URL",
@@ -104,6 +103,8 @@ def _blocked_hosts() -> set[str]:
         "HOLON_EXPERIENCE_URL",
         "HOLON_AUTOMATION_URL",
         "HOLON_INTELLIGENCE_URL",
+        "VAULT_ADDR",
+        "HOLON_DB_URL",
     ):
         raw = (os.environ.get(var) or "").strip()
         if not raw:
@@ -111,6 +112,16 @@ def _blocked_hosts() -> set[str]:
         parsed = urlsplit(raw if "://" in raw else f"//{raw}", allow_fragments=False)
         if parsed.hostname:
             hosts.add(_hostname(parsed.hostname))
+    kafka_raw = (os.environ.get("HOLON_KAFKA_BOOTSTRAP") or "").strip()
+    if kafka_raw:
+        for entry in kafka_raw.split(","):
+            broker = entry.strip()
+            if not broker:
+                continue
+            parsed = urlsplit(broker if "://" in broker else f"//{broker}", allow_fragments=False)
+            if parsed.hostname:
+                hosts.add(_hostname(parsed.hostname))
+    hosts.add("vault")
     return hosts
 
 
@@ -437,6 +448,7 @@ def assert_production_requires_secret_ref(ref: Optional[str], *, is_update: bool
 # Parsers below split refs exactly like holon_common.secrets' providers do,
 # so a ref that passes the guard is one the provider will actually resolve.
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SECRET_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # RFC 1123 label (namespace) / subdomain (Secret name).
 _K8S_NAMESPACE_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -452,10 +464,15 @@ def _assert_vault_ref(body: str, *, tenant_id: str) -> None:
     path, sep, key = body.partition("#")
     if not sep:
         raise ConnectorSafetyError("vault secret_ref must be vault:connectors/<tenant>/<path>#key")
+    if any(ch in path for ch in ("%", "?", "#", "\\")) or any(ch.isspace() for ch in path):
+        raise ConnectorSafetyError("vault secret_ref path contains disallowed characters")
     prefix = f"connectors/{tenant_id}/"
     segments = path.split("/")
-    if not path.startswith(prefix) or any(seg in {"", ".", ".."} for seg in segments):
-        raise ConnectorSafetyError(f"vault secret_ref must start with {prefix!r} (no empty or '..' segments)")
+    if not path.startswith(prefix) or any(
+        seg in {"", ".", "..", "data"} or not _SAFE_SECRET_SEG_RE.match(seg)
+        for seg in segments
+    ):
+        raise ConnectorSafetyError(f"vault secret_ref must start with {prefix!r} (no empty, '..', or special segments)")
     _assert_secret_key(key, what="vault secret_ref key")
 
 
@@ -472,6 +489,9 @@ def _assert_k8s_ref(body: str, *, tenant_id: str) -> None:
     namespace, name, key = parts
     if not _K8S_NAMESPACE_RE.match(namespace):
         raise ConnectorSafetyError(f"invalid k8s namespace {namespace!r} in secret_ref")
+    allowed_ns = (os.environ.get("HOLON_K8S_SECRET_NAMESPACE") or "").strip()
+    if allowed_ns and namespace != allowed_ns:
+        raise ConnectorSafetyError(f"k8s secret_ref namespace must be {allowed_ns!r}")
     if name != expected and not (name.startswith(f"{expected}.") and _SECRET_KEY_RE.match(name)):
         raise ConnectorSafetyError(f"k8s secret_ref name must be {expected} or {expected}.<suffix>")
     _assert_secret_key(key, what="k8s secret_ref key")
@@ -493,6 +513,10 @@ def _assert_aws_ref(body: str, *, tenant_id: str) -> None:
         seg in {"", ".", ".."} for seg in segments
     ):
         raise ConnectorSafetyError(f"aws secret_ref must start with {prefix!r} or be {expected}")
+    if any(ch in secret_id for ch in ("%", "?", "#", "\\")) or any(ch.isspace() for ch in secret_id):
+        raise ConnectorSafetyError(f"aws secret_ref must start with {prefix!r} and contain only safe characters")
+    if any(not _SAFE_SECRET_SEG_RE.match(seg) for seg in segments):
+        raise ConnectorSafetyError(f"aws secret_ref contains invalid segment under {prefix!r}")
     if sep:
         _assert_secret_key(json_key, what="aws secret_ref json key")
 

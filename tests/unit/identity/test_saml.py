@@ -88,3 +88,74 @@ def test_normalize_claims_does_not_overwrite_existing_canonical_key() -> None:
         },
     )
     assert claims["email"] == "direct@example.com"
+
+
+def test_normalize_claims_preserves_name_id_against_sub_attribute() -> None:
+    claims = saml._normalize_claims("real-user", {"sub": ["spoofed-user"], "email": ["a@b.com"]})
+    assert claims["sub"] == "real-user"
+    assert claims["email"] == "a@b.com"
+
+
+def test_settings_dict_rejects_deprecated_algorithms(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_SAML_IDP_METADATA_XML", "<EntityDescriptor/>")
+    monkeypatch.setattr(saml, "_idp_settings", lambda: {"entityId": "https://idp.example.com"})
+    settings = saml._settings_dict()
+    assert settings["security"]["rejectDeprecatedAlgorithm"] is True
+    assert settings["security"]["wantNameId"] is True
+
+
+def test_build_login_request_and_acs_request_id(monkeypatch) -> None:
+    import types
+
+    seen: dict = {}
+
+    class _FakeAuth:
+        def __init__(self, _req, _settings):
+            pass
+
+        def login(self, return_to=None):
+            return "https://idp.example.com/sso"
+
+        def get_last_request_id(self):
+            return "REQ_123"
+
+        def process_response(self, request_id=None):
+            seen["request_id"] = request_id
+
+        def get_errors(self):
+            return []
+
+        def is_authenticated(self):
+            return True
+
+        def get_nameid(self):
+            return "alice"
+
+        def get_attributes(self):
+            return {}
+
+        def get_last_assertion_id(self):
+            return "ASSERT_1"
+
+    fake_mod = types.ModuleType("onelogin.saml2.auth")
+    fake_mod.OneLogin_Saml2_Auth = _FakeAuth
+    monkeypatch.setattr(saml, "_settings_dict", lambda: {})
+    monkeypatch.setitem(sys.modules, "onelogin.saml2.auth", fake_mod)
+    monkeypatch.setitem(sys.modules, "onelogin.saml2", types.ModuleType("onelogin.saml2"))
+    monkeypatch.setitem(sys.modules, "onelogin", types.ModuleType("onelogin"))
+
+    url, req_id = saml.build_login_request(https=True, http_host="holon.example.com", script_name="/saml/login")
+    assert url == "https://idp.example.com/sso"
+    assert req_id == "REQ_123"
+    assert saml.build_login_redirect(https=True, http_host="holon.example.com", script_name="/saml/login") == url
+
+    claims = saml.process_acs_response(
+        https=True,
+        http_host="holon.example.com",
+        script_name="/saml/acs",
+        post_params={"SAMLResponse": "x"},
+        request_id="REQ_123",
+    )
+    assert seen["request_id"] == "REQ_123"
+    assert claims["sub"] == "alice"
+    assert claims["_assertion_id"] == "ASSERT_1"

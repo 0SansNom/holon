@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import secrets
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse
 
 from holon_common import HolonError
 from holon_common.audit import emit_audit
+from holon_common.security_posture import is_production
 
 from .. import deps, federation
 from .. import oidc as oidc_client
@@ -86,27 +89,65 @@ async def oidc_callback(code: str, state: str, request: Request):
 
 
 
+_SAML_STATE_COOKIE = "holon_saml_state"
+
+
+def _saml_state_hash(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 @router.get("/saml/login")
 async def saml_login(request: Request) -> RedirectResponse:
-    """Start SAML SP-initiated SSO. 404 when no IdP metadata is configured."""
+    """Start SAML SP-initiated SSO with browser-bound AuthnRequest ID."""
     if not saml_client.saml_enabled():
         raise HolonError.not_found('SamlNotConfigured', "SAML is not configured")
-    url = await asyncio.to_thread(
-        saml_client.build_login_redirect,
-        https=request.url.scheme == "https",
+    https = request.url.scheme == "https"
+    url, request_id = await asyncio.to_thread(
+        saml_client.build_login_request,
+        https=https,
         http_host=request.url.hostname or "localhost",
         script_name=request.url.path,
     )
-    return RedirectResponse(url=url, status_code=302)
+    state_token = secrets.token_urlsafe(32)
+    await deps.pool.execute(
+        "DELETE FROM saml_pending_request WHERE created_at < now() - interval '10 minutes'"
+    )
+    await deps.pool.execute(
+        "INSERT INTO saml_pending_request (request_id, state_hash) VALUES ($1, $2)",
+        request_id,
+        _saml_state_hash(state_token),
+    )
+    response = RedirectResponse(url=url, status_code=302)
+    secure = https or is_production()
+    response.set_cookie(
+        key=_SAML_STATE_COOKIE,
+        value=state_token,
+        httponly=True,
+        secure=secure,
+        samesite="none" if secure else "lax",
+        max_age=600,
+    )
+    return response
 
 
 
 @router.post("/saml/acs")
 async def saml_acs(request: Request):
     """SAML Assertion Consumer Service — validates the IdP's signed
-    response, then completes login via the same path OIDC uses."""
+    response bound to the caller's AuthnRequest ID cookie."""
     if not saml_client.saml_enabled():
         raise HolonError.not_found('SamlNotConfigured', "SAML is not configured")
+    state_cookie = request.cookies.get(_SAML_STATE_COOKIE) or ""
+    if not state_cookie:
+        raise HolonError.unauthorized("SamlError", "missing SAML state cookie")
+    expected_request_id = await deps.pool.fetchval(
+        "DELETE FROM saml_pending_request "
+        "WHERE state_hash = $1 AND created_at >= now() - interval '10 minutes' "
+        "RETURNING request_id",
+        _saml_state_hash(state_cookie),
+    )
+    if not expected_request_id:
+        raise HolonError.unauthorized("SamlError", "invalid or expired SAML login state")
     form = await request.form()
     post_params = {key: value for key, value in form.items()}
     try:
@@ -116,6 +157,7 @@ async def saml_acs(request: Request):
             http_host=request.url.hostname or "localhost",
             script_name=request.url.path,
             post_params=post_params,
+            request_id=expected_request_id,
         )
     except Exception as exc:
         emit_audit(
@@ -128,23 +170,24 @@ async def saml_acs(request: Request):
         raise HolonError.unauthorized('SamlError', f"SAML assertion invalid: {exc}") from exc
 
     assertion_id = claims.pop("_assertion_id", None)
-    if assertion_id:
-        await deps.pool.execute(
-            "DELETE FROM saml_seen_assertion WHERE seen_at < now() - interval '1 day'"
-        )
-        inserted = await deps.pool.fetchval(
-            "INSERT INTO saml_seen_assertion (assertion_id) VALUES ($1) "
-            "ON CONFLICT DO NOTHING RETURNING assertion_id",
-            assertion_id,
-        )
-        if inserted is None:
-            raise HolonError.unauthorized("SamlError", "SAML assertion replayed")
+    if not assertion_id:
+        raise HolonError.unauthorized("SamlError", "SAML assertion missing ID")
+    await deps.pool.execute(
+        "DELETE FROM saml_seen_assertion WHERE seen_at < now() - interval '1 day'"
+    )
+    inserted = await deps.pool.fetchval(
+        "INSERT INTO saml_seen_assertion (assertion_id) VALUES ($1) "
+        "ON CONFLICT DO NOTHING RETURNING assertion_id",
+        assertion_id,
+    )
+    if inserted is None:
+        raise HolonError.unauthorized("SamlError", "SAML assertion replayed")
     tenant_id = federation.tenant_from_claims(claims, default_tenant=TENANT_ID)
     frontend = os.environ.get(
         "HOLON_SAML_POST_LOGIN_REDIRECT",
         os.environ.get("HOLON_OIDC_POST_LOGIN_REDIRECT", "http://localhost:5173/objects"),
     )
-    return await _complete_federated_login(
+    redirect = await _complete_federated_login(
         protocol="saml",
         external_id=claims["sub"],
         tenant_id=tenant_id,
@@ -153,6 +196,8 @@ async def saml_acs(request: Request):
         workspace_roles=federation.workspace_roles_from_claims(claims),
         frontend_redirect=frontend,
     )
+    redirect.delete_cookie(_SAML_STATE_COOKIE)
+    return redirect
 
 
 

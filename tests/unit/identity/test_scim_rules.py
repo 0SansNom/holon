@@ -103,3 +103,53 @@ def test_list_groups_can_skip_members(monkeypatch) -> None:
     body = asyncio.run(scim.list_groups(_request(pool, authz), excludedAttributes="members"))
     assert "members" not in body["Resources"][0]
     authz.read_relationships.assert_not_awaited()
+
+
+def test_patch_group_supports_filtered_remove_and_replace_and_rejects_unknown_ops(monkeypatch) -> None:
+    monkeypatch.setenv("HOLON_TENANT_ID", "acme")
+    group = _user(urn="hl:acme:global:group:sales", type="group")
+    alice = _user(urn="hl:acme:global:user:alice")
+    bob = _user(urn="hl:acme:global:user:bob")
+    rows = {group["urn"]: group, alice["urn"]: alice, bob["urn"]: bob}
+
+    async def _fetch_row(_pool, urn):
+        return rows.get(urn)
+
+    changes: list[tuple[bool, str]] = []
+
+    async def _apply(*, granted, target, **_kw):
+        changes.append((granted, target.urn))
+
+    monkeypatch.setattr(scim, "_fetch_principal_row", _fetch_row)
+    monkeypatch.setattr(scim, "_apply_access_change", _apply)
+    monkeypatch.setattr(scim, "_group_members", AsyncMock(return_value=[{"value": alice["urn"]}]))
+
+    asyncio.run(
+        scim.patch_group(
+            _request(MagicMock(), MagicMock()),
+            group["urn"],
+            {"Operations": [{"op": "remove", "path": f'members[value eq "{alice["urn"]}"]'}]},
+        )
+    )
+    assert changes == [(False, alice["urn"])]
+
+    changes.clear()
+    asyncio.run(
+        scim.patch_group(
+            _request(MagicMock(), MagicMock()),
+            group["urn"],
+            {"Operations": [{"op": "replace", "path": "members", "value": [{"value": bob["urn"]}]}]},
+        )
+    )
+    assert (False, alice["urn"]) in changes
+    assert (True, bob["urn"]) in changes
+
+    with pytest.raises(HolonError) as bad:
+        asyncio.run(
+            scim.patch_group(
+                _request(MagicMock(), MagicMock()),
+                group["urn"],
+                {"Operations": [{"op": "replace", "path": "displayName", "value": "x"}]},
+            )
+        )
+    assert bad.value.status_code == 400

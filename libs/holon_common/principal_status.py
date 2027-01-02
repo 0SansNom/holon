@@ -25,14 +25,17 @@ from .auth import (
     Principal,
     active_jwt,
     apply_principal_status_payload,
+    apply_tenant_status_payload,
     apply_token_revoked_payload,
     capture_revocation_events,
     issue_token,
     replay_revocation_events,
     replace_disabled_principal_urns,
+    replace_disabled_tenant_ids,
     replace_revoked_jtis,
 )
 from .events import EventConsumer, EventEnvelope
+from .security_posture import is_production
 from .urn import build as build_urn
 
 logger = logging.getLogger("holon_common.principal_status")
@@ -75,6 +78,9 @@ def _apply_identity_auth_event(event: EventEnvelope, *, authz: Optional[Any]) ->
         if authz is not None and urn:
             authz.invalidate_principal(urn)
         return
+    if event.event_type == "identity.tenant.status_changed":
+        apply_tenant_status_payload(event.payload)
+        return
     if event.event_type == "identity.token.revoked":
         apply_token_revoked_payload(event.payload)
         return
@@ -116,6 +122,8 @@ async def hydrate_revocation_snapshot(*, identity_url: Optional[str] = None) -> 
         return
     bearer = _hydrate_bearer(tenant_id=tenant_id)
     if not bearer:
+        if is_production():
+            raise RuntimeError("cannot mint SA JWT for revocation snapshot hydrate in production")
         logger.warning("cannot mint SA JWT for revocation snapshot hydrate")
         return
     import httpx
@@ -129,11 +137,13 @@ async def hydrate_revocation_snapshot(*, identity_url: Optional[str] = None) -> 
             response.raise_for_status()
             data = response.json()
         replace_disabled_principal_urns(data.get("disabled_principal_urns") or [])
+        replace_disabled_tenant_ids(data.get("disabled_tenant_ids") or [])
         replace_revoked_jtis(data.get("revoked_jtis") or [])
     replay_revocation_events(during)
     logger.info(
-        "hydrated revocation snapshot (%s disabled principals, %s revoked jtis)",
+        "hydrated revocation snapshot (%s disabled principals, %s disabled tenants, %s revoked jtis)",
         len(data.get("disabled_principal_urns") or []),
+        len(data.get("disabled_tenant_ids") or []),
         len(data.get("revoked_jtis") or []),
     )
 

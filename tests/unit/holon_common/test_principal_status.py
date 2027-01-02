@@ -77,3 +77,30 @@ def test_permission_events_invalidate_authz_cache() -> None:
         authz=authz,
     )
     authz.invalidate_principal.assert_called_once_with("hl:acme:global:user:x")
+
+
+def test_tenant_status_changed_disable_and_enable() -> None:
+    from holon_common.auth import is_tenant_disabled
+
+    _apply_identity_auth_event(
+        _event("identity.tenant.status_changed", {"tenant_id": "acme", "status": "disabled"}),
+        authz=None,
+    )
+    assert is_tenant_disabled("acme")
+    _apply_identity_auth_event(
+        _event("identity.tenant.status_changed", {"tenant_id": "acme", "status": "active"}),
+        authz=None,
+    )
+    assert not is_tenant_disabled("acme")
+
+
+def test_hydrate_revocation_snapshot_fails_closed_in_prod_without_mintable(monkeypatch) -> None:
+    import asyncio
+    from holon_common.principal_status import hydrate_revocation_snapshot
+
+    monkeypatch.setenv("HOLON_ENV", "production")
+    monkeypatch.setenv("HOLON_IDENTITY_URL", "http://identity:8000")
+    monkeypatch.setenv("HOLON_TENANT_ID", "acme")
+    monkeypatch.setenv("HOLON_MINTABLE_PRINCIPAL_URNS", "")
+    with pytest.raises(RuntimeError, match="cannot mint SA JWT"):
+        asyncio.run(hydrate_revocation_snapshot())

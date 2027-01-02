@@ -7,6 +7,7 @@ Call `assert_production_posture` at service lifespan start. No-op unless
 from __future__ import annotations
 
 import os
+from urllib.parse import urlsplit
 
 
 def is_production() -> bool:
@@ -42,8 +43,23 @@ def assert_production_posture(*, service_name: str) -> None:
     cors = os.environ.get("HOLON_CORS_ORIGINS")
     if cors is None or not cors.strip():
         violations.append("HOLON_CORS_ORIGINS must be set in production")
-    elif "localhost" in cors.lower() or "127.0.0.1" in cors:
-        violations.append("HOLON_CORS_ORIGINS must not contain localhost or 127.0.0.1 in production")
+    else:
+        entries = [item.strip() for item in cors.split(",") if item.strip()]
+        if not entries:
+            violations.append("HOLON_CORS_ORIGINS must be set in production")
+        for origin in entries:
+            low = origin.lower()
+            if origin == "*" or low == "null":
+                violations.append("HOLON_CORS_ORIGINS must not contain wildcard '*' or 'null' in production")
+                break
+            parsed = urlsplit(origin)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not host:
+                violations.append(f"HOLON_CORS_ORIGINS entries must use https:// in production (got {origin!r})")
+                break
+            if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+                violations.append("HOLON_CORS_ORIGINS must not contain localhost or 127.0.0.1 in production")
+                break
 
     if "HOLON_MINTABLE_PRINCIPAL_URNS" not in os.environ:
         violations.append("HOLON_MINTABLE_PRINCIPAL_URNS must be set in production (empty string OK if service never mints SAs)")
@@ -58,6 +74,11 @@ def assert_production_posture(*, service_name: str) -> None:
     elif jwt_algorithm() == "RS256":
         if not (os.environ.get("HOLON_JWT_PUBLIC_KEYS") or os.environ.get("HOLON_JWT_PUBLIC_KEY") or "").strip():
             violations.append("HOLON_JWT_PUBLIC_KEYS (or HOLON_JWT_PUBLIC_KEY) must be set when HOLON_JWT_ALG=RS256")
+    else:
+        for secret_var in ("HOLON_JWT_SECRET",):
+            val = os.environ.get(secret_var)
+            if val is not None and val != "" and len(val.encode("utf-8")) < 32:
+                violations.append(f"{secret_var} must be at least 32 bytes in production")
 
     if jwt_algorithm() == "RS256":
         violations.extend(_service_kid_violations(name))

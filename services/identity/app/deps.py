@@ -63,7 +63,7 @@ class AccessRequest(BaseModel):
 
 
 class CreateTenantRequest(BaseModel):
-    tenant_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")
+    tenant_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")
     display_name: str = Field(min_length=1, max_length=256)
 
 
@@ -114,9 +114,19 @@ async def current_principal(request: Request) -> Principal:
     if row is None or row["status"] != "active":
         mark_principal_disabled(principal.urn)
         raise HolonError.unauthorized("PrincipalDisabled", "principal is disabled")
+    if row["tenant_id"] != principal.tenant_id:
+        raise HolonError.forbidden("TenantMismatch", "token tenant does not match principal tenant")
     tenant = await get_tenant(pool, row["tenant_id"])
     if tenant is None or tenant["status"] != "active":
         raise HolonError.forbidden("TenantDisabled", "tenant is disabled")
+    if principal.on_behalf_of:
+        mandant = await pool.fetchrow("SELECT status, tenant_id FROM principal WHERE urn = $1", principal.on_behalf_of)
+        if mandant is None or mandant["status"] != "active":
+            mark_principal_disabled(principal.on_behalf_of)
+            raise HolonError.unauthorized("PrincipalDisabled", "delegating mandant principal is disabled")
+        mandant_tenant = await get_tenant(pool, mandant["tenant_id"])
+        if mandant_tenant is None or mandant_tenant["status"] != "active":
+            raise HolonError.forbidden("TenantDisabled", "mandant tenant is disabled")
     return principal
 
 def _rate_limit_auth(key: str) -> None:
@@ -131,8 +141,15 @@ def _rate_limit_auth(key: str) -> None:
         raise HolonError.rate_limited("RateLimited", "too many authentication attempts")
     hits.append(now)
     _AUTH_ATTEMPTS[key] = hits
-    while len(_AUTH_ATTEMPTS) > _AUTH_ATTEMPTS_MAX_KEYS:
-        _AUTH_ATTEMPTS.popitem(last=False)
+    if len(_AUTH_ATTEMPTS) > _AUTH_ATTEMPTS_MAX_KEYS:
+        expired = [k for k, ts in _AUTH_ATTEMPTS.items() if not any(now - t < _AUTH_WINDOW_SECONDS for t in ts)]
+        for k in expired:
+            _AUTH_ATTEMPTS.pop(k, None)
+    for k in list(_AUTH_ATTEMPTS):
+        if len(_AUTH_ATTEMPTS) <= _AUTH_ATTEMPTS_MAX_KEYS:
+            break
+        if len(_AUTH_ATTEMPTS[k]) < _AUTH_MAX_ATTEMPTS:
+            _AUTH_ATTEMPTS.pop(k, None)
 
 def _issue(principal: Principal, *, ttl_seconds: int | None = None) -> str:
     kwargs: dict = {"kid": JWT_ACTIVE_KID, "secrets": JWT_SECRETS, "allow_user": True}

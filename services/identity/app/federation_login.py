@@ -79,6 +79,8 @@ async def _complete_federated_login(
                     f"tenant {row['tenant_id']!r}; unlink {lookup_column} or update the principal"
                 ),)
 
+    if row["type"] != "user":
+        raise HolonError.forbidden("FederatedNonUser", "federated login is restricted to user principals")
     if row["status"] != "active":
         raise HolonError.forbidden('PrincipalDisabled', "principal is disabled")
     principal = deps._principal_from_row(row)

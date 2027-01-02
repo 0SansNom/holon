@@ -1,10 +1,15 @@
 """Tenants, workspaces, principals, groups."""
 from __future__ import annotations
 
+import uuid
+
 import asyncpg
 from fastapi import APIRouter, Depends
 
-from holon_common import HolonError, Principal
+from holon_common import EventActor, EventEnvelope, HolonError, Principal, outbox
+from holon_common.audit import emit_audit
+from holon_common.auth import mark_tenant_active, mark_tenant_disabled
+from holon_common.correlation import current_correlation_id
 
 from .. import deps
 from ..access_ops import (
@@ -32,7 +37,6 @@ from ..directory import (
     list_tenants,
     list_workspaces,
     list_workspaces_by_id,
-    set_tenant_status,
     set_workspace_status,
     tenant_urn,
     workspace_urn,
@@ -97,8 +101,45 @@ async def tenants_set_status(
     await _authorize_bootstrap_governance(principal)
     if await get_tenant(deps.pool, tenant_id) is None:
         raise HolonError.not_found('TenantNotFound', f"unknown tenant: {tenant_id}")
-    updated = await set_tenant_status(deps.pool, tenant_id, request.status)
-    return updated  # type: ignore[return-value]
+    event_id = uuid.uuid4().hex
+    event = EventEnvelope(
+        event_id=event_id,
+        event_type="identity.tenant.status_changed",
+        tenant_id=tenant_id,
+        workspace_id=deps.WORKSPACE_ID,
+        aggregate_type="Tenant",
+        aggregate_id=tenant_id,
+        correlation_id=current_correlation_id() or event_id,
+        partition_key=f"{tenant_id}/status",
+        producer="identity-platform@0.1.0",
+        actor=EventActor(type=principal.type, urn=principal.urn, on_behalf_of=principal.on_behalf_of),
+        payload={"tenant_id": tenant_id, "status": request.status},
+    )
+    async with deps.pool.acquire() as conn:
+        async with conn.transaction():
+            updated = await conn.fetchrow(
+                "UPDATE tenant SET status = $2 WHERE tenant_id = $1 "
+                "RETURNING tenant_id, display_name, status",
+                tenant_id,
+                request.status,
+            )
+            await outbox.enqueue(conn, event)
+    if request.status == "active":
+        mark_tenant_active(tenant_id)
+    else:
+        mark_tenant_disabled(tenant_id)
+    emit_audit(
+        category="identity",
+        action="identity.tenant.status_changed",
+        outcome="success",
+        tenant_id=tenant_id,
+        actor_urn=principal.urn,
+        actor_type=principal.type,
+        resource_type="tenant",
+        resource_urn=f"hl:{tenant_id}:global:tenant:{tenant_id}",
+        extra={"status": request.status},
+    )
+    return dict(updated)  # type: ignore[arg-type]
 
 
 
